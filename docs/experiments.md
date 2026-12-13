@@ -168,3 +168,66 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Unos 9 ms del total de extremo a extremo no están en las fases: reservar y liberar memoria de la GPU y armar el resultado en el host.
   - CPU-mt vuelve a ser más lento que CPU-seq en Colab (0,80× con 768 fusiones), como en EXP-005. Los tiempos de CPU-seq difieren de EXP-005 (5,3 s frente a 6,7 s) porque es otra sesión y otra CPU: por eso la comparación se hace dentro de una sola sesión (ADR-016).
 - **Qué probar después (GPU-opt, un paso a la vez):** como el costo fijo domina, lo que más promete es atacarlo: (1) no limpiar la tabla entera, sino solo las celdas que la secuencia toca (como CPU-seq), y buscar el máximo solo en ellas; (2) dejar la decisión de parar en la GPU para quitar las dos sincronizaciones por iteración; (3) ids `uint16` para reducir a la mitad el tráfico de conteo y fusión. Cada uno se mide por separado contra esta línea base.
+
+## EXP-007: entrenamiento con la configuración de partida (3000 pasos)
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 2.2 · Colab, Tesla T4 (driver 580.82.07), Intel Xeon @ 2,00 GHz, PyTorch 2.14.1 + CUDA 13.0. Run `MyDrive/tinyllm/runs/trained-v1024-d256/`, sesión `20261213-211026`.
+- **Pregunta y lo que esperaba:** ¿cómo entrena la configuración de partida sobre los ids del tokenizer propio? Antes de entrenar estimé la exposición a los datos: 3000 pasos × 32 × 256 = 24,6 M tokens, unas **39 épocas** sobre los 629 855 tokens de train, con 5,08 M de parámetros (8 por token de entrenamiento). Esperaba **sobreajuste**: la pérdida de validación tocaría fondo mucho antes del final y después subiría. Por eso el notebook copia el checkpoint de cada evaluación.
+- **Qué cambié:** nada; valores por defecto de `train.py` (d_model 256, 6 capas, 4 cabezas, contexto 256, convolución de ancho 4, sin ventana, lote 32, AdamW con lr 1e-3 → 1e-4 coseno tras 100 pasos de calentamiento, *weight decay* 0,1, semilla 1337, FP32).
+- **Cómo lo medí:** `notebooks/06_train.ipynb`; `train.py` evalúa cada 250 pasos con 20 lotes de validación, siempre los mismos (generador con semilla fija). Pérdida de entropía cruzada en nats por token; perplejidad = e^pérdida.
+- **Resultado:** 438 s en total (0,15 s por paso).
+
+  | Paso | Épocas | Train | Val | Perplejidad val |
+  | --- | --- | --- | --- | --- |
+  | 250 | 3,3 | 5,766 | 4,500 | 90,0 |
+  | 500 | 6,5 | 3,864 | 3,791 | 44,3 |
+  | **750** | **9,8** | 3,203 | **3,698** | **40,4** |
+  | 1000 | 13,0 | 2,685 | 3,887 | 48,7 |
+  | 1500 | 19,5 | 1,644 | 4,764 | 117,2 |
+  | 2000 | 26,0 | 0,838 | 5,751 | 314,5 |
+  | 2500 | 32,5 | 0,434 | 6,423 | 615,7 |
+  | 3000 | 39,0 | 0,277 | 6,821 | 916,5 |
+
+  - Curvas en `losses.png` (Drive). Checkpoints de las 12 evaluaciones en `ckpts/step-NNNNN.pt`, 61 MB cada uno.
+  - Muestra greedy del paso 3000 sobre un fragmento de val: castellano con la forma del Quijote pero sin sentido y con palabras inventadas («rioma», «pajarte»).
+- **Conclusión:**
+  - **La predicción se cumplió:** la validación toca fondo en el paso 750 (≈ 10 épocas, perplejidad 40) y desde ahí sube sin parar; train baja hasta 0,28 (perplejidad 1,3): el modelo memoriza el texto de entrenamiento.
+  - La causa es la proporción de datos: 0,12 tokens de entrenamiento por parámetro, más de 100 veces por debajo de la regla de ~20 tokens por parámetro (Chinchilla). Con este corpus el sobreajuste es inevitable con 3000 pasos.
+  - Para el motor no cambia nada: la corrección se valida contra los logits de PyTorch con los mismos pesos, sean cuales sean. Sí importa para la calidad del texto de la demo: el checkpoint final (paso 3000) no es el que conviene exportar.
+  - El paso 750 llega con la tasa de aprendizaje todavía alta (8,9e-4): el calendario coseno no terminó de bajar.
+- **Qué probar después:** EXP-008, el mismo entrenamiento acortado para que el calendario de la tasa de aprendizaje termine cerca del mínimo de validación. Con más tiempo, más datos de dominio público codificados con el mismo tokenizer (tarea extra del calendario).
+
+## EXP-008: barrido de la duración del entrenamiento (750, 1000 y 1500 pasos)
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 2.2 · Colab, Tesla T4, misma configuración que EXP-007. Runs `MyDrive/tinyllm/runs/steps-0750/`, `steps-1000/` y `steps-1500/` (entorno de cada uno en `env-<sello>.txt`).
+- **Pregunta y lo que esperaba:** si el entrenamiento se acorta para que el calendario coseno termine cerca del punto donde la validación toca fondo, ¿mejora la mejor pérdida de validación respecto de EXP-007 (3,698 en el paso 750)? Espero que sí, un poco, porque los últimos pasos con tasa baja afinan el modelo sin darle tiempo a memorizar. Mi predicción: el mejor de los tres es el de **1000 pasos**, con validación entre **3,55 y 3,65**; el de 750 queda cerca, y el de 1500 peor que ambos porque vuelve a sobreajustar (≈ 19,5 épocas).
+- **Qué cambié (todo lo demás fijo):** solo `--steps` (750, 1000, 1500). Se evalúa cada 125 pasos (`--eval-every 125`) para ver mejor dónde está el mínimo. La semilla fija hace que los tres runs partan de los mismos pesos, vean los mismos lotes en el mismo orden y se validen con los mismos 20 lotes: la única diferencia es la duración del calendario (más el ruido numérico de la GPU, cuyas sumas en paralelo no son deterministas).
+- **Cómo lo medí:** `notebooks/06_train.ipynb`, un run por duración: `RUN = "steps-0750"`, `"steps-1000"`, `"steps-1500"` con `TRAIN_ARGS = ["--steps", "N", "--eval-every", "125"]`.
+- **Resultado:** pérdida de validación en cada evaluación (nats por token; en negrita, el mínimo de cada run).
+
+  | Paso | Épocas | 750 pasos | 1000 pasos | 1500 pasos | EXP-007 (3000 pasos) |
+  | --- | --- | --- | --- | --- | --- |
+  | 125 | 1,6 | 6,185 | 6,185 | 6,185 | — |
+  | 250 | 3,3 | 4,525 | 4,512 | 4,504 | 4,500 |
+  | 375 | 4,9 | 4,059 | 4,028 | 4,012 | — |
+  | 500 | 6,5 | 3,863 | 3,820 | 3,800 | 3,791 |
+  | 625 | 8,1 | 3,775 | 3,717 | 3,703 | — |
+  | 750 | 9,8 | **3,740** | 3,671 | **3,675** | **3,698** |
+  | 875 | 11,4 | | 3,649 | 3,689 | — |
+  | 1000 | 13,0 | | **3,642** | 3,735 | 3,887 |
+  | 1500 | 19,5 | | | 3,927 | 4,764 |
+
+  | Run | Mejor val | Paso | Perplejidad | Train en ese paso | Tiempo total |
+  | --- | --- | --- | --- | --- | --- |
+  | 750 pasos | 3,740 | 750 | 42,1 | 3,437 | 93 s |
+  | **1000 pasos** | **3,642** | 1000 | **38,2** | 3,051 | 131 s |
+  | 1500 pasos | 3,675 | 750 | 39,4 | 3,130 | 199 s |
+  | EXP-007 (3000 pasos) | 3,698 | 750 | 40,4 | 3,203 | 438 s |
+
+  - Las tres primeras evaluaciones casi coinciden entre runs (6,185 en el paso 125): mismos pesos iniciales y mismos lotes; las diferencias crecen a medida que los calendarios de la tasa de aprendizaje se separan.
+  - Muestras greedy sobre el mismo fragmento de val: la de 1000 pasos combina vocabulario del libro («los galeotes», «los caballeros andantes», «un gigante»); las de 750 y 1500 (paso 750) caen en un bucle («por lo que yo… me ha dicho…»), típico de la decodificación greedy en modelos chicos.
+- **Conclusión:**
+  - **El mejor modelo es el de 1000 pasos:** validación 3,642 (perplejidad 38,2), 0,056 nats por debajo de EXP-007 (perplejidad −5,5 %), en 131 s. Se exporta su checkpoint final (ADR-018).
+  - **Predicción:** acertó el ganador (1000 pasos) y su rango (3,55–3,65, en el borde alto). Falló el orden de los otros dos: esperaba 750 cerca del mejor y 1500 último, y fue al revés (750: 3,740; 1500: 3,675).
+  - **Por qué 750 pasos queda peor que el paso 750 de los demás:** con un calendario corto la tasa de aprendizaje baja antes, y el modelo aprende menos (train 3,44 contra 3,13–3,20 en el mismo paso). Bajar la tasa ayuda solo si antes hubo suficiente aprendizaje: con 750 pasos el modelo queda **subentrenado**, no afinado.
+  - **Con 1000 pasos los dos efectos se equilibran:** la validación sigue bajando hasta el último paso (3,649 → 3,642), con la tasa ya en el mínimo, y termina antes de que empiece la memorización. Con 1500, a partir del paso 875 vuelve a sobreajustar.
+  - El margen entre runs es chico (0,03–0,10 nats); con un solo run por duración no hay forma de medir cuánto es ruido. La conclusión práctica (exportar 1000 pasos) no cambia si el orden de los otros dos fuera ruido.
+- **Qué probar después:** con tiempo, duraciones intermedias (1100–1250 pasos) y varias semillas por duración para medir la dispersión; y la tarea extra de más datos, que ataca la causa del sobreajuste en lugar de esquivarla.

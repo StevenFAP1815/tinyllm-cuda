@@ -23,6 +23,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [015](#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo) | BPE multihilo: histogramas locales y fusión con prefijo | Aceptado | 1.4 |
 | [016](#adr-016-colab-como-máquina-de-medición-la-laptop-solo-si-alcanza-el-tiempo) | Colab como máquina de medición; la laptop solo si alcanza el tiempo | Aceptado | 1.4 |
 | [017](#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan) | BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan | Aceptado | 1.5 |
+| [018](#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario) | Modelo exportado: 1000 pasos (detención por duración del calendario) | Aceptado | 2.2 |
 
 ---
 
@@ -264,3 +265,18 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Límite `V ≤ 4096` (tabla de 64 MiB) e índices de 32 bits (texto < 4 GiB).
   - Una racha de `L` tokens iguales cuesta O(L²) en la búsqueda hacia atrás; un texto patológico (un solo byte repetido millones de veces) sería lento, aunque correcto.
   - La emulación crea 256 hilos de sistema por lanzamiento: las pruebas usan textos y vocabularios chicos (la reducción recorre `V×V` celdas por iteración).
+
+## ADR-018: Modelo exportado: 1000 pasos (detención por duración del calendario)
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** con la configuración de partida (3000 pasos) el modelo memoriza el corpus: la validación toca fondo en el paso 750 (3,698) y termina en 6,82 (EXP-007). El corpus tiene 629 855 tokens de entrenamiento para 5,08 M de parámetros. La arquitectura, `model.py` y `train.py` no se modifican (ADR-001), así que no hay *dropout* ni otra regularización que agregar.
+- **Decisión:** exportar el checkpoint final del run de **1000 pasos** (`MyDrive/tinyllm/runs/steps-1000/ckpts/step-01000.pt`, igual a su `ckpt.pt`): validación 3,642, perplejidad 38,2, el mejor de EXP-007 y EXP-008. El resto de la configuración queda en los valores por defecto (d_model 256, 6 capas, 4 cabezas, contexto 256, semilla 1337, FP32).
+- **Alternativas:**
+  - El paso 750 del run de 3000 pasos: peor validación (3,698) y cortado con la tasa de aprendizaje todavía alta.
+  - El checkpoint final de 3000 pasos: perplejidad 916 en validación; recita el entrenamiento.
+  - Más corpus (otros textos de dominio público con el mismo tokenizer): ataca la causa, pero cuesta medio día; queda como tarea extra del calendario.
+  - Barrer más duraciones y semillas: el margen restante es de centésimas de nat y no cambia el motor.
+- **Consecuencias:**
+  - La corrección del motor no depende de esta elección: CPU y GPU se validan contra los logits y los tokens greedy que `export.py` calcula con estos mismos pesos (2.3).
+  - El modelo sigue siendo chico para el corpus: el texto generado tiene la forma del Quijote pero poca coherencia, y con greedy puede entrar en bucles. Es lo esperable con 5 M de parámetros y se declara en el informe.
+  - Los runs de 750 y 1500 pasos y el de 3000 quedan en Drive como evidencia de EXP-007 y EXP-008; sus checkpoints intermedios se pueden borrar si falta espacio.

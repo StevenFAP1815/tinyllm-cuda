@@ -12,6 +12,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | CMake + CTest | ≥ 3.18 | build multiplataforma y registro de pruebas | raíz y cada carpeta | 0.1 |
 | GoogleTest | 1.15.2 | pruebas unitarias e integración; oráculos independientes (BPE) | `tests/` | 0.1 |
 | Python 3 (biblioteca estándar) + `unittest` | ≥ 3.8 | preparación de datos y sus pruebas | `scripts/`, `tests/python` | 1.1 |
+| NumPy | la de Colab | leer los ids `uint16` en los notebooks y en `train.py` | `notebooks/`, `reference/` | 1.3 |
 | Proyecto Gutenberg | ebook #2000 | corpus en español de dominio público | `prepare_corpus.py` | 1.1 |
 | ThreadSanitizer / AddressSanitizer | gcc 13 | carreras de datos y accesos inválidos | `-DTINYLLM_SANITIZER=` | 0.5 |
 | `cuda_compat.h` | propio | correr kernels CUDA sin GPU | todos los `.cu` | 0.5 |

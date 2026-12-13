@@ -19,6 +19,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [011](#adr-011-preparación-del-corpus-nfc-un-párrafo-por-línea-y-división-contigua) | Preparación del corpus: NFC, un párrafo por línea y división contigua | Aceptado | 1.1 |
 | [012](#adr-012-se-conserva-el-índice-del-libro-en-el-corpus) | Se conserva el índice del libro en el corpus | Aceptado (hipótesis comprobada) | 1.1 / 1.2 |
 | [013](#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu) | Reglas del BPE compartidas por CPU y GPU | Aceptado | 1.2 |
+| [014](#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids) | Encode por rango y formatos del tokenizer y de los ids | Aceptado | 1.3 |
 
 ---
 
@@ -167,3 +168,19 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Algoritmo incremental (lista enlazada + cola de prioridad, solo actualiza los pares vecinos de cada fusión): mucho más rápido en CPU, pero es otro algoritmo y la comparación con la GPU dejaría de ser justa. Se menciona en el informe como optimización conocida.
   - Contar sin solapamiento: complica el conteo paralelo (hay que resolver las rachas antes de contar).
 - **Consecuencias:** las pruebas comparan fusión por fusión contra un oráculo directo (`std::map` + vector nuevo en cada paso); la 1.4 y la 1.5 se validan con ese mismo criterio. En GPU, la fusión de rachas (`aaaa`) necesita saber la paridad de cada posición dentro de su racha: es el punto delicado de la 1.5.
+
+## ADR-014: Encode por rango y formatos del tokenizer y de los ids
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** el tokenizer entrenado tiene que poder guardarse, cargarse en el motor y en el servidor, y producir los ids con los que PyTorch entrena el modelo (etapa 2). Codificar un texto debe dar exactamente la misma segmentación que vio el entrenamiento; si no, el modelo recibiría en inferencia secuencias de ids que nunca vio.
+- **Decisión:**
+  - **Encode = aplicar las fusiones por rango**, cada una de izquierda a derecha (las reglas de ADR-013). Se implementa con una lista doblemente enlazada y un montículo de candidatos `(rango, posición)`: sale el menor rango y, a igual rango, el de más a la izquierda. Los candidatos obsoletos se descartan al salir. Es O(n log n). Es equivalente a la pasada fusión por fusión porque un par de rango `r` solo puede crearse fusionando pares de rango menor.
+  - **Formato del tokenizer** (`.bpe`, texto ASCII): `tinyllm-bpe 1`, `merges <M>` y `M` líneas `izquierda derecha`. El vocabulario no se guarda, se reconstruye (los 256 bytes más una concatenación por fusión). La carga valida la cabecera, la versión, la cantidad, los ids (cada fusión solo puede usar ids anteriores), los duplicados y los datos sobrantes.
+  - **Formato de los ids** (`.bin`): `uint16` *little-endian* sin cabecera. En Python se lee con `numpy.fromfile(ruta, dtype="<u2")`.
+  - **Streaming:** `Utf8StreamDecoder` retiene los bytes de un carácter partido entre dos tokens hasta que llega el resto; los bytes inválidos salen como U+FFFD. Es lo que usará el servidor (etapa 6) para enviar texto token a token.
+- **Alternativas:**
+  - Encode con una pasada completa por fusión: correcto, pero O(n · fusiones). Queda en las pruebas como oráculo.
+  - Encode con «el par de menor rango presente, todas sus apariciones» (como minbpe): da el mismo resultado, pero recorre la secuencia en cada paso.
+  - Guardar el tokenizer en JSON o con el vocabulario explícito: más difícil de validar y con dos fuentes de verdad (fusiones y vocabulario) que podrían contradecirse.
+  - Ids en `int32` o con cabecera: el doble de espacio, o un formato propio que habría que parsear en Python; con V = 1024, `uint16` sobra.
+- **Consecuencias:** `encode(train.txt)` reproduce exactamente los tokens del entrenamiento (lo verifican las pruebas y el contador de tokens). El archivo `.bpe` se puede leer en Python con 10 líneas, sin depender del C++. Si V supera 65 536, `tinyllm_encode` lo rechaza.

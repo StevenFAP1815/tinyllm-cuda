@@ -68,5 +68,5 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Diagnóstico:** se buscaba la segunda aparición exacta del primer título (`Capítulo primero. Que trata de…`) como párrafo completo; esa segunda aparición no existe tal cual en el cuerpo.
 - **Causa:** el chequeo suponía que el título del índice y el encabezado del cuerpo son el mismo párrafo, y no se verificó con el texto real (solo con un corpus sintético que sí cumplía esa suposición).
 - **Solución:** la región preliminar se define como todo lo anterior al primer párrafo de más de 400 caracteres, y el notebook imprime su inicio, su final y cuántos títulos contiene para comprobarla a ojo.
-- **Verificación:** con el corpus sintético detecta el índice y marca los títulos memorizados; pendiente de la corrida real.
+- **Verificación:** con el corpus sintético detecta el índice y marca los títulos memorizados; con el corpus real encuentra 143 párrafos que van de la portada a la «Tasa», con el último título del índice justo antes. Además se vio por qué falló la primera versión: los títulos del índice no llevan la palabra «Capítulo».
 - **Aprendizaje:** un chequeo que devuelve "0 problemas" tiene que mostrar también qué miró; si no, un fallo silencioso parece un éxito.

@@ -17,7 +17,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [009](#adr-009-protocolo-de-medición-y-formato-de-resultados) | Protocolo de medición y formato de resultados | Aceptado | 0.3 |
 | [010](#adr-010-persistencia-en-drive-con-un-sello-por-sesión) | Persistencia en Drive con un sello por sesión | Aceptado | 0.4 |
 | [011](#adr-011-preparación-del-corpus-nfc-un-párrafo-por-línea-y-división-contigua) | Preparación del corpus: NFC, un párrafo por línea y división contigua | Aceptado | 1.1 |
-| [012](#adr-012-se-conserva-el-índice-del-libro-en-el-corpus) | Se conserva el índice del libro en el corpus | Aceptado (hipótesis abierta) | 1.1 / 1.2 |
+| [012](#adr-012-se-conserva-el-índice-del-libro-en-el-corpus) | Se conserva el índice del libro en el corpus | Aceptado (hipótesis comprobada) | 1.1 / 1.2 |
 | [013](#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu) | Reglas del BPE compartidas por CPU y GPU | Aceptado | 1.2 |
 
 ---
@@ -139,13 +139,14 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 
 ## ADR-012: Se conserva el índice del libro en el corpus
 
-- **Fecha:** 13 dic 2026 · **Estado:** Aceptado, con una hipótesis abierta que se comprueba en la 1.2
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado; hipótesis comprobada en la 1.2 (EXP-003)
 - **Contexto:** `train.txt` empieza con el índice del libro: ~126 títulos de capítulo que luego se repiten en el cuerpo. Son texto duplicado, estimado en menos del 1 % del corpus (EXP-002). El BPE cuenta pares de bytes, así que un texto repetido empuja sus pares hacia arriba.
 - **Decisión:** dejar el índice tal como está.
   - A favor: quitarlo exige una regla específica de este archivo (dónde empieza y dónde acaba el índice), frágil si cambia la edición de Gutenberg; su peso en los conteos es despreciable; los títulos también aparecen en el cuerpo, así que no introduce vocabulario nuevo.
   - En contra: duplica algunos pares y el modelo verá esos títulos dos veces al entrenar.
 - **Hipótesis comprobable:** si el índice influyera, el BPE aprendería tokens largos (títulos o trozos de título) cuyas apariciones caen mayormente en la región del índice. El notebook `02_bpe_cpu.ipynb` lo mide: para cada token de 6 bytes o más calcula qué fracción de sus apariciones está en el índice.
 - **Criterio de revisión:** si aparecen tokens de título que viven sobre todo en el índice, se quita el índice en `prepare_corpus.py` y este ADR se marca como reemplazado.
+- **Resultado (EXP-003):** la región preliminar (portada + índice, hasta la «Tasa») ocupa 143 párrafos y 12 746 caracteres, el **0,67 %** de train. De los 140 tokens de 6 bytes o más, **ninguno** tiene la mitad de sus apariciones en esa región, y los más largos son fórmulas de diálogo (`—respondió Sancho`), no títulos. Se mantiene la decisión.
 - **Alternativas:** quitar el índice con una regla ad hoc (frágil); quitar todas las líneas duplicadas (también borraría diálogos y fórmulas repetidas legítimas del libro).
 - **Consecuencias:** el corpus queda igual que en EXP-002 (mismo SHA-256); la decisión tiene una prueba objetiva en lugar de quedar como opinión.
 

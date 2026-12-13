@@ -88,5 +88,6 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **La predicción falló en el orden, no en el fondo.** Los pares ASCII más comunes (`e` + espacio, 63 786) pesan mucho más que cualquier acento (`í`, 11 255): los acentos llegan entre las fusiones 20 y 40, no primero. Lo que decide es la frecuencia del par, no que los bytes "pertenezcan" al mismo carácter.
   - Sin pretokenización el BPE aprende fórmulas de diálogo enteras (`—dijo·don·Quijote`): es la consecuencia esperada de ADR-013 y le da al modelo unidades de texto muy frecuentes del Quijote.
   - 3,5 s es la línea base que deben batir CPU-mt (1.4) y GPU (1.5).
-  - Índice (ADR-012): la primera versión del chequeo no detectó la región (ver P-006); la lista de tokens largos no muestra títulos. Queda pendiente la cifra exacta con el chequeo corregido.
-- **Qué probar después:** repetir el chequeo del índice con la detección corregida; en la 1.3, medir la compresión sobre `val.txt`.
+  - Índice (ADR-012): la región preliminar (portada + índice, hasta la «Tasa») son 143 párrafos y 12 746 caracteres, el 0,67 % de train. **0 de 140** tokens de 6 bytes o más viven mayormente en ella: el índice no influye en las fusiones y se conserva. (La primera versión del chequeo no detectó la región: P-006.)
+  - Detalle: los títulos del índice no empiezan con «Capítulo» (0 en la región, 111 en todo train); el índice lista solo el texto del título.
+- **Qué probar después:** en la 1.3, medir la compresión sobre `val.txt`; en la 1.4 y la 1.5, comparar contra los 3,53 s.

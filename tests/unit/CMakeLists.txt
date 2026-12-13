@@ -1,2 +1,5 @@
 tinyllm_add_test(test_build_info test_build_info.cpp LIBS tinyllm_common)
 tinyllm_add_test(test_cuda_compat test_cuda_compat.cu LIBS tinyllm_cuda_compat)
+tinyllm_add_test(test_model_config test_model_config.cpp LIBS tinyllm_common)
+tinyllm_add_test(test_tensor test_tensor.cpp LIBS tinyllm_common)
+tinyllm_add_test(test_thread_pool test_thread_pool.cpp LIBS tinyllm_common)

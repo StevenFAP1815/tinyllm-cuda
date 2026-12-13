@@ -91,3 +91,24 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Índice (ADR-012): la región preliminar (portada + índice, hasta la «Tasa») son 143 párrafos y 12 746 caracteres, el 0,67 % de train. **0 de 140** tokens de 6 bytes o más viven mayormente en ella: el índice no influye en las fusiones y se conserva. (La primera versión del chequeo no detectó la región: P-006.)
   - Detalle: los títulos del índice no empiezan con «Capítulo» (0 en la región, 111 en todo train); el índice lista solo el texto del título.
 - **Qué probar después:** en la 1.3, medir la compresión sobre `val.txt`; en la 1.4 y la 1.5, comparar contra los 3,53 s.
+
+## EXP-004: tokenizer final, compresión en validación y velocidad de encode
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.3 · Colab (CPU, Intel Xeon @ 2,20 GHz). Sesión `20261213-043600`.
+- **Pregunta y lo que esperaba:** ¿el vocabulario aprendido en train comprime igual un texto que no vio? Esperaba una compresión algo peor en val, porque es el final del libro (ADR-011).
+- **Qué cambié:** nada; se guardó el tokenizer y se codificó el corpus completo.
+- **Cómo lo medí:** `notebooks/03_tokenizer.ipynb`: `tinyllm_bpe_train --save` y `tinyllm_encode --repeat 10` sobre train y val; lectura de los `.bin` desde Python con NumPy.
+- **Resultado:**
+
+  | Parte | Bytes | Tokens | Bytes/token | Tokens distintos | Encode (mediana de 10) |
+  | --- | --- | --- | --- | --- | --- |
+  | train | 1 946 195 | 629 855 | 3,090 | 848 de 1024 | 949 ms (2,1 MB/s) |
+  | val | 216 352 | 70 514 | 3,068 | 829 de 1024 | 104 ms (2,1 MB/s) |
+
+  - `encode(train)` da los mismos 629 855 tokens que el entrenamiento (EXP-003); ida y vuelta exacta en los dos archivos; Python reconstruye `val.txt` desde `val.bin` y el `.bpe`.
+  - Entrenamiento del BPE en esta máquina: **8 904 ms** (1 corrida), contra 3 530 ms en la AMD EPYC 7B12 de EXP-003.
+- **Conclusión:**
+  - **El vocabulario generaliza:** val comprime incluso un poco mejor que train (3,068 contra 3,090 bytes/token, −0,7 %). La predicción de que sería peor no se cumplió: el final del libro tiene el mismo estilo y los mismos personajes.
+  - **176 tokens nunca aparecen en train** (848 de 1024): son tokens intermedios que fusiones posteriores consumen siempre (por ejemplo, un prefijo que solo existe dentro de una palabra más larga). Sus filas del embedding no recibirán gradiente en la etapa 2; se espera verlas cerca de su inicialización.
+  - **La CPU de Colab cambia entre sesiones** (AMD EPYC contra Intel Xeon) y el mismo entrenamiento tarda 2,5× más. Los tiempos de CPU solo se comparan dentro de una misma sesión, y cada resultado guarda el modelo de CPU (`cpu.txt`). Esto aplica a las comparaciones de la 1.4 y la 1.5.
+  - Encode tarda ~9× menos que entrenar en la misma máquina (949 ms contra 8,9 s); 2,1 MB/s alcanza de sobra para prompts del servidor.
+- **Qué probar después:** en la 1.4 y la 1.5, medir CPU-seq, CPU-mt y GPU en la **misma** sesión; en la etapa 2, revisar las filas del embedding de los 176 tokens sin uso.

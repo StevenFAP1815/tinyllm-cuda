@@ -1,15 +1,16 @@
 // Entrena el BPE secuencial de CPU sobre un archivo y muestra un informe de las fusiones.
 //
 //   tinyllm_bpe_train --input data/corpus/train.txt [--vocab-size 1024] [--min-frequency 2]
-//                     [--repeat 1] [--top 30] [--merges-tsv merges.tsv]
+//                     [--repeat 1] [--top 30] [--merges-tsv merges.tsv] [--save tokenizer.bpe]
 //
 // --repeat N entrena N veces y reporta la mediana del tiempo (steady_clock). La medición
 // formal, con calentamiento y CSV, se hace en la etapa 7 con el harness de bench/.
-// --merges-tsv escribe una fusión por línea para analizarla; el formato definitivo del
-// tokenizer serializado llega en la subetapa 1.3.
+// --merges-tsv escribe una fusión por línea para analizarla; --save guarda el tokenizer en el
+// formato de ADR-014, el que leen tinyllm_encode y el motor.
 
 #include "tinyllm/common/stopwatch.h"
 #include "tinyllm/tokenizer/bpe_trainer.h"
+#include "tinyllm/tokenizer/tokenizer.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -30,6 +31,7 @@ namespace {
 struct Args {
     std::string input;
     std::string merges_tsv;
+    std::string save;
     int vocab_size = 1024;
     std::uint64_t min_frequency = 2;
     int repeat = 1;
@@ -39,7 +41,7 @@ struct Args {
 [[noreturn]] void usage(const char* msg) {
     std::cerr << "error: " << msg << "\n"
               << "uso: tinyllm_bpe_train --input <archivo> [--vocab-size N] [--min-frequency N]\n"
-              << "                        [--repeat N] [--top N] [--merges-tsv <archivo>]\n";
+              << "                        [--repeat N] [--top N] [--merges-tsv <archivo>] [--save <archivo>]\n";
     std::exit(2);
 }
 
@@ -53,6 +55,7 @@ Args parse(int argc, char** argv) {
         };
         if (k == "--input") a.input = value();
         else if (k == "--merges-tsv") a.merges_tsv = value();
+        else if (k == "--save") a.save = value();
         else if (k == "--vocab-size") a.vocab_size = std::stoi(value());
         else if (k == "--min-frequency") a.min_frequency = std::stoull(value());
         else if (k == "--repeat") a.repeat = std::max(1, std::stoi(value()));
@@ -131,6 +134,10 @@ int main(int argc, char** argv) {
                 << result.vocab[m.id].size() << '\t' << printable_token(result.vocab[m.id]) << '\n';
         }
         std::printf("\nFusiones escritas en %s\n", args.merges_tsv.c_str());
+    }
+    if (!args.save.empty()) {
+        Tokenizer::from_training(result).save(args.save);
+        std::printf("Tokenizer guardado en %s\n", args.save.c_str());
     }
     return 0;
 }

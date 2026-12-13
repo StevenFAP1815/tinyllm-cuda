@@ -46,8 +46,8 @@ Entrada: embedding de token + embedding de posición. Salida: LayerNorm final y
 ```mermaid
 flowchart LR
     G[Gutenberg #2000] -->|prepare_corpus.py| C[data/corpus<br/>train.txt · val.txt · corpus_stats.json]
-    C -->|tinyllm_bpe_train CPU-seq · GPU *pendiente*| V[merges + vocab]
-    C --> I[IDs de token *pendiente*]
+    C -->|tinyllm_bpe_train --save| V[data/tokenizer<br/>quijote-1024.bpe]
+    C -->|tinyllm_encode| I[data/tokens<br/>train.bin · val.bin, uint16]
     V --> I
     I -->|train.py en la T4 *pendiente*| W[pesos]
     W -->|export.py *pendiente*| B[binario + referencias]
@@ -71,7 +71,7 @@ flowchart TB
         ST[stats + measure + gpu_timer]
         RS[CSV + entorno JSON]
     end
-    TOK[tinyllm_tokenizer<br/>BPE: entrenamiento CPU-seq]
+    TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq · encode/decode · .bpe]
     ENG[engine CPU/GPU *pendiente*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
@@ -90,14 +90,14 @@ flowchart TB
 | --- | --- | --- |
 | `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare, Stopwatch, ThreadPool, cuda_compat.h | Hecho (0.1, 0.2, 0.5) |
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
-| `apps/` | `tinyllm_info`, `tinyllm_bpe_train` | Hecho (0.1, 1.2) |
+| `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
-| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)) | En curso (1.2) |
+| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2, 1.3) |
 | `src/engine`, `src/sampling`, `src/server` | partes B a D del brief | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus) | Hecho (0.4, 1.1, 1.2) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive) | Hecho (0.4, 1.1, 1.2, 1.3) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ### Entrenamiento del BPE (CPU-seq)
@@ -115,6 +115,20 @@ flowchart LR
 Cada paso es O(n) sobre la secuencia, que se acorta con cada fusión. Los mismos tres pasos son
 los kernels de la 1.5: histograma con `atomicAdd`, reducción del máximo y compactación con *scan*.
 
+### Codificación (encode)
+
+```mermaid
+flowchart LR
+    X[texto] --> B[bytes como ids 0-255<br/>en lista enlazada]
+    B --> H[montículo de candidatos<br/>rango, posición]
+    H -->|sale el menor rango,<br/>el más a la izquierda| F[fusionar y empujar<br/>los dos pares vecinos nuevos]
+    F --> H
+    H -->|vacío| O[ids]
+```
+
+`decode` concatena los bytes de cada id. En streaming, `Utf8StreamDecoder` solo entrega
+caracteres UTF-8 completos.
+
 ## 5. Modos de compilación
 
 | Modo | Comando | Kernels `.cu` | Uso |
@@ -126,5 +140,10 @@ los kernels de la 1.5: histograma con `atomicAdd`, reducción del máximo y comp
 Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) y [ADR-005](design-decisions.md#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda).
 
 ## 6. Disposiciones de datos
+
+| Dato | Formato | Dónde |
+| --- | --- | --- |
+| Tokenizer | texto: `tinyllm-bpe 1`, `merges M`, M líneas `a b` | `data/tokenizer/*.bpe` |
+| Ids de entrenamiento | `uint16` little-endian, sin cabecera | `data/tokens/{train,val}.bin` |
 
 *(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote, formato del binario exportado.)*

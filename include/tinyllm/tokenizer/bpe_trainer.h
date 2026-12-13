@@ -68,6 +68,30 @@ BpeTrainResult train_bpe(std::string_view text, const BpeTrainConfig& config = {
 // el resultado no depende de dónde caen los bordes entre hilos.
 BpeTrainResult train_bpe_mt(std::string_view text, const BpeTrainConfig& config, ThreadPool& pool);
 
+// Tiempos del BPE en GPU por fase, medidos con eventos CUDA y sumados en todas las iteraciones.
+struct BpeGpuTimings {
+    double upload_ms = 0;    // copia del texto a la GPU (H2D)
+    double count_ms = 0;     // limpiar la tabla V x V y contar los pares con atomicAdd
+    double argmax_ms = 0;    // reducción del mejor par y su copia al host (D2H, 8 bytes)
+    double merge_ms = 0;     // fusión: contar por bloque -> prefijo -> escribir, y la nueva longitud
+    double download_ms = 0;  // copia de los tokens finales al host (D2H)
+    int iterations = 0;      // fusiones aprendidas
+};
+
+// Versión GPU (subetapa 1.5, ADR-017): mismas reglas y mismo resultado que train_bpe. Por
+// iteración: histograma de pares con atomicAdd, reducción del máximo y fusión con
+// contar -> prefijo exclusivo -> escribir (compactación con scan). Sin CUB ni Thrust.
+// Sin nvcc corre emulada en CPU con cuda_compat.h: sirve para probar, nunca para medir.
+// Lanza std::invalid_argument si vocab_size > kMaxGpuVocabSize (la tabla V x V vive en la GPU).
+inline constexpr int kMaxGpuVocabSize = 4096;  // tabla de 64 MiB
+BpeTrainResult train_bpe_gpu(std::string_view text, const BpeTrainConfig& config,
+                             BpeGpuTimings* timings = nullptr);
+
+// ¿Hay dónde ejecutar train_bpe_gpu? Con nvcc, si hay GPU y driver; emulado, siempre.
+bool bpe_gpu_available();
+// true si los kernels corren emulados en CPU (compilación sin nvcc).
+bool bpe_gpu_emulated();
+
 // Une los bytes de cada token. decode(result.tokens) reproduce el texto de entrenamiento.
 std::string decode_tokens(const std::vector<std::string>& vocab, const std::vector<TokenId>& tokens);
 

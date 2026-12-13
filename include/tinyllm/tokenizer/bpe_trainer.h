@@ -16,6 +16,8 @@
 //
 // No hay pretokenización: el texto entero es una sola secuencia de bytes.
 
+#include "tinyllm/common/thread_pool.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -56,6 +58,15 @@ struct BpeTrainResult {
 
 // Entrena el BPE sobre `text` (bytes arbitrarios; no se exige UTF-8 válido).
 BpeTrainResult train_bpe(std::string_view text, const BpeTrainConfig& config = {});
+
+// Versión multihilo (subetapa 1.4, ADR-015): mismas reglas y mismo resultado que train_bpe
+// para cualquier número de hilos. Cada iteración:
+//   1. conteo en histogramas locales por hilo (sin atómicas) y reducción de las celdas tocadas;
+//   2. fusión en paralelo: cada hilo cuenta cuántos tokens produce su tramo, un prefijo
+//      exclusivo da los desplazamientos y cada hilo escribe su tramo en el búfer de salida.
+// Las rachas del mismo token (a == b) se resuelven por paridad dentro de la racha, así que
+// el resultado no depende de dónde caen los bordes entre hilos.
+BpeTrainResult train_bpe_mt(std::string_view text, const BpeTrainConfig& config, ThreadPool& pool);
 
 // Une los bytes de cada token. decode(result.tokens) reproduce el texto de entrenamiento.
 std::string decode_tokens(const std::vector<std::string>& vocab, const std::vector<TokenId>& tokens);

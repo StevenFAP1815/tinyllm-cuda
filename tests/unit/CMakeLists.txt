@@ -1,1 +1,2 @@
 tinyllm_add_test(test_build_info test_build_info.cpp LIBS tinyllm_common)
+tinyllm_add_test(test_cuda_compat test_cuda_compat.cu LIBS tinyllm_cuda_compat)

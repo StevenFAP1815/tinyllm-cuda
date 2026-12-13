@@ -4,7 +4,8 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 0** (fundaciones).
+> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq y CPU-mt,
+> codificar/decodificar y formato `.bpe` listos.
 
 ## Requisitos
 
@@ -43,8 +44,28 @@ Opciones de CMake:
 
 ## Colab
 
-`notebooks/00_setup_colab.ipynb` prepara una sesión con T4: monta Drive, clona la rama indicada,
-compila, ejecuta todas las pruebas y guarda el entorno y `bench_memory` en `MyDrive/tinyllm/`.
+Las tablas del informe se miden en Colab, con CPU y GPU en la misma sesión; la laptop solo
+aporta una tabla aparte y opcional (ADR-016). Cada notebook es autocontenido (monta Drive y
+clona la rama indicada en `BRANCH`):
+
+| Notebook | Qué hace | Deja en `MyDrive/tinyllm/` |
+| --- | --- | --- |
+| `00_setup_colab.ipynb` | compila, corre todas las pruebas y `bench_memory` en la T4 | `results/raw/<sello>/` |
+| `01_corpus.ipynb` | descarga y limpia el Quijote, divide 90/10 | `data/corpus/` |
+| `02_bpe_cpu.ipynb` | entrena el BPE y analiza las fusiones | `results/raw/<sello>/bpe_cpu_seq/` |
+| `03_tokenizer.ipynb` | guarda el tokenizer y codifica train/val a ids | `data/tokenizer/`, `data/tokens/` |
+| `04_bpe_cpu_mt.ipynb` | compara BPE secuencial y multihilo en la misma sesión | `results/raw/<sello>/bpe_cpu_mt/` |
+
+## Tokenizer
+
+```bash
+# Entrenar 768 fusiones y guardar el tokenizer
+./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --vocab-size 1024 --save quijote-1024.bpe
+# Lo mismo con 2 hilos, verificando que las fusiones coinciden con la versión secuencial
+./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --threads 2 --compare
+# Codificar un texto a ids uint16 (y verificar la ida y vuelta)
+./build/apps/tinyllm_encode --tokenizer quijote-1024.bpe --input data/corpus/val.txt --output val.bin
+```
 
 ## Código CUDA sin GPU
 
@@ -64,7 +85,7 @@ En CMake, `tinyllm_target_cuda_sources(objetivo archivos.cu...)` elige el modo s
 ```
 include/tinyllm/   interfaces públicas de cada módulo (common, tokenizer, engine, sampling, server)
 src/               implementación; cada módulo es una biblioteca estática
-apps/              ejecutables (tinyllm_info, y luego cli, servidor y benchmarks)
+apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode; luego cli y servidor)
 tests/unit/        una prueba por componente; cada kernel GPU contra su gemelo CPU
 tests/integration/ motor completo contra las salidas de referencia de PyTorch
 bench/             harness de benchmarks (mediana, dispersión, CSV)

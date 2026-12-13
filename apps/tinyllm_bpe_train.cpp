@@ -2,6 +2,10 @@
 //
 //   tinyllm_bpe_train --input data/corpus/train.txt [--vocab-size 1024] [--min-frequency 2]
 //                     [--repeat 1] [--top 30] [--merges-tsv merges.tsv] [--save tokenizer.bpe]
+//                     [--threads N] [--compare]
+//
+// --threads 0 (por defecto) usa CPU-seq; N >= 1 usa CPU-mt con N hilos. --compare corre también
+// CPU-seq en la misma sesión, verifica que las fusiones sean idénticas e informa la aceleración.
 //
 // --repeat N entrena N veces y reporta la mediana del tiempo (steady_clock). La medición
 // formal, con calentamiento y CSV, se hace en la etapa 7 con el harness de bench/.
@@ -18,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -36,12 +41,15 @@ struct Args {
     std::uint64_t min_frequency = 2;
     int repeat = 1;
     int top = 30;
+    int threads = 0;
+    bool compare = false;
 };
 
 [[noreturn]] void usage(const char* msg) {
     std::cerr << "error: " << msg << "\n"
               << "uso: tinyllm_bpe_train --input <archivo> [--vocab-size N] [--min-frequency N]\n"
-              << "                        [--repeat N] [--top N] [--merges-tsv <archivo>] [--save <archivo>]\n";
+              << "                        [--repeat N] [--top N] [--merges-tsv <archivo>] [--save <archivo>]\n"
+              << "                        [--threads N] [--compare]\n";
     std::exit(2);
 }
 
@@ -60,6 +68,8 @@ Args parse(int argc, char** argv) {
         else if (k == "--min-frequency") a.min_frequency = std::stoull(value());
         else if (k == "--repeat") a.repeat = std::max(1, std::stoi(value()));
         else if (k == "--top") a.top = std::max(0, std::stoi(value()));
+        else if (k == "--threads") a.threads = std::max(0, std::stoi(value()));
+        else if (k == "--compare") a.compare = true;
         else usage(("opción desconocida: " + k).c_str());
     }
     if (a.input.empty()) usage("--input es obligatorio");
@@ -85,22 +95,53 @@ int main(int argc, char** argv) {
     const Args args = parse(argc, argv);
     const std::string text = read_file(args.input);
 
+    const BpeTrainConfig config{args.vocab_size, args.min_frequency};
+    // Mediana de --repeat corridas de fn; deja el último resultado en `out`.
+    auto measure = [&](auto&& fn, BpeTrainResult& out) {
+        std::vector<double> t;
+        for (int r = 0; r < args.repeat; ++r) {
+            Stopwatch sw;
+            out = fn();
+            t.push_back(sw.elapsed_ms());
+        }
+        std::sort(t.begin(), t.end());
+        return std::vector<double>{t[t.size() / 2], t.front(), t.back()};
+    };
+
     BpeTrainResult result;
-    std::vector<double> times_ms;
-    for (int r = 0; r < args.repeat; ++r) {
-        Stopwatch sw;
-        result = train_bpe(text, {args.vocab_size, args.min_frequency});
-        times_ms.push_back(sw.elapsed_ms());
+    std::vector<double> times;
+    std::string impl = "CPU-seq";
+    std::unique_ptr<ThreadPool> pool;
+    if (args.threads >= 1) {
+        pool = std::make_unique<ThreadPool>(static_cast<std::size_t>(args.threads));
+        impl = "CPU-mt (" + std::to_string(args.threads) + " hilos)";
+        times = measure([&] { return train_bpe_mt(text, config, *pool); }, result);
+    } else {
+        times = measure([&] { return train_bpe(text, config); }, result);
     }
-    std::sort(times_ms.begin(), times_ms.end());
-    const double median_ms = times_ms[times_ms.size() / 2];
 
     std::printf("Entrada            : %s (%zu bytes)\n", args.input.c_str(), text.size());
     std::printf("Fusiones aprendidas: %zu (vocabulario %zu)\n", result.merges.size(), result.vocab_size());
     std::printf("Tokens finales     : %zu (%.3f bytes/token)\n", result.tokens.size(),
                 result.compression_ratio());
-    std::printf("Tiempo CPU-seq     : mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", median_ms,
-                times_ms.front(), times_ms.back(), args.repeat);
+    std::printf("Tiempo %-12s: mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", impl.c_str(), times[0],
+                times[1], times[2], args.repeat);
+
+    if (args.compare && args.threads >= 1) {
+        BpeTrainResult reference;
+        const auto seq_times = measure([&] { return train_bpe(text, config); }, reference);
+        bool same = reference.merges.size() == result.merges.size() && reference.tokens == result.tokens;
+        for (std::size_t k = 0; same && k < result.merges.size(); ++k) {
+            same = reference.merges[k].left == result.merges[k].left &&
+                   reference.merges[k].right == result.merges[k].right &&
+                   reference.merges[k].count == result.merges[k].count;
+        }
+        std::printf("Tiempo CPU-seq     : mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", seq_times[0],
+                    seq_times[1], seq_times[2], args.repeat);
+        std::printf("Aceleración        : %.2fx con %d hilos\n", seq_times[0] / times[0], args.threads);
+        std::printf("Fusiones idénticas : %s\n", same ? "sí" : "NO");
+        if (!same) return 1;
+    }
 
     std::printf("\nPrimeras %d fusiones:\n  rango    id  conteo  izquierda + derecha -> token\n", args.top);
     for (int k = 0; k < args.top && k < static_cast<int>(result.merges.size()); ++k) {

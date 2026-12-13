@@ -20,6 +20,8 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [012](#adr-012-se-conserva-el-índice-del-libro-en-el-corpus) | Se conserva el índice del libro en el corpus | Aceptado (hipótesis comprobada) | 1.1 / 1.2 |
 | [013](#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu) | Reglas del BPE compartidas por CPU y GPU | Aceptado | 1.2 |
 | [014](#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids) | Encode por rango y formatos del tokenizer y de los ids | Aceptado | 1.3 |
+| [015](#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo) | BPE multihilo: histogramas locales y fusión con prefijo | Aceptado | 1.4 |
+| [016](#adr-016-colab-como-máquina-de-medición-la-laptop-solo-si-alcanza-el-tiempo) | Colab como máquina de medición; la laptop solo si alcanza el tiempo | Aceptado | 1.4 |
 
 ---
 
@@ -184,3 +186,37 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Guardar el tokenizer en JSON o con el vocabulario explícito: más difícil de validar y con dos fuentes de verdad (fusiones y vocabulario) que podrían contradecirse.
   - Ids en `int32` o con cabecera: el doble de espacio, o un formato propio que habría que parsear en Python; con V = 1024, `uint16` sobra.
 - **Consecuencias:** `encode(train.txt)` reproduce exactamente los tokens del entrenamiento (lo verifican las pruebas y el contador de tokens). El archivo `.bpe` se puede leer en Python con 10 líneas, sin depender del C++. Si V supera 65 536, `tinyllm_encode` lo rechaza.
+
+## ADR-015: BPE multihilo: histogramas locales y fusión con prefijo
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** la 1.4 pide paralelizar el entrenamiento del BPE en CPU con el `ThreadPool` (sin espera activa) y obtener **exactamente** las mismas fusiones que CPU-seq (ADR-013), para cualquier número de hilos. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
+- **Decisión:**
+  - **Conteo map-reduce:** cada hilo cuenta su tramo de posiciones en su propio histograma `V×V` y anota las celdas que tocó; no hay atómicas ni bloqueos. La reducción suma solo las celdas tocadas (unas 40 000 por iteración, no V² = 1 M) y elige el mejor par con la regla de desempate de siempre.
+  - **Fusión en dos pasadas:** cada hilo cuenta cuántos tokens produce su tramo, un prefijo exclusivo (secuencial, T valores) da el desplazamiento de cada tramo, y cada hilo escribe el suyo en un búfer nuevo. Es el mismo esquema *contar → scan → escribir* de la compactación en GPU (1.5).
+  - **Rachas (`a == b`) por paridad:** en una racha de `a` que empieza en `r`, la fusión de izquierda a derecha ocurre en `r, r+2, r+4…`. Un hilo que empieza en medio de una racha busca hacia atrás su inicio y decide con la paridad; así el resultado no depende de dónde caen los bordes.
+  - **Tramos deterministas:** el tramo `k` de `T` es `[n·k/T, n·(k+1)/T)`, calculado por el propio código, no por el planificador.
+- **Alternativas:**
+  - Tabla global con `fetch_add` atómico: sin reducción, pero los pares calientes (`e·` aparece 63 000 veces) generan contención en la misma línea de caché.
+  - **Reducción paralela por filas** (el hilo `r` suma las filas `a % T == r`): se implementó y se midió; resultó **más lenta** (de 281 a 454–890 ms en total) porque cada hilo recorre las listas de todos los hilos y la división por `V` en cada celda pesa más que lo que se reparte. Se descartó.
+  - Repartir el conteo por filas (cada hilo lee toda la secuencia y solo cuenta sus filas): elimina la reducción, pero cada hilo lee la secuencia completa y el ancho de banda limita.
+- **Consecuencias:**
+  - Pruebas: CPU-mt coincide con CPU-seq en fusiones, conteos y tokens con 1, 2, 3, 4, 7 y 8 hilos, con rachas que cruzan los bordes, con más hilos que tokens y con texto UTF-8. Pasan limpias con TSan.
+  - Escala poco: en el contenedor de desarrollo (4 vCPU) da ~1,35× con 2 hilos y ~1,5× con 4. La reducción es secuencial y crece con T (ley de Amdahl), y el conteo es de acceso aleatorio limitado por memoria, como predijo EXP-001. En Colab (1 núcleo físico con 2 hilos SMT) es **más lento** que CPU-seq: 0,78× con 1 hilo y 0,74× con 2 (EXP-005); sin núcleos reales no hay paralelismo que pague el costo de la formulación paralela.
+  - Las cabeceras de `std::vector` contiguas compartidas entre hilos causaron *false sharing* (P-007): cada hilo llena su lista en una variable local.
+
+## ADR-016: Colab como máquina de medición; la laptop solo si alcanza el tiempo
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** CPU-mt da 0,74× en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con la entrega el 19 de diciembre.
+- **Decisión:**
+  - Todas las tablas del informe se miden en **Colab**, con CPU y GPU en la **misma sesión**: CPU-seq, CPU-mt (barrido de 1 a 2 hilos), GPU, Torch-CPU con los mismos hilos y Torch-GPU.
+  - La laptop queda como **experimento opcional, solo si alcanza el tiempo**, en una tabla aparte con su topología (`lscpu`), para mostrar el escalado de CPU-mt con núcleos reales. No bloquea ninguna subetapa.
+- **Por qué:**
+  - Todo debe reproducirse desde un notebook de Colab, y ese notebook reproduce cada tabla del informe; una cifra de la laptop no se puede reproducir así.
+  - El marcador compara el motor y PyTorch en la misma T4, y el punto de cruce CPU contra GPU de extremo a extremo (con copias PCIe) solo tiene sentido si la CPU y la GPU son las de la misma máquina.
+  - Medir en otra máquina está permitido si se informa por separado: es un añadido, no la base.
+- **Alternativas:**
+  - Laptop como CPU principal y T4 como GPU: máquinas distintas, sin PCIe común ni Torch-CPU comparable; el cruce no sería real.
+  - Medir siempre en las dos: duplica las corridas largas de CPU-seq y exige compilar en Windows (`cuda_compat.h` usa `__atomic` de GCC: WSL o MinGW).
+- **Consecuencias:** las aceleraciones de CPU-mt en Colab serán bajas o menores que 1; el informe las explica con la topología (1 núcleo físico, SMT, ancho de banda) en lugar de esconderlas. `scripts/bench_bpe_cpu.sh` queda listo para la medición opcional en la laptop.

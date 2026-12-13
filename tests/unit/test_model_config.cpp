@@ -34,6 +34,25 @@ TEST(ModelConfig, LargestScaleConfigIsAbout150M) {
     EXPECT_NEAR(params * 4 / 1e9, 0.6, 0.05);
 }
 
+TEST(ModelConfig, ParameterCountsMatchExportedModels) {
+    // Suma de numel() de cada modelo de PyTorch exportado en notebooks/07_export.ipynb. Si el
+    // conteo de C++ se desalinea, el cargador de pesos leería tensores corridos.
+    struct Case {
+        ModelConfig config;
+        long long pytorch_params;
+    };
+    const Case cases[] = {
+        {ModelConfig::trained(), 5'077'504},
+        {ModelConfig::scale(512, 6, 512), 19'723'264},
+        {ModelConfig::scale(512, 6, 512, 128), 19'723'264},  // la ventana no agrega parámetros
+        {ModelConfig::scale(768, 12, 1024), 86'693'376},
+        {ModelConfig::scale(1024, 12, 2048), 154'388'480},
+    };
+    for (const Case& c : cases) {
+        EXPECT_EQ(static_cast<long long>(c.config.num_parameters()), c.pytorch_params) << c.config.to_string();
+    }
+}
+
 TEST(ModelConfig, KvCacheBytes) {
     const ModelConfig c = ModelConfig::trained();
     // 2 (K y V) x 6 capas x 1 petición x 256 posiciones x 256 canales x 4 bytes = 3 MiB

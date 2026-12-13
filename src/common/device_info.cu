@@ -5,6 +5,14 @@
 
 namespace tinyllm {
 
+CudaVersions cuda_versions() {
+    CudaVersions v;
+    if (cudaRuntimeGetVersion(&v.runtime) != cudaSuccess) v.runtime = 0;
+    if (cudaDriverGetVersion(&v.driver) != cudaSuccess) v.driver = 0;
+    cudaGetLastError();
+    return v;
+}
+
 std::vector<DeviceInfo> query_devices() {
     int count = 0;
     // Sin GPU o sin driver (por ejemplo, compilar en una máquina sin GPU) no es un error

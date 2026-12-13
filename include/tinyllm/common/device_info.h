@@ -28,6 +28,13 @@ struct DeviceInfo {
     }
 };
 
+// Versiones de CUDA en formato 1000*mayor + 10*menor (12040 = 12.4). 0 si no hay CUDA o driver.
+struct CudaVersions {
+    int runtime = 0;
+    int driver = 0;
+};
+CudaVersions cuda_versions();
+
 // Lista las GPU visibles. Devuelve una lista vacía si no hay GPU o no hay driver;
 // nunca lanza excepción por ese motivo, para que las pruebas corran en cualquier máquina.
 std::vector<DeviceInfo> query_devices();

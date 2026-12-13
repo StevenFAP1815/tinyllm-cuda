@@ -30,3 +30,6 @@ __pycache__/
 
 # Mapa del proyecto (bitácora local, no se versiona)
 mapa-proyecto.html
+
+# Resultados crudos de cada sesión: viven en Drive o en la máquina que midió (ADR-010)
+results/raw/*/

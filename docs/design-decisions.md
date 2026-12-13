@@ -6,7 +6,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 
 | ADR | Título | Estado | Subetapa |
 | --- | --- | --- | --- |
-| [001](#adr-001-implementación-propia-de-los-archivos-de-referencia) | Implementación propia de los archivos de referencia | Aceptado | Plan |
+| [001](#adr-001-materiales-de-referencia-provistos-y-su-integración) | Materiales de referencia provistos y su integración | Aceptado | Plan / 2.1a |
 | [002](#adr-002-una-rama-y-un-pr-pequeño-por-subetapa) | Una rama y un PR pequeño por subetapa | Aceptado | Plan |
 | [003](#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) | Tres modos de compilación: CPU, emulado y CUDA | Aceptado | 0.1 / 0.5 |
 | [004](#adr-004-googletest-descargado-por-git-con-versión-fijada) | GoogleTest descargado por git con versión fijada | Aceptado | 0.1 |
@@ -26,16 +26,33 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 
 ---
 
-## ADR-001: Implementación propia de los archivos de referencia
+## ADR-001: Materiales de referencia provistos y su integración
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief da por provistos `reference/model.py`, `train.py`, `export.py`,
-  `bench_torch.py`, `server_example/` y `cuda_compat.h`, pero el curso no los entregó.
-- **Decisión:** escribirlos desde cero siguiendo al pie de la letra la especificación de la
-  sección 2 del brief, cada uno en la subetapa donde se usa por primera vez.
-- **Alternativas:** pedirlos al docente (bloquea el plazo de 7 días); usar una implementación
-  externa como nanoGPT (no coincide con la arquitectura: falta la convolución causal y la ventana).
-- **Consecuencias:** más trabajo, pero control total de la especificación. Se declara en el informe.
+- **Contexto:** el proyecto parte de materiales de referencia provistos:
+  - `reference/`: el modelo en PyTorch (`model.py`, la especificación del forward que reproducen
+    los motores en C++ y CUDA) y sus scripts de entrenamiento (`train.py`), exportación
+    (`export.py`) y medición (`bench_torch.py`).
+  - `server_example/tiny_server.cpp`: un servidor completo con un modelo de juguete, que muestra
+    la organización de la cola, el planificador y las métricas.
+  - `ec2/common/cuda_compat.h`: una cabecera de emulación de CUDA en CPU.
+- **Decisión:** copiar cada material **sin modificarlo**, en la subetapa donde se usa por primera vez:
+  - `reference/` y `server_example/` en la 2.1a; `cuda_compat.h` en `external/course/ec2/common/`,
+    y su integración con el código CUDA del proyecto en la 2.1b.
+  - Cada carpeta lleva un `SOURCE.md` (origen y uso) y un `SHA256SUMS`; `.gitattributes` las
+    guarda byte a byte, sin normalizar finales de línea.
+  - Lo propio (notebooks, pruebas, adaptaciones) vive fuera de esas carpetas; las rutas del proyecto
+    se pasan por argumentos (`--data`, `--out`, `--ckpt`), sin tocar los scripts.
+- **Alternativas:**
+  - Reescribir los scripts: riesgo de divergir de la especificación sin ganar nada a cambio.
+  - Adaptarlos en el lugar (rutas, opciones): se pierde la comparación directa con el original y
+    cualquier diferencia de resultados obligaría a revisar dos versiones.
+  - Una implementación externa como nanoGPT: otra arquitectura (sin la convolución causal ni la ventana).
+- **Consecuencias:**
+  - `sha256sum -c SHA256SUMS` demuestra en cualquier momento que los archivos siguen idénticos.
+  - Los motores se validan contra `reference.json`, que genera `export.py` con el mismo `model.py`.
+  - `train.py` lee `train.bin` y `val.bin` de `--data`; los ids del tokenizer propio (ADR-014)
+    ya tienen ese formato (`uint16` little-endian, sin cabecera) y se usan sin conversión.
 
 ## ADR-002: Una rama y un PR pequeño por subetapa
 

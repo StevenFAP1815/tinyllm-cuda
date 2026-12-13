@@ -240,7 +240,8 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Resolver las rachas con un *scan* segmentado: correcto en el peor caso, pero un kernel más; en el texto las rachas son cortas.
 - **Consecuencias:**
   - Pruebas: la GPU coincide con CPU-seq en fusiones, conteos, tokens y vocabulario (ejemplo clásico, empates, rachas en los bordes de bloque, UTF-8, entradas diminutas). Corren emuladas en cualquier máquina y en la T4.
-  - Dos sincronizaciones por iteración (8 B y 4 B al host); con 768 iteraciones son ~1 500 viajes cortos por PCIe. Medirlo dice si conviene dejar la decisión en la GPU (EXP-006).
+  - Dos sincronizaciones por iteración (8 B y 4 B al host); con 768 iteraciones son ~1 500 viajes cortos por PCIe. En la T4 el entrenamiento completo tarda 147,6 ms (36× CPU-seq) y el costo por fusión es casi constante (~0,19 ms), señal de que domina el trabajo fijo por iteración y no el tamaño del texto (EXP-006).
+  - `compute-sanitizer` limpio en la T4: `memcheck` sin errores y `racecheck` sin carreras en la memoria compartida del scan.
   - Límite `V ≤ 4096` (tabla de 64 MiB) e índices de 32 bits (texto < 4 GiB).
   - Una racha de `L` tokens iguales cuesta O(L²) en la búsqueda hacia atrás; un texto patológico (un solo byte repetido millones de veces) sería lento, aunque correcto.
   - La emulación crea 256 hilos de sistema por lanzamiento: las pruebas usan textos y vocabularios chicos (la reducción recorre `V×V` celdas por iteración).

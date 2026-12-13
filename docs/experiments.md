@@ -138,9 +138,33 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
 - **Qué probar después:** en la 1.5, medir GPU contra CPU-seq y CPU-mt en la misma sesión de Colab. Solo si alcanza el tiempo, repetir en la laptop (4 núcleos físicos) con `scripts/bench_bpe_cpu.sh` y reportarla en una tabla aparte (ADR-016).
 
 ## EXP-006: BPE en GPU contra CPU-seq y CPU-mt en la T4
-- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.5 · Colab (Tesla T4 y su CPU, misma sesión). *Pendiente de correr.*
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.5 · Colab (Tesla T4 y su CPU, misma sesión). Sesión `20261213-063650` (topología de la CPU en `cpu.txt`, GPU y driver en `gpu.txt`).
 - **Pregunta y lo que esperaba:** ¿cuánto acelera la GPU el entrenamiento del BPE y qué fase domina? Por iteración estimo, con los techos de EXP-001 (230 GB/s): limpiar la tabla (4 MiB) ≈ 20 µs; contar ≈ 8 MiB de lectura más las atómicas, con contención en los pares calientes (`e·` aparece 63 000 veces) ≈ 50–100 µs; buscar el máximo (4 MiB) ≈ 20 µs; fusionar ≈ 40 µs; cinco lanzamientos y dos copias cortas al host ≈ 30–50 µs. En total, 0,15–0,25 ms por fusión, es decir 0,1–0,2 s para 768 fusiones frente a 3,5–7 s de CPU-seq: **entre 15× y 40×**. Espero que la latencia fija (lanzamientos y sincronizaciones) pese tanto como el trabajo, porque la secuencia se acorta y cada iteración mueve pocos megabytes.
 - **Qué cambié:** la implementación (CPU-seq, CPU-mt con 2 hilos, GPU) y el número de fusiones (256, 512, 768); el corpus y las reglas, fijos.
 - **Cómo lo medí:** `notebooks/05_bpe_gpu.ipynb`, `tinyllm_bpe_train --repeat 10 --warmup 1`, mediana de extremo a extremo (`steady_clock`, incluye copias y reservas de memoria) y desglose por fase con eventos CUDA. Los `.bpe` de las tres implementaciones se comparan byte a byte.
-- **Resultado:** *(pendiente)*
-- **Conclusión:** *(pendiente)*
+- **Resultado:**
+
+  | Fusiones | CPU-seq (ms) | CPU-mt 2 hilos (ms) | GPU (ms) | GPU mín – máx | GPU / CPU-seq | GPU / CPU-mt | `.bpe` idénticos |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 256 | 1 902,2 | 1 822,6 | 54,2 | 53,2 – 74,0 | 35,1× | 33,6× | sí |
+  | 512 | 3 429,1 | 3 552,3 | 101,2 | 98,7 – 109,1 | 33,9× | 35,1× | sí |
+  | 768 | 5 339,7 | 6 708,2 | 147,6 | 146,5 – 174,0 | 36,2× | 45,4× | sí |
+
+  Desglose de la GPU con 768 fusiones (eventos CUDA, última corrida, 138,6 ms en fases):
+
+  | Fase | ms | % | Por fusión |
+  | --- | --- | --- | --- |
+  | Subir el texto (7,8 MB) | 1,6 | 1,1 | — |
+  | Contar pares (memset 4 MiB + atomicAdd) | 50,4 | 36,3 | 66 µs |
+  | Mejor par + 8 B al host | 26,9 | 19,4 | 35 µs |
+  | Fusionar (3 kernels) + 4 B al host | 59,1 | 42,7 | 77 µs |
+  | Bajar los tokens | 0,7 | 0,5 | — |
+
+  - Corrección: las 24 pruebas pasan en la T4 (las 6 de GPU como OK, no omitidas); `compute-sanitizer` sin errores (`memcheck`: 0 errors; `racecheck`: 0 hazards). El tokenizer de la GPU es idéntico byte a byte al de la 1.3 guardado en Drive.
+- **Conclusión:**
+  - **La GPU entrena el BPE unas 35× más rápido que CPU-seq** (147,6 ms frente a 5,3 s con 768 fusiones), en el extremo alto de la predicción (15–40×), con exactamente las mismas fusiones. La dispersión es baja: el máximo está a 18 % de la mediana.
+  - **El costo por fusión es casi constante:** 0,21 ms con 256 fusiones, 0,20 con 512 y 0,19 con 768, aunque la secuencia se acorta de 1,95 M a ~0,63 M tokens. Lo que domina no es el tamaño del texto sino el trabajo fijo de cada iteración: limpiar y recorrer la tabla de 4 MiB (independiente de `n`), cinco lanzamientos y dos sincronizaciones con el host. Era la segunda parte de la predicción.
+  - **La copia del texto confirma EXP-001:** 7,8 MB en 1,6 ms ≈ 4,9 GB/s, el techo de la memoria paginable (4,8 GB/s). Con memoria fijada sería ~0,6 ms, pero es el 1 % del total: no vale la pena.
+  - Unos 9 ms del total de extremo a extremo no están en las fases: reservar y liberar memoria de la GPU y armar el resultado en el host.
+  - CPU-mt vuelve a ser más lento que CPU-seq en Colab (0,80× con 768 fusiones), como en EXP-005. Los tiempos de CPU-seq difieren de EXP-005 (5,3 s frente a 6,7 s) porque es otra sesión y otra CPU: por eso la comparación se hace dentro de una sola sesión (ADR-016).
+- **Qué probar después (GPU-opt, un paso a la vez):** como el costo fijo domina, lo que más promete es atacarlo: (1) no limpiar la tabla entera, sino solo las celdas que la secuencia toca (como CPU-seq), y buscar el máximo solo en ellas; (2) dejar la decisión de parar en la GPU para quitar las dos sincronizaciones por iteración; (3) ids `uint16` para reducir a la mitad el tráfico de conteo y fusión. Cada uno se mide por separado contra esta línea base.

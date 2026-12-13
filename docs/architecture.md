@@ -92,12 +92,12 @@ flowchart TB
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
-| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq y CPU-mt ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo)) | En curso (1.2 a 1.4) |
+| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
 | `src/engine`, `src/sampling`, `src/server` | partes B a D del brief | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt) | Hecho (0.4, 1.1 a 1.4) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer) | Hecho (0.4, 1.1 a 1.5) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ### Entrenamiento del BPE (CPU-seq)
@@ -136,6 +136,24 @@ flowchart LR
 
 Las rachas `aaaa` que cruzan un borde se resuelven por paridad dentro de la racha
 ([ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo)).
+
+### Entrenamiento del BPE (GPU)
+
+```mermaid
+flowchart LR
+    H[texto en el host] -->|H2D una vez| S[secuencia en la GPU<br/>uint32, dos búferes]
+    S --> K1[memset tabla V×V<br/>+ conteo con atomicAdd]
+    K1 --> K2[máximo de la clave<br/>conteo·2³² + ~índice<br/>warp → bloque → atomicMax]
+    K2 -->|8 B| D{host: ¿conteo ≥ mínimo?}
+    D -->|sí| K3[contar por bloque<br/>scan por bloque]
+    K3 --> K4[prefijo exclusivo<br/>de los bloques]
+    K4 --> K5[escribir en<br/>desplazamiento + prefijo]
+    K5 -->|4 B: nueva longitud| S
+    D -->|no| R[D2H tokens<br/>merges · vocab · tokens]
+```
+
+Por iteración solo cruzan PCIe 12 bytes; la secuencia y la tabla nunca salen de la GPU
+([ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)).
 
 ### Codificación (encode)
 

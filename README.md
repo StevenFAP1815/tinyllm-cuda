@@ -4,8 +4,8 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq y CPU-mt,
-> codificar/decodificar y formato `.bpe` listos.
+> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq, CPU-mt
+> y GPU, codificar/decodificar y formato `.bpe` listos.
 
 ## Requisitos
 
@@ -55,6 +55,7 @@ clona la rama indicada en `BRANCH`):
 | `02_bpe_cpu.ipynb` | entrena el BPE y analiza las fusiones | `results/raw/<sello>/bpe_cpu_seq/` |
 | `03_tokenizer.ipynb` | guarda el tokenizer y codifica train/val a ids | `data/tokenizer/`, `data/tokens/` |
 | `04_bpe_cpu_mt.ipynb` | compara BPE secuencial y multihilo en la misma sesión | `results/raw/<sello>/bpe_cpu_mt/` |
+| `05_bpe_gpu.ipynb` | BPE en la T4 contra CPU-seq y CPU-mt (256, 512 y 768 fusiones), compute-sanitizer | `results/raw/<sello>/bpe_gpu/` |
 
 ## Tokenizer
 
@@ -63,6 +64,8 @@ clona la rama indicada en `BRANCH`):
 ./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --vocab-size 1024 --save quijote-1024.bpe
 # Lo mismo con 2 hilos, verificando que las fusiones coinciden con la versión secuencial
 ./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --threads 2 --compare
+# En la GPU (build-cuda), con calentamiento y desglose por fase; --compare verifica contra CPU-seq
+./build-cuda/apps/tinyllm_bpe_train --input data/corpus/train.txt --gpu --warmup 1 --repeat 10 --compare
 # Codificar un texto a ids uint16 (y verificar la ida y vuelta)
 ./build/apps/tinyllm_encode --tokenizer quijote-1024.bpe --input data/corpus/val.txt --output val.bin
 ```

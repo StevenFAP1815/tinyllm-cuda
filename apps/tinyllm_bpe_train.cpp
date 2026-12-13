@@ -2,13 +2,16 @@
 //
 //   tinyllm_bpe_train --input data/corpus/train.txt [--vocab-size 1024] [--min-frequency 2]
 //                     [--repeat 1] [--top 30] [--merges-tsv merges.tsv] [--save tokenizer.bpe]
-//                     [--threads N] [--compare]
+//                     [--threads N | --gpu] [--compare] [--warmup N]
 //
-// --threads 0 (por defecto) usa CPU-seq; N >= 1 usa CPU-mt con N hilos. --compare corre también
-// CPU-seq en la misma sesión, verifica que las fusiones sean idénticas e informa la aceleración.
+// --threads 0 (por defecto) usa CPU-seq; N >= 1 usa CPU-mt con N hilos; --gpu usa la GPU (1.5).
+// --compare corre también CPU-seq en la misma sesión, verifica que las fusiones sean idénticas e
+// informa la aceleración.
 //
-// --repeat N entrena N veces y reporta la mediana del tiempo (steady_clock). La medición
-// formal, con calentamiento y CSV, se hace en la etapa 7 con el harness de bench/.
+// --warmup N entrena N veces sin medir antes de las mediciones (en GPU la primera llamada crea el
+// contexto CUDA). --repeat N entrena N veces y reporta la mediana del tiempo de extremo a extremo
+// (steady_clock, incluye las copias); con --gpu se informa además el desglose por fase medido con
+// eventos CUDA. La medición formal, con CSV, se hace en la etapa 7 con el harness de bench/.
 // --merges-tsv escribe una fusión por línea para analizarla; --save guarda el tokenizer en el
 // formato de ADR-014, el que leen tinyllm_encode y el motor.
 
@@ -42,6 +45,8 @@ struct Args {
     int repeat = 1;
     int top = 30;
     int threads = 0;
+    int warmup = 0;
+    bool gpu = false;
     bool compare = false;
 };
 
@@ -49,7 +54,7 @@ struct Args {
     std::cerr << "error: " << msg << "\n"
               << "uso: tinyllm_bpe_train --input <archivo> [--vocab-size N] [--min-frequency N]\n"
               << "                        [--repeat N] [--top N] [--merges-tsv <archivo>] [--save <archivo>]\n"
-              << "                        [--threads N] [--compare]\n";
+              << "                        [--threads N | --gpu] [--compare] [--warmup N]\n";
     std::exit(2);
 }
 
@@ -69,10 +74,13 @@ Args parse(int argc, char** argv) {
         else if (k == "--repeat") a.repeat = std::max(1, std::stoi(value()));
         else if (k == "--top") a.top = std::max(0, std::stoi(value()));
         else if (k == "--threads") a.threads = std::max(0, std::stoi(value()));
+        else if (k == "--warmup") a.warmup = std::max(0, std::stoi(value()));
+        else if (k == "--gpu") a.gpu = true;
         else if (k == "--compare") a.compare = true;
         else usage(("opción desconocida: " + k).c_str());
     }
     if (a.input.empty()) usage("--input es obligatorio");
+    if (a.gpu && a.threads > 0) usage("--gpu y --threads no se combinan");
     return a;
 }
 
@@ -96,8 +104,10 @@ int main(int argc, char** argv) {
     const std::string text = read_file(args.input);
 
     const BpeTrainConfig config{args.vocab_size, args.min_frequency};
-    // Mediana de --repeat corridas de fn; deja el último resultado en `out`.
+    // --warmup corridas sin medir y luego la mediana de --repeat corridas de fn; deja el último
+    // resultado en `out`.
     auto measure = [&](auto&& fn, BpeTrainResult& out) {
+        for (int w = 0; w < args.warmup; ++w) out = fn();
         std::vector<double> t;
         for (int r = 0; r < args.repeat; ++r) {
             Stopwatch sw;
@@ -112,7 +122,15 @@ int main(int argc, char** argv) {
     std::vector<double> times;
     std::string impl = "CPU-seq";
     std::unique_ptr<ThreadPool> pool;
-    if (args.threads >= 1) {
+    BpeGpuTimings gpu_timings;
+    if (args.gpu) {
+        if (!bpe_gpu_available()) {
+            std::cerr << "error: --gpu pedido pero no hay GPU disponible\n";
+            return 2;
+        }
+        impl = bpe_gpu_emulated() ? "GPU (emulada)" : "GPU";
+        times = measure([&] { return train_bpe_gpu(text, config, &gpu_timings); }, result);
+    } else if (args.threads >= 1) {
         pool = std::make_unique<ThreadPool>(static_cast<std::size_t>(args.threads));
         impl = "CPU-mt (" + std::to_string(args.threads) + " hilos)";
         times = measure([&] { return train_bpe_mt(text, config, *pool); }, result);
@@ -126,8 +144,16 @@ int main(int argc, char** argv) {
                 result.compression_ratio());
     std::printf("Tiempo %-12s: mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", impl.c_str(), times[0],
                 times[1], times[2], args.repeat);
+    if (args.gpu) {
+        // Desglose de la última corrida (eventos CUDA). Lo que falta hasta el total de extremo a
+        // extremo es reservar y liberar memoria y el trabajo del host.
+        const auto& g = gpu_timings;
+        std::printf("Fases GPU (ms)     : subir %.2f | contar %.2f | mejor par %.2f | fusionar %.2f | bajar %.2f"
+                    " | %d iteraciones\n",
+                    g.upload_ms, g.count_ms, g.argmax_ms, g.merge_ms, g.download_ms, g.iterations);
+    }
 
-    if (args.compare && args.threads >= 1) {
+    if (args.compare && (args.threads >= 1 || args.gpu)) {
         BpeTrainResult reference;
         const auto seq_times = measure([&] { return train_bpe(text, config); }, reference);
         bool same = reference.merges.size() == result.merges.size() && reference.tokens == result.tokens;
@@ -138,7 +164,11 @@ int main(int argc, char** argv) {
         }
         std::printf("Tiempo CPU-seq     : mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", seq_times[0],
                     seq_times[1], seq_times[2], args.repeat);
-        std::printf("Aceleración        : %.2fx con %d hilos\n", seq_times[0] / times[0], args.threads);
+        if (args.gpu) {
+            std::printf("Aceleración        : %.2fx GPU frente a CPU-seq\n", seq_times[0] / times[0]);
+        } else {
+            std::printf("Aceleración        : %.2fx con %d hilos\n", seq_times[0] / times[0], args.threads);
+        }
         std::printf("Fusiones idénticas : %s\n", same ? "sí" : "NO");
         if (!same) return 1;
     }

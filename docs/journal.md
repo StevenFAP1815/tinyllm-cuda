@@ -88,3 +88,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** el notebook muestra stderr y stdout cuando el programa falla y sugiere revisar `BRANCH`; el comentario de `BRANCH` indica la rama del PR.
 - **Verificación:** con el binario de `main` el error ahora dice "opción desconocida: --threads"; con la rama de la 1.4 la celda corre.
 - **Aprendizaje:** al capturar la salida de un programa, mostrar siempre su stderr cuando falla; un código de salida solo no dice nada.
+
+## P-009: compilar en la laptop (Windows, MSYS2 GCC 16) rompe dos cabeceras
+- **Fecha · subetapa:** 13 dic 2026 · 1.5 (primera compilación en la laptop)
+- **Síntoma:** dos errores distintos. (1) En `bpe_trainer_gpu.cu` emulado: `'noinline' was not declared in this scope`, señalando `cuda_compat.h:61`. (2) En `bench_memory.cpp` y `test_tensor`: `'aligned_alloc' is not a member of 'std'` en `tensor.h`.
+- **Diagnóstico:** ninguno aparece en Colab (GCC 11, Linux). (1) depende del orden de los `#include`: con `cuda_compat.h` primero falla, con las cabeceras estándar primero compila. (2) pasa con cualquier orden.
+- **Causa:** (1) en modo emulado `cuda_compat.h` define la macro `__noinline__`, y la biblioteca estándar de GCC reciente usa `__attribute__((__noinline__))` en sus cabeceras: la macro la reescribe. (2) la biblioteca de C de Windows no implementa `aligned_alloc` (usa `_aligned_malloc`).
+- **Solución:** (1) en `bpe_trainer_gpu.cu`, `cuda_compat.h` se incluye después de las cabeceras estándar, con un comentario que explica por qué. (2) **Sin resolver:** no bloquea el tokenizer (en la laptop se compilan solo sus objetivos) y Colab no lo sufre. Se revisa al integrar el `cuda_compat.h` del curso en la etapa 2.
+- **Verificación:** `tinyllm_tokenizer`, `tinyllm_bpe_train` y `test_bpe_trainer` compilan sin advertencias en la laptop y sus 24 pruebas pasan (las de GPU, emuladas).
+- **Aprendizaje:** una cabecera que define macros con nombres reservados (`__algo__`) puede chocar con la biblioteca estándar de otra versión del compilador. Compilar en una segunda plataforma saca a la luz supuestos que una sola máquina oculta.

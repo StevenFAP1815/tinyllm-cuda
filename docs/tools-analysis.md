@@ -20,7 +20,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | Google Drive | — | pesos, checkpoints y resultados persistentes | notebooks | 0.4 |
 | PyTorch | la de Colab | modelo de referencia, entrenamiento, comparación | `reference/` | 2.1 |
 | Hugging Face `tokenizers` | la de pip | punto de comparación del BPE | benchmarks del tokenizer | 7.1 |
-| compute-sanitizer | CUDA 12 | errores de memoria en kernels reales | pruebas GPU en Colab | 4.4 |
+| compute-sanitizer | CUDA 12 | errores de memoria (`memcheck`) y carreras en memoria compartida (`racecheck`) en kernels reales | pruebas GPU en Colab (BPE desde la 1.5) | 1.5 |
 | Nsight Systems (nsys) | CUDA 12 | línea de tiempo y rangos NVTX | perfilado | 4.4 / 7.3 |
 | Nsight Compute (ncu) | CUDA 12 | métricas por kernel y roofline | perfilado (si Colab lo permite) | 7.3 |
 | Git + GitHub | — | control de versiones, PRs por subetapa | todo | 0.1 |

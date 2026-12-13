@@ -10,7 +10,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | C++ | C++17 | todo el motor, tokenizer, muestreo y servidor | `src/`, `bench/`, `tests/` | 0.1 |
 | CUDA (nvcc) | 12.x, `sm_75` | kernels GPU | `.cu` con `USE_CUDA=ON` | 0.1 |
 | CMake + CTest | ≥ 3.18 | build multiplataforma y registro de pruebas | raíz y cada carpeta | 0.1 |
-| GoogleTest | 1.15.2 | pruebas unitarias e integración | `tests/` | 0.1 |
+| GoogleTest | 1.15.2 | pruebas unitarias e integración; oráculos independientes (BPE) | `tests/` | 0.1 |
 | Python 3 (biblioteca estándar) + `unittest` | ≥ 3.8 | preparación de datos y sus pruebas | `scripts/`, `tests/python` | 1.1 |
 | Proyecto Gutenberg | ebook #2000 | corpus en español de dominio público | `prepare_corpus.py` | 1.1 |
 | ThreadSanitizer / AddressSanitizer | gcc 13 | carreras de datos y accesos inválidos | `-DTINYLLM_SANITIZER=` | 0.5 |
@@ -57,4 +57,5 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 ### Python para preparar datos
 - **Por qué solo la biblioteca estándar:** los scripts corren igual en Colab, en una laptop o en CI sin instalar nada; `unicodedata` cubre la normalización NFC y `hashlib` la huella del corpus.
 - **Pruebas:** `unittest` (incluido en Python), registradas en CTest como `python.prepare_corpus`, así `run_all_tests.sh` las ejecuta junto a las de C++.
+- **Notebooks como banco de análisis:** desde la 1.2 los notebooks también analizan salidas del C++ (por ejemplo `merges.tsv`) con `csv` y `str.count`, sin pandas, para que la lógica se pueda probar fuera de Colab.
 - **Descarga:** el corpus se descarga en Colab; en el entorno de desarrollo `gutenberg.org` no es accesible, por eso el script acepta `--input` con un archivo local.

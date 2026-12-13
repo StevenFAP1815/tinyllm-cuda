@@ -17,6 +17,8 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [009](#adr-009-protocolo-de-medición-y-formato-de-resultados) | Protocolo de medición y formato de resultados | Aceptado | 0.3 |
 | [010](#adr-010-persistencia-en-drive-con-un-sello-por-sesión) | Persistencia en Drive con un sello por sesión | Aceptado | 0.4 |
 | [011](#adr-011-preparación-del-corpus-nfc-un-párrafo-por-línea-y-división-contigua) | Preparación del corpus: NFC, un párrafo por línea y división contigua | Aceptado | 1.1 |
+| [012](#adr-012-se-conserva-el-índice-del-libro-en-el-corpus) | Se conserva el índice del libro en el corpus | Aceptado (hipótesis comprobada) | 1.1 / 1.2 |
+| [013](#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu) | Reglas del BPE compartidas por CPU y GPU | Aceptado | 1.2 |
 
 ---
 
@@ -134,3 +136,34 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Se registran tamaños y SHA-256 de `train.txt` y `val.txt` en `corpus_stats.json`.
 - **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información y no lo pide el brief).
 - **Consecuencias:** el corpus es reproducible byte a byte (la huella SHA-256 lo prueba); validación tiene un pequeño desplazamiento de distribución (final de la segunda parte), que se declara al analizar la pérdida.
+
+## ADR-012: Se conserva el índice del libro en el corpus
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado; hipótesis comprobada en la 1.2 (EXP-003)
+- **Contexto:** `train.txt` empieza con el índice del libro: ~126 títulos de capítulo que luego se repiten en el cuerpo. Son texto duplicado, estimado en menos del 1 % del corpus (EXP-002). El BPE cuenta pares de bytes, así que un texto repetido empuja sus pares hacia arriba.
+- **Decisión:** dejar el índice tal como está.
+  - A favor: quitarlo exige una regla específica de este archivo (dónde empieza y dónde acaba el índice), frágil si cambia la edición de Gutenberg; su peso en los conteos es despreciable; los títulos también aparecen en el cuerpo, así que no introduce vocabulario nuevo.
+  - En contra: duplica algunos pares y el modelo verá esos títulos dos veces al entrenar.
+- **Hipótesis comprobable:** si el índice influyera, el BPE aprendería tokens largos (títulos o trozos de título) cuyas apariciones caen mayormente en la región del índice. El notebook `02_bpe_cpu.ipynb` lo mide: para cada token de 6 bytes o más calcula qué fracción de sus apariciones está en el índice.
+- **Criterio de revisión:** si aparecen tokens de título que viven sobre todo en el índice, se quita el índice en `prepare_corpus.py` y este ADR se marca como reemplazado.
+- **Resultado (EXP-003):** la región preliminar (portada + índice, hasta la «Tasa») ocupa 143 párrafos y 12 746 caracteres, el **0,67 %** de train. De los 140 tokens de 6 bytes o más, **ninguno** tiene la mitad de sus apariciones en esa región, y los más largos son fórmulas de diálogo (`—respondió Sancho`), no títulos. Se mantiene la decisión.
+- **Alternativas:** quitar el índice con una regla ad hoc (frágil); quitar todas las líneas duplicadas (también borraría diálogos y fórmulas repetidas legítimas del libro).
+- **Consecuencias:** el corpus queda igual que en EXP-002 (mismo SHA-256); la decisión tiene una prueba objetiva en lugar de quedar como opinión.
+
+## ADR-013: Reglas del BPE compartidas por CPU y GPU
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** el brief exige que el BPE entrenado en GPU aprenda exactamente las mismas fusiones que el de CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (`aaa`), que son justo los casos donde dos implementaciones razonables divergen.
+- **Decisión:** las reglas viven en `bpe_trainer.h` y las tres versiones (CPU-seq, CPU-mt, GPU) las cumplen:
+  1. Vocabulario inicial de 256 bytes; el token nuevo `k` recibe el id `256 + k`.
+  2. **Conteo con solapamiento:** cada posición `i` aporta 1 al par `(t[i], t[i+1])`; `aaa` aporta 2 a `(a, a)`.
+  3. **Desempate:** mayor conteo; a igual conteo, menor id izquierdo y luego menor id derecho (primer máximo de la tabla aplanada `a·V + b`). En GPU es una reducción de `(conteo, −índice)`.
+  4. **Fusión de izquierda a derecha sin solapamiento:** `aaa → [aa, a]`.
+  5. Se detiene en `vocab_size` o si el mejor conteo es menor que `min_frequency` (2).
+  6. **Sin pretokenización:** el texto entero es una secuencia de bytes; los tokens pueden cruzar espacios.
+- **Algoritmo de CPU-seq:** cada iteración recorre la secuencia tres veces: cuenta pares en una tabla `V×V` (4 MB) llevando el máximo sobre la marcha, pone a cero solo las celdas tocadas y fusiona compactando en el mismo arreglo. Cuesta O(n) por fusión y O(n · fusiones) en total. Es el mismo esquema que se paraleliza en la 1.4 (conteo por hilos) y la 1.5 (histograma, reducción y compactación con *scan*), así que la comparación CPU contra GPU es del mismo algoritmo.
+- **Alternativas:**
+  - Pretokenizar por palabras (como GPT-2): más rápido en CPU y evita tokens que cruzan espacios, pero convierte el problema en conteos sobre un diccionario de palabras y deja poco trabajo paralelo para la GPU.
+  - Algoritmo incremental (lista enlazada + cola de prioridad, solo actualiza los pares vecinos de cada fusión): mucho más rápido en CPU, pero es otro algoritmo y la comparación con la GPU dejaría de ser justa. Se menciona en el informe como optimización conocida.
+  - Contar sin solapamiento: complica el conteo paralelo (hay que resolver las rachas antes de contar).
+- **Consecuencias:** las pruebas comparan fusión por fusión contra un oráculo directo (`std::map` + vector nuevo en cada paso); la 1.4 y la 1.5 se validan con ese mismo criterio. En GPU, la fusión de rachas (`aaaa`) necesita saber la paridad de cada posición dentro de su racha: es el punto delicado de la 1.5.

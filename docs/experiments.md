@@ -66,3 +66,28 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Cada vocal acentuada ocupa 2 bytes en UTF-8 (`í` = `C3 AD`) y la raya de diálogo `—` ocupa 3 (`E2 80 94`): se espera que las primeras fusiones del BPE reconstruyan estos caracteres.
   - El índice duplica ~126 títulos de capítulo, estimado en menos del 1 % del corpus. Se conserva: quitarlo exige una regla específica de este archivo y su efecto en las fusiones es despreciable. Si las fusiones mostraran títulos completos memorizados, se revisa.
 - **Qué probar después:** en la 1.2, verificar que las primeras fusiones son los pares de bytes de `í`, `ó`, `á`, `é` y `—`.
+
+## EXP-003: BPE secuencial en CPU sobre el corpus real
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.2 · Colab (CPU, AMD EPYC 7B12, 2 vCPU). Sesión `20261213-040944`.
+- **Pregunta y lo que esperaba:** ¿qué aprende el BPE con 768 fusiones y cuánto tarda la referencia secuencial? Esperaba (EXP-002) que las **primeras** fusiones reconstruyeran `í`, `ó`, `á`, `é` y `—`.
+- **Qué cambié:** nada; es la línea base CPU-seq del tokenizer.
+- **Cómo lo medí:** `tinyllm_bpe_train --vocab-size 1024 --repeat 10` en `notebooks/02_bpe_cpu.ipynb`; SHA-256 de `train.txt` verificado (`afcfea76…`).
+- **Resultado:**
+
+  | Métrica | Valor |
+  | --- | --- |
+  | Fusiones | 768 (vocabulario 1024) |
+  | Tokens finales | 629 855 |
+  | Compresión | 3,09 bytes/token |
+  | Tiempo, mediana de 10 | 3 530 ms (mín 3 481, máx 4 340) ≈ 4,6 ms por fusión |
+
+  - Primeras fusiones: `e·` (63 786), `a·`, `o·`, `s·`, `,·`, `en`, `qu`… `que·` en la 9.
+  - Caracteres de varios bytes, fusión en la que se vuelven token propio: `í` 20, `ó` 30, `á` 38, `é` 40, `—` 42, `ñ` 67, `ú` 186, `¿` 242, `¡` 322. Todos llegan a ser token propio.
+  - Tokens más largos: `—respondió·Sancho` (20 bytes, 234 veces), `—dijo·don·Quijote` (19), `vuestra·merced·` (15), `don·Quijote,·` (13). Ninguno es un título de capítulo.
+- **Conclusión:**
+  - **La predicción falló en el orden, no en el fondo.** Los pares ASCII más comunes (`e` + espacio, 63 786) pesan mucho más que cualquier acento (`í`, 11 255): los acentos llegan entre las fusiones 20 y 40, no primero. Lo que decide es la frecuencia del par, no que los bytes "pertenezcan" al mismo carácter.
+  - Sin pretokenización el BPE aprende fórmulas de diálogo enteras (`—dijo·don·Quijote`): es la consecuencia esperada de ADR-013 y le da al modelo unidades de texto muy frecuentes del Quijote.
+  - 3,5 s es la línea base que deben batir CPU-mt (1.4) y GPU (1.5).
+  - Índice (ADR-012): la región preliminar (portada + índice, hasta la «Tasa») son 143 párrafos y 12 746 caracteres, el 0,67 % de train. **0 de 140** tokens de 6 bytes o más viven mayormente en ella: el índice no influye en las fusiones y se conserva. (La primera versión del chequeo no detectó la región: P-006.)
+  - Detalle: los títulos del índice no empiezan con «Capítulo» (0 en la región, 111 en todo train); el índice lista solo el texto del título.
+- **Qué probar después:** en la 1.3, medir la compresión sobre `val.txt`; en la 1.4 y la 1.5, comparar contra los 3,53 s.

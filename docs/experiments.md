@@ -135,4 +135,4 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Con 4 hilos sobre 2 hilos de hardware se suman cambios de contexto: 0,67×.
   - Lección para el informe: el mismo código pasa de 0,74× a 1,35× con 2 hilos según la máquina. Una aceleración de CPU-mt solo tiene sentido junto con la topología (`lscpu`), por eso el notebook la guarda.
   - Para la 1.5 esto no cambia nada: la comparación importante es CPU-seq contra GPU, y el esquema contar → prefijo → escribir sí aprovecha los miles de hilos de la T4.
-- **Qué probar después:** si se quiere una cifra de CPU-mt con núcleos reales, repetir en una máquina con ≥ 4 núcleos físicos; en la 1.5, medir GPU contra CPU-seq en la misma sesión.
+- **Qué probar después:** en la 1.5, medir GPU contra CPU-seq y CPU-mt en la misma sesión de Colab. Solo si alcanza el tiempo, repetir en la laptop (4 núcleos físicos) con `scripts/bench_bpe_cpu.sh` y reportarla en una tabla aparte (ADR-016).

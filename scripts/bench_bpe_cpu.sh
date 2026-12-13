@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mide el BPE CPU-seq contra CPU-mt en una máquina con núcleos físicos reales (la laptop),
 # porque la CPU de Colab tiene un solo núcleo físico (EXP-005). La GPU se mide en Colab.
+# Medición opcional, solo si alcanza el tiempo: las tablas del informe se miden en Colab (ADR-016).
 #
 # Uso: scripts/bench_bpe_cpu.sh [train.txt] [hilos...]      (por defecto: 1 2 4 8)
 # Compila con g++ directamente (no necesita CMake) y guarda todo en results/raw/<sello>/bpe_cpu_laptop/.

@@ -44,7 +44,9 @@ Opciones de CMake:
 
 ## Colab
 
-Cada notebook es autocontenido (monta Drive y clona la rama indicada en `BRANCH`):
+Las tablas del informe se miden en Colab, con CPU y GPU en la misma sesión; la laptop solo
+aporta una tabla aparte y opcional (ADR-016). Cada notebook es autocontenido (monta Drive y
+clona la rama indicada en `BRANCH`):
 
 | Notebook | Qué hace | Deja en `MyDrive/tinyllm/` |
 | --- | --- | --- |

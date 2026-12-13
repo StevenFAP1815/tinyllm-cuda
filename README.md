@@ -4,7 +4,7 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 0, subetapa 0.1** (esqueleto y sistema de build).
+> Proyecto final académico. Estado: **Etapa 0** (fundaciones).
 
 ## Requisitos
 
@@ -40,6 +40,19 @@ Opciones de CMake:
 | `TINYLLM_BUILD_TESTS` | `ON` | compila las pruebas con GoogleTest y las registra en CTest |
 | `TINYLLM_SANITIZER` | vacío | `address` o `thread` (ThreadSanitizer para el servidor) |
 | `TINYLLM_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` |
+
+## Código CUDA sin GPU
+
+Los `.cu` compilan en dos modos con `include/tinyllm/common/cuda_compat.h`:
+con nvcc corren en la GPU; sin nvcc se compilan con g++ y los kernels se ejecutan en CPU
+(bloques, hilos, `__syncthreads`, memoria compartida, shuffles de warp, atómicas y eventos emulados).
+La emulación sirve para probar corrección, nunca para medir tiempos. Para que un kernel sea portable:
+
+- Lanzar con `TINYLLM_LAUNCH(kernel, grid, block, smem, stream, args...)` en lugar de `<<< >>>`.
+- Declarar memoria compartida dinámica con `TINYLLM_DYNAMIC_SHARED(tipo, nombre)`.
+- No depender del orden ni del paralelismo entre bloques.
+
+En CMake, `tinyllm_target_cuda_sources(objetivo archivos.cu...)` elige el modo según `USE_CUDA`.
 
 ## Estructura
 

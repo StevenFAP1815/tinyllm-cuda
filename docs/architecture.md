@@ -46,7 +46,7 @@ Entrada: embedding de token + embedding de posición. Salida: LayerNorm final y
 ```mermaid
 flowchart LR
     G[Gutenberg #2000] -->|prepare_corpus.py| C[data/corpus<br/>train.txt · val.txt · corpus_stats.json]
-    C -->|BPE CPU/GPU *pendiente*| V[merges + vocab]
+    C -->|tinyllm_bpe_train CPU-seq · GPU *pendiente*| V[merges + vocab]
     C --> I[IDs de token *pendiente*]
     V --> I
     I -->|train.py en la T4 *pendiente*| W[pesos]
@@ -71,7 +71,7 @@ flowchart TB
         ST[stats + measure + gpu_timer]
         RS[CSV + entorno JSON]
     end
-    TOK[tokenizer *pendiente*]
+    TOK[tinyllm_tokenizer<br/>BPE: entrenamiento CPU-seq]
     ENG[engine CPU/GPU *pendiente*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
@@ -90,14 +90,30 @@ flowchart TB
 | --- | --- | --- |
 | `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare, Stopwatch, ThreadPool, cuda_compat.h | Hecho (0.1, 0.2, 0.5) |
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
-| `apps/` | `tinyllm_info` | Hecho (0.1) |
+| `apps/` | `tinyllm_info`, `tinyllm_bpe_train` | Hecho (0.1, 1.2) |
 | `tests/unit` | una prueba por componente | Creciendo |
-| `src/tokenizer`, `src/engine`, `src/sampling`, `src/server` | partes A a D del brief | *(pendiente)* |
+| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)) | En curso (1.2) |
+| `src/engine`, `src/sampling`, `src/server` | partes B a D del brief | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive) | Hecho (0.4, 1.1) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus) | Hecho (0.4, 1.1, 1.2) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
+
+### Entrenamiento del BPE (CPU-seq)
+
+```mermaid
+flowchart LR
+    T[train.txt<br/>bytes] --> S[secuencia de ids<br/>uint32]
+    S --> C[1. contar pares<br/>tabla V×V + máximo]
+    C --> Z[2. limpiar celdas tocadas]
+    Z --> M[3. fusionar y compactar]
+    M -->|768 veces| C
+    M --> R[merges · vocab · tokens]
+```
+
+Cada paso es O(n) sobre la secuencia, que se acorta con cada fusión. Los mismos tres pasos son
+los kernels de la 1.5: histograma con `atomicAdd`, reducción del máximo y compactación con *scan*.
 
 ## 5. Modos de compilación
 

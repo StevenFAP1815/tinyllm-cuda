@@ -18,7 +18,8 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | `cuda_compat.h` | propio | correr kernels CUDA sin GPU | todos los `.cu` | 0.5 |
 | Google Colab (Tesla T4) | — | entrenar, validar y medir en GPU | `notebooks/` | 0.4 |
 | Google Drive | — | pesos, checkpoints y resultados persistentes | notebooks | 0.4 |
-| PyTorch | la de Colab | modelo de referencia, entrenamiento, comparación | `reference/` | 2.1 |
+| PyTorch | la de Colab | modelo de referencia, entrenamiento, comparación | `reference/`, `06_train.ipynb` | 2.1a |
+| Matplotlib | la de Colab | curvas de pérdida y gráficas del informe | notebooks | 2.1a |
 | Hugging Face `tokenizers` | la de pip | punto de comparación del BPE | benchmarks del tokenizer | 7.1 |
 | compute-sanitizer | CUDA 12 | errores de memoria (`memcheck`) y carreras en memoria compartida (`racecheck`) en kernels reales | pruebas GPU en Colab (BPE desde la 1.5) | 1.5 |
 | Nsight Systems (nsys) | CUDA 12 | línea de tiempo y rangos NVTX | perfilado | 4.4 / 7.3 |
@@ -59,4 +60,5 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 - **Por qué solo la biblioteca estándar:** los scripts corren igual en Colab, en una laptop o en CI sin instalar nada; `unicodedata` cubre la normalización NFC y `hashlib` la huella del corpus.
 - **Pruebas:** `unittest` (incluido en Python), registradas en CTest como `python.prepare_corpus`, así `run_all_tests.sh` las ejecuta junto a las de C++.
 - **Notebooks como banco de análisis:** desde la 1.2 los notebooks también analizan salidas del C++ (por ejemplo `merges.tsv`) con `csv` y `str.count`, sin pandas, para que la lógica se pueda probar fuera de Colab.
+- **Entrenamiento (2.1a):** `reference/train.py` se ejecuta sin modificar; el notebook lo lanza como proceso aparte (`python -u`) y copia su salida en vivo a `train.log` en Drive, para que un error quede registrado aunque la sesión muera. PyTorch y Matplotlib son los que trae Colab: no se instala nada. `torch.load` con `weights_only=True` (lo predeterminado desde PyTorch 2.6) lee los checkpoints de `train.py` porque solo contienen tensores, números y diccionarios.
 - **Descarga:** el corpus se descarga en Colab; en el entorno de desarrollo `gutenberg.org` no es accesible, por eso el script acepta `--input` con un archivo local.

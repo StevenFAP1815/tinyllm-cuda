@@ -1,0 +1,96 @@
+# Arquitectura
+
+Visión de conjunto del sistema: qué partes tiene, cómo fluye una petición y cómo está organizado
+el código. Se actualiza al cerrar cada subetapa; las partes aún no construidas se marcan *(pendiente)*.
+
+## 1. Flujo de una petición
+
+```mermaid
+flowchart LR
+    C1[Cliente 1] -->|submit prompt| Q
+    C2[Cliente 2] -->|submit prompt| Q
+    Cn[Cliente N] -->|submit prompt| Q
+    Q[(Cola de peticiones<br/>mutex + variable de condición)] --> S
+    subgraph S[Hilo planificador: único dueño de la GPU]
+        T[Tokenizer BPE] --> P[Prefill<br/>llena la caché KV]
+        P --> D[Decode en lote<br/>un token por petición]
+        D --> M[Muestreo<br/>greedy / temp / top-k / top-p]
+        M -->|¿fin de texto o límite?| D
+    end
+    M -->|promise.set_value| F[future.get en el cliente]
+```
+
+- Los clientes nunca llaman a CUDA: solo insertan en la cola y esperan su `std::future`.
+- El planificador hace *batching continuo*: las peticiones entran y salen del lote entre pasos de decode.
+
+## 2. El modelo
+
+Transformer solo-decoder; cada una de las `l` capas calcula, para `X` de `N × d_model`:
+
+```
+h = X + CausalConv1d(LayerNorm(X))      depthwise, ancho 4, un filtro por canal
+h = h + Attention(LayerNorm(h))         h_q cabezas de tamaño d, máscara causal, ventana opcional w
+X = h + MLP(LayerNorm(h))               d_model -> 4·d_model -> d_model, GELU
+```
+
+Entrada: embedding de token + embedding de posición. Salida: LayerNorm final y
+`logits = X · W_embᵀ` (pesos atados). Todas las lineales con sesgo ([ADR-006](design-decisions.md#adr-006-capas-lineales-con-sesgo-y-proyección-de-salida-atada)).
+
+| Configuración | V | d_model | Capas | Cabezas × d | N_max | Ventana | Parámetros |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Entrenada | 1024 | 256 | 6 | 4 × 64 | 256 | apagada | 5 077 504 |
+| Escala máxima | 1024 | 1024 | 12 | 16 × 64 | 2048 | apagada / 128 / 512 | ~154 M |
+
+## 3. Módulos del código
+
+```mermaid
+flowchart TB
+    subgraph common[tinyllm_common]
+        BI[build_info / device_info]
+        MC[ModelConfig]
+        TE[Tensor + compare]
+        TP[ThreadPool + Stopwatch]
+    end
+    CC[tinyllm_cuda_compat<br/>cuda_compat.h]
+    subgraph bench[tinyllm_bench]
+        ST[stats + measure + gpu_timer]
+        RS[CSV + entorno JSON]
+    end
+    TOK[tokenizer *pendiente*]
+    ENG[engine CPU/GPU *pendiente*]
+    SMP[sampling *pendiente*]
+    SRV[server *pendiente*]
+    bench --> common
+    bench --> CC
+    TOK --> common
+    ENG --> common
+    ENG --> CC
+    SMP --> ENG
+    SRV --> ENG
+    SRV --> TOK
+    SRV --> SMP
+```
+
+| Carpeta | Contenido | Estado |
+| --- | --- | --- |
+| `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare, Stopwatch, ThreadPool, cuda_compat.h | Hecho (0.1, 0.2, 0.5) |
+| `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
+| `apps/` | `tinyllm_info` | Hecho (0.1) |
+| `tests/unit` | una prueba por componente | Creciendo |
+| `src/tokenizer`, `src/engine`, `src/sampling`, `src/server` | partes A a D del brief | *(pendiente)* |
+| `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
+| `notebooks/` | notebooks de Colab | *(pendiente, 0.4)* |
+
+## 4. Modos de compilación
+
+| Modo | Comando | Kernels `.cu` | Uso |
+| --- | --- | --- | --- |
+| CPU (por defecto) | `cmake -S . -B build` | g++ + emulación en CPU | desarrollo y pruebas sin GPU |
+| CUDA | `cmake -S . -B build-cuda -DUSE_CUDA=ON` | nvcc, `sm_75` | validación y mediciones en la T4 |
+| Sanitizers | `-DTINYLLM_SANITIZER=thread` o `address` | igual que CPU | carreras y accesos inválidos |
+
+Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) y [ADR-005](design-decisions.md#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda).
+
+## 5. Disposiciones de datos
+
+*(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote, formato del binario exportado.)*

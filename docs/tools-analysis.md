@@ -1,0 +1,53 @@
+# Análisis de herramientas
+
+Qué herramientas usa el proyecto, para qué, por qué se eligieron frente a otras y en qué
+subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
+
+## Resumen
+
+| Herramienta | Versión | Para qué | Dónde se usa | Desde |
+| --- | --- | --- | --- | --- |
+| C++ | C++17 | todo el motor, tokenizer, muestreo y servidor | `src/`, `bench/`, `tests/` | 0.1 |
+| CUDA (nvcc) | 12.x, `sm_75` | kernels GPU | `.cu` con `USE_CUDA=ON` | 0.1 |
+| CMake + CTest | ≥ 3.18 | build multiplataforma y registro de pruebas | raíz y cada carpeta | 0.1 |
+| GoogleTest | 1.15.2 | pruebas unitarias e integración | `tests/` | 0.1 |
+| ThreadSanitizer / AddressSanitizer | gcc 13 | carreras de datos y accesos inválidos | `-DTINYLLM_SANITIZER=` | 0.5 |
+| `cuda_compat.h` | propio | correr kernels CUDA sin GPU | todos los `.cu` | 0.5 |
+| Google Colab (Tesla T4) | — | entrenar, validar y medir en GPU | `notebooks/` | 0.4 |
+| Google Drive | — | pesos, checkpoints y resultados persistentes | notebooks | 0.4 |
+| PyTorch | la de Colab | modelo de referencia, entrenamiento, comparación | `reference/` | 2.1 |
+| Hugging Face `tokenizers` | la de pip | punto de comparación del BPE | benchmarks del tokenizer | 7.1 |
+| compute-sanitizer | CUDA 12 | errores de memoria en kernels reales | pruebas GPU en Colab | 4.4 |
+| Nsight Systems (nsys) | CUDA 12 | línea de tiempo y rangos NVTX | perfilado | 4.4 / 7.3 |
+| Nsight Compute (ncu) | CUDA 12 | métricas por kernel y roofline | perfilado (si Colab lo permite) | 7.3 |
+| Git + GitHub | — | control de versiones, PRs por subetapa | todo | 0.1 |
+
+## Detalle
+
+### C++17
+- **Por qué:** lo exige el curso; `std::thread`, `std::future`, `std::condition_variable` y `std::filesystem` cubren el servidor y el harness sin dependencias.
+- **Por qué no C++20:** nvcc de Colab soporta C++17 de forma estable en código de host y dispositivo; `std::barrier` o `std::atomic_ref` no son imprescindibles.
+
+### CUDA y la Tesla T4
+- Turing, compute capability 7.5, 40 SM, 16 GB GDDR6, ~320 GB/s pico, 48 KiB de memoria compartida por bloque por defecto.
+- Prohibido en el motor, el tokenizer y el muestreo: cuBLAS, CUB, Thrust y cuDNN (solo como comparación en benchmarks).
+- Se compila con `-lineinfo` para que compute-sanitizer y ncu muestren líneas de código.
+
+### CMake + CTest
+- **Por qué:** lo exige el brief (`cmake .. && make`, `-DUSE_CUDA=ON`); soporta CUDA como lenguaje nativo.
+- Funciones propias: `tinyllm_configure_target` (advertencias, sanitizers), `tinyllm_target_cuda_sources` (modo CUDA o emulado) y `tinyllm_add_test`.
+
+### GoogleTest
+- **Por qué:** pruebas parametrizadas (barrido de tamaños e hilos), `GTEST_SKIP` para máquinas sin GPU y descubrimiento automático en CTest.
+- **Alternativas:** Catch2 o un framework propio ([ADR-004](design-decisions.md#adr-004-googletest-descargado-por-git-con-versión-fijada)).
+
+### Sanitizers
+- **ThreadSanitizer:** obligatorio sobre el servidor; también se usa sobre la emulación de CUDA y el ThreadPool. En la 0.5 detectó una carrera real en `atomicAdd(float)` emulado.
+- **AddressSanitizer:** desbordes y usos después de liberar; sobre kernels emulados detecta accesos fuera de rango que en GPU pasarían desapercibidos.
+- **compute-sanitizer:** el equivalente en GPU real; obligatorio sobre las pruebas GPU.
+
+### Google Colab
+- **Limitaciones que condicionan el diseño:** las sesiones mueren y borran el disco (todo persistente va a Drive y Git), la CPU tiene 2 núcleos virtuales (CPU-mt se barre de 1 a 2 hilos) y ncu puede fallar por permisos.
+
+### Entorno de desarrollo sin GPU
+- nvcc 12.6 instalado con micromamba (conda-forge) para comprobar que el código compila con nvcc sin advertencias. Las pruebas de kernels reales se omiten sin GPU y se validan en Colab.

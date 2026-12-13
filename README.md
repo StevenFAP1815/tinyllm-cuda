@@ -4,7 +4,7 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq,
+> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq y CPU-mt,
 > codificar/decodificar y formato `.bpe` listos.
 
 ## Requisitos
@@ -52,12 +52,15 @@ Cada notebook es autocontenido (monta Drive y clona la rama indicada en `BRANCH`
 | `01_corpus.ipynb` | descarga y limpia el Quijote, divide 90/10 | `data/corpus/` |
 | `02_bpe_cpu.ipynb` | entrena el BPE y analiza las fusiones | `results/raw/<sello>/bpe_cpu_seq/` |
 | `03_tokenizer.ipynb` | guarda el tokenizer y codifica train/val a ids | `data/tokenizer/`, `data/tokens/` |
+| `04_bpe_cpu_mt.ipynb` | compara BPE secuencial y multihilo en la misma sesión | `results/raw/<sello>/bpe_cpu_mt/` |
 
 ## Tokenizer
 
 ```bash
 # Entrenar 768 fusiones y guardar el tokenizer
 ./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --vocab-size 1024 --save quijote-1024.bpe
+# Lo mismo con 2 hilos, verificando que las fusiones coinciden con la versión secuencial
+./build/apps/tinyllm_bpe_train --input data/corpus/train.txt --threads 2 --compare
 # Codificar un texto a ids uint16 (y verificar la ida y vuelta)
 ./build/apps/tinyllm_encode --tokenizer quijote-1024.bpe --input data/corpus/val.txt --output val.bin
 ```

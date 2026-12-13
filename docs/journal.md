@@ -70,3 +70,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** la región preliminar se define como todo lo anterior al primer párrafo de más de 400 caracteres, y el notebook imprime su inicio, su final y cuántos títulos contiene para comprobarla a ojo.
 - **Verificación:** con el corpus sintético detecta el índice y marca los títulos memorizados; con el corpus real encuentra 143 párrafos que van de la portada a la «Tasa», con el último título del índice justo antes. Además se vio por qué falló la primera versión: los títulos del índice no llevan la palabra «Capítulo».
 - **Aprendizaje:** un chequeo que devuelve "0 problemas" tiene que mostrar también qué miró; si no, un fallo silencioso parece un éxito.
+
+## P-007: *false sharing* en las listas de celdas tocadas del BPE multihilo
+- **Fecha · subetapa:** 13 dic 2026 · 1.4
+- **Síntoma:** CPU-mt casi no aceleraba: con 2 y 4 hilos el entrenamiento tardaba lo mismo que CPU-seq (0,93× a 1,08×), aunque un conteo aleatorio de prueba escalaba 3,4× con 4 hilos en la misma máquina.
+- **Diagnóstico:** se cronometró cada fase. El conteo, que es la fase paralela más grande, casi no bajaba con más hilos.
+- **Causa:** cada hilo hacía `push_back` en `touched[k]`. Los objetos `std::vector` de ese arreglo están contiguos, así que sus punteros de tamaño comparten una línea de caché de 64 bytes, y cada `push_back` de un hilo invalidaba la línea en los demás núcleos.
+- **Solución:** cada hilo saca su vector con `std::move`, lo llena como variable local y lo devuelve al final del tramo.
+- **Verificación:** el conteo con 4 hilos bajó de 1 428 a ~820 ms en total; el entrenamiento completo pasó de ~1,0× a ~1,5× con 4 hilos. Las 18 pruebas siguen pasando, también con TSan.
+- **Aprendizaje:** el *false sharing* no aparece en las pruebas ni en TSan (no es una carrera); solo se ve midiendo cada fase por separado.

@@ -71,7 +71,7 @@ flowchart TB
         ST[stats + measure + gpu_timer]
         RS[CSV + entorno JSON]
     end
-    TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq · encode/decode · .bpe]
+    TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq y CPU-mt · encode/decode · .bpe]
     ENG[engine CPU/GPU *pendiente*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
@@ -92,12 +92,12 @@ flowchart TB
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
-| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2, 1.3) |
+| `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq y CPU-mt ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo)) | En curso (1.2 a 1.4) |
 | `src/engine`, `src/sampling`, `src/server` | partes B a D del brief | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive) | Hecho (0.4, 1.1, 1.2, 1.3) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt) | Hecho (0.4, 1.1 a 1.4) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ### Entrenamiento del BPE (CPU-seq)
@@ -114,6 +114,28 @@ flowchart LR
 
 Cada paso es O(n) sobre la secuencia, que se acorta con cada fusión. Los mismos tres pasos son
 los kernels de la 1.5: histograma con `atomicAdd`, reducción del máximo y compactación con *scan*.
+
+### Entrenamiento del BPE (CPU-mt)
+
+```mermaid
+flowchart LR
+    S[secuencia] --> P{{T tramos fijos}}
+    P --> H1[hilo 0: histograma local]
+    P --> H2[hilo T-1: histograma local]
+    H1 --> R[reducción de celdas tocadas<br/>y mejor par]
+    H2 --> R
+    R --> C1[hilo 0: contar su salida]
+    R --> C2[hilo T-1: contar su salida]
+    C1 --> X[prefijo exclusivo]
+    C2 --> X
+    X --> W1[hilo 0: escribir]
+    X --> W2[hilo T-1: escribir]
+    W1 --> S
+    W2 --> S
+```
+
+Las rachas `aaaa` que cruzan un borde se resuelven por paridad dentro de la racha
+([ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo)).
 
 ### Codificación (encode)
 

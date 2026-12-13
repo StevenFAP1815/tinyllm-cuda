@@ -42,3 +42,27 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - PCIe con memoria fijada es 2,6× más rápida que con paginable: las copias del motor (prompts, logits) deben usar memoria fijada.
   - La GPU mueve datos ~22× más rápido que la CPU: un decode limitado por memoria debería ganar por un factor de ese orden si no lo frenan los lanzamientos y las copias.
 - **Qué probar después:** EXP-002, barrer el tamaño de la rejilla del kernel de copia y revisar `nvidia-smi -q | grep -i ecc` para explicar el 72 %.
+
+## EXP-002: características del corpus preparado
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.1 · Colab (CPU).
+- **Pregunta y lo que esperaba:** ¿cuánto texto queda tras limpiar el Quijote y qué alfabeto tiene? Se esperaban ~2 MB y menos de 100 símbolos distintos.
+- **Qué cambié:** nada; es la caracterización de la línea base del corpus.
+- **Cómo lo medí:** `scripts/prepare_corpus.py` en `notebooks/01_corpus.ipynb`, salida `corpus_stats.json`.
+- **Resultado:**
+
+  | Parte | Bytes | Caracteres | Párrafos | SHA-256 (inicio) |
+  | --- | --- | --- | --- | --- |
+  | train | 1 946 195 | 1 894 566 | 4 668 | `afcfea76…` |
+  | val | 216 352 | 210 398 | 666 | `4ccdaffc…` |
+  | total | 2 162 547 | 2 104 964 | 5 334 | |
+
+  - Proporción por bytes: 90,0 % / 10,0 %.
+  - 92 caracteres distintos y solo **95 de los 256 bytes posibles** aparecen en el texto.
+  - No ASCII más frecuentes: í 12 464, ó 9 224, á 7 136, é 7 104, — 6 923, ñ 4 272, ú 1 272, ¿ 959, ¡ 685.
+  - El inicio de train es el índice del libro (títulos de capítulos que luego se repiten en el cuerpo).
+- **Conclusión:**
+  - El corpus cumple el mínimo de 1 MB del brief con margen (2,16 MB).
+  - Con 95 bytes usados, 161 de los 256 tokens base del BPE nunca aparecen: el vocabulario efectivo será ~95 + 768 fusiones.
+  - Cada vocal acentuada ocupa 2 bytes en UTF-8 (`í` = `C3 AD`) y la raya de diálogo `—` ocupa 3 (`E2 80 94`): se espera que las primeras fusiones del BPE reconstruyan estos caracteres.
+  - El índice duplica ~126 títulos de capítulo, estimado en menos del 1 % del corpus. Se conserva: quitarlo exige una regla específica de este archivo y su efecto en las fusiones es despreciable. Si las fusiones mostraran títulos completos memorizados, se revisa.
+- **Qué probar después:** en la 1.2, verificar que las primeras fusiones son los pares de bytes de `í`, `ó`, `á`, `é` y `—`.

@@ -79,3 +79,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** cada hilo saca su vector con `std::move`, lo llena como variable local y lo devuelve al final del tramo.
 - **Verificación:** el conteo con 4 hilos bajó de 1 428 a ~820 ms en total; el entrenamiento completo pasó de ~1,0× a ~1,5× con 4 hilos. Las 18 pruebas siguen pasando, también con TSan.
 - **Aprendizaje:** el *false sharing* no aparece en las pruebas ni en TSan (no es una carrera); solo se ve midiendo cada fase por separado.
+
+## P-008: `04_bpe_cpu_mt` terminaba con código 2 sin mostrar el motivo
+- **Fecha · subetapa:** 13 dic 2026 · 1.4 (primera corrida en Colab)
+- **Síntoma:** `CalledProcessError: ... returned non-zero exit status 2` en la celda de medición, sin ningún mensaje del programa.
+- **Diagnóstico:** el código 2 es el de `usage()` en `tinyllm_bpe_train`. Con el binario de `main` se reproduce: `error: opción desconocida: --threads`.
+- **Causa:** el notebook clonó `BRANCH = "main"`, que todavía no tiene la 1.4; y `subprocess.run(..., capture_output=True, check=True)` se tragaba el stderr con el mensaje.
+- **Solución:** el notebook muestra stderr y stdout cuando el programa falla y sugiere revisar `BRANCH`; el comentario de `BRANCH` indica la rama del PR.
+- **Verificación:** con el binario de `main` el error ahora dice "opción desconocida: --threads"; con la rama de la 1.4 la celda corre.
+- **Aprendizaje:** al capturar la salida de un programa, mostrar siempre su stderr cuando falla; un código de salida solo no dice nada.

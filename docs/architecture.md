@@ -38,8 +38,13 @@ Entrada: embedding de token + embedding de posición. Salida: LayerNorm final y
 
 | Configuración | V | d_model | Capas | Cabezas × d | N_max | Ventana | Parámetros |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Entrenada | 1024 | 256 | 6 | 4 × 64 | 256 | apagada | 5 077 504 |
-| Escala máxima | 1024 | 1024 | 12 | 16 × 64 | 2048 | apagada / 128 / 512 | ~154 M |
+| Entrenada (`trained`, 1000 pasos, [ADR-018](design-decisions.md#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario)) | 1024 | 256 | 6 | 4 × 64 | 256 | apagada | 5 077 504 |
+| `scale_512x6_c512` (y `_w128`, mismos pesos) | 1024 | 512 | 6 | 8 × 64 | 512 | apagada / 128 | 19 723 264 |
+| `scale_768x12_c1024` | 1024 | 768 | 12 | 12 × 64 | 1024 | apagada | 86 693 376 |
+| `scale_1024x12_c2048` | 1024 | 1024 | 12 | 16 × 64 | 2048 | apagada (128 y 512 al cargar) | 154 388 480 |
+
+Las configuraciones de escala tienen pesos aleatorios (semilla 0 de `export.py`): sirven para medir
+rendimiento, que no depende de que los pesos estén entrenados.
 
 ## 3. Flujo de datos
 
@@ -49,9 +54,11 @@ flowchart LR
     C -->|tinyllm_bpe_train --save| V[data/tokenizer<br/>quijote-1024.bpe]
     C -->|tinyllm_encode| I[data/tokens<br/>train.bin · val.bin, uint16]
     V --> I
-    I -->|train.py en la T4 *pendiente*| W[pesos]
-    W -->|export.py *pendiente*| B[binario + referencias]
+    I -->|train.py en la T4| W[runs/steps-1000<br/>checkpoint elegido]
+    W -->|export.py| B[export/trained<br/>weights.bin · reference.json]
+    R[export.py --random] --> S[export/scale_*<br/>weights.bin · reference.json]
     B --> E[motor C++/CUDA]
+    S --> E
 ```
 
 Todo lo que está en `data/` se regenera con scripts y se guarda en Drive, nunca en Git ([ADR-010](design-decisions.md#adr-010-persistencia-en-drive-con-un-sello-por-sesión)).
@@ -187,5 +194,23 @@ Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-
 | --- | --- | --- |
 | Tokenizer | texto: `tinyllm-bpe 1`, `merges M`, M líneas `a b` | `data/tokenizer/*.bpe` |
 | Ids de entrenamiento | `uint16` little-endian, sin cabecera | `data/tokens/{train,val}.bin` |
+| Pesos del motor | little-endian: `TLLM`, versión `uint32` = 1, 7 × `int32` (vocab, d_model, capas, cabezas, contexto, ancho de la convolución, ventana) y después todos los tensores en `float32`, fila mayor, en el orden de `export.py --format` | `export/<nombre>/weights.bin` |
+| Salidas de referencia | JSON: `config` y, por prompt (1, 8, 32, 128 tokens y el contexto completo), sus ids, los logits de la última posición y hasta 50 tokens greedy con caché KV | `export/<nombre>/reference.json` |
 
-*(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote, formato del binario exportado.)*
+Orden de los tensores en `weights.bin`:
+
+```
+tok_emb [V, d] · pos_emb [N_max, d]
+por capa: ln1.w, ln1.b [d] · conv.w [d, ancho], conv.b [d] · ln2.w, ln2.b [d]
+          qkv.w [3d, d], qkv.b [3d]   (filas: todas las q, luego k, luego v; cabeza h = filas h·64 … +64)
+          proj.w [d, d], proj.b [d] · ln3.w, ln3.b [d]
+          fc1.w [4d, d], fc1.b [4d] · fc2.w [d, 4d], fc2.b [d]
+ln_f.w, ln_f.b [d]
+```
+
+Convenciones que el motor debe respetar: lineal `y = x · Wᵀ + b`; LayerNorm con ε = 1e-5 y varianza
+sesgada; GELU exacta `0,5·x·(1 + erf(x/√2))`; atención escalada por `1/√64`; la convolución en la
+posición `t` es `b[c] + Σ_j w[c][j] · x[t − (ancho−1) + j][c]`, con ceros antes de la posición 0;
+logits = `x · tok_embᵀ`.
+
+*(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote.)*

@@ -58,6 +58,7 @@ clona la rama indicada en `BRANCH`):
 | `04_bpe_cpu_mt.ipynb` | compara BPE secuencial y multihilo en la misma sesión | `results/raw/<sello>/bpe_cpu_mt/` |
 | `05_bpe_gpu.ipynb` | BPE en la T4 contra CPU-seq y CPU-mt (256, 512 y 768 fusiones), compute-sanitizer | `results/raw/<sello>/bpe_gpu/` |
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
+| `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
 
 ## Modelo de referencia
 

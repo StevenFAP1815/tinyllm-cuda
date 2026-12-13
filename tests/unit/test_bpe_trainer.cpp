@@ -257,3 +257,74 @@ TEST(BpeTrainerMt, Utf8TextMatchesSequential) {
     for (int i = 0; i < 15000; ++i) text += chars[pick(rng)];
     expect_mt_equals_seq(text, 512, 2, 4);
 }
+
+// ---------------------------------------------------------------- GPU (1.5)
+// Sin nvcc los kernels corren emulados (un hilo de sistema por hilo CUDA), así que los textos y
+// los vocabularios son chicos: la reducción recorre V x V celdas en cada iteración. Aun así los
+// textos cruzan varios bloques de 256 posiciones, que es donde puede fallar el scan.
+
+namespace {
+void expect_gpu_equals_seq(const std::string& text, int vocab_size, std::uint64_t min_freq) {
+    const auto seq = train_bpe(text, {vocab_size, min_freq});
+    BpeGpuTimings timings;
+    const auto gpu = train_bpe_gpu(text, {vocab_size, min_freq}, &timings);
+    expect_same_merges(gpu.merges, seq.merges);
+    EXPECT_EQ(gpu.tokens, seq.tokens);
+    EXPECT_EQ(gpu.vocab, seq.vocab);
+    EXPECT_EQ(gpu.input_bytes, seq.input_bytes);
+    EXPECT_EQ(timings.iterations, static_cast<int>(gpu.merges.size()));
+}
+}  // namespace
+
+#define SKIP_WITHOUT_GPU() \
+    if (!bpe_gpu_available()) GTEST_SKIP() << "no hay GPU disponible"
+
+TEST(BpeTrainerGpu, ClassicExampleAndTieBreaks) {
+    SKIP_WITHOUT_GPU();
+    expect_gpu_equals_seq("aaabdaaabac", 300, 2);
+    expect_gpu_equals_seq("bacab", 257, 1);  // empate: gana el menor id izquierdo y luego derecho
+    expect_gpu_equals_seq("aaa", 257, 1);
+    expect_gpu_equals_seq("aaaa", 257, 1);
+}
+
+TEST(BpeTrainerGpu, TinyInputs) {
+    SKIP_WITHOUT_GPU();
+    for (const std::string text : {"", "x", "xy", "xyx", "abcdefg"}) {
+        SCOPED_TRACE("texto='" + text + "'");
+        expect_gpu_equals_seq(text, 300, 1);
+    }
+    expect_gpu_equals_seq("abc", 256, 1);  // vocab_size = 256: ninguna fusión
+}
+
+// Rachas del mismo byte que cruzan los bordes entre bloques: la paridad decide la fusión.
+TEST(BpeTrainerGpu, RunsAcrossBlockBordersMergeLikeSequential) {
+    SKIP_WITHOUT_GPU();
+    std::mt19937 rng(91);
+    for (std::size_t n : {255u, 257u, 700u}) {
+        for (const std::string alphabet : {"a", "aaaab "}) {
+            SCOPED_TRACE("n=" + std::to_string(n) + " alfabeto='" + alphabet + "'");
+            expect_gpu_equals_seq(random_text(rng, n, alphabet), 256 + 8, 1);
+        }
+    }
+}
+
+TEST(BpeTrainerGpu, MatchesSequentialOnTextAcrossManyBlocks) {
+    SKIP_WITHOUT_GPU();
+    std::mt19937 rng(92);
+    expect_gpu_equals_seq(random_text(rng, 2000, "el quijote de la mancha, dijo sancho.\n"), 256 + 12, 2);
+}
+
+TEST(BpeTrainerGpu, Utf8TextMatchesSequential) {
+    SKIP_WITHOUT_GPU();
+    const std::vector<std::string> chars = {"e", "a", " ", "ñ", "á", "—", "¿", "q", "u", "\n"};
+    std::mt19937 rng(93);
+    std::uniform_int_distribution<std::size_t> pick(0, chars.size() - 1);
+    std::string text;
+    for (int i = 0; i < 1000; ++i) text += chars[pick(rng)];
+    expect_gpu_equals_seq(text, 256 + 10, 2);
+}
+
+TEST(BpeTrainerGpu, RejectsTooLargeVocabulary) {
+    EXPECT_THROW(train_bpe_gpu("abab", {kMaxGpuVocabSize + 1, 1}), std::invalid_argument);
+    EXPECT_THROW(train_bpe_gpu("abab", {255, 1}), std::invalid_argument);
+}

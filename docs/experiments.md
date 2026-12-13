@@ -112,3 +112,27 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **La CPU de Colab cambia entre sesiones** (AMD EPYC contra Intel Xeon) y el mismo entrenamiento tarda 2,5× más. Los tiempos de CPU solo se comparan dentro de una misma sesión, y cada resultado guarda el modelo de CPU (`cpu.txt`). Esto aplica a las comparaciones de la 1.4 y la 1.5.
   - Encode tarda ~9× menos que entrenar en la misma máquina (949 ms contra 8,9 s); 2,1 MB/s alcanza de sobra para prompts del servidor.
 - **Qué probar después:** en la 1.4 y la 1.5, medir CPU-seq, CPU-mt y GPU en la **misma** sesión; en la etapa 2, revisar las filas del embedding de los 176 tokens sin uso.
+
+## EXP-005: BPE CPU-seq contra CPU-mt en Colab
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.4 · Colab (CPU, Intel Xeon @ 2,20 GHz, **1 núcleo físico con 2 hilos SMT**, L2 256 KiB, L3 55 MiB). Sesión `20261213-050049`.
+- **Pregunta y lo que esperaba:** ¿cuánto acelera el BPE multihilo? Por EXP-001 (memcpy: +11 % con el segundo hilo) esperaba poco: entre 1,1× y 1,4× con 2 hilos.
+- **Qué cambié:** CPU-seq (`--threads 0`) contra CPU-mt con 1, 2 y 4 hilos, en la misma sesión.
+- **Cómo lo medí:** `notebooks/04_bpe_cpu_mt.ipynb`, 768 fusiones sobre `train.txt`, mediana de 10 corridas cada una.
+- **Resultado:**
+
+  | Implementación | Hilos | Mediana (ms) | Mín – máx | Aceleración | Tokenizer idéntico |
+  | --- | --- | --- | --- | --- | --- |
+  | CPU-seq | 1 | 6 740 | 5 996 – 7 626 | 1,00× | — |
+  | CPU-mt | 1 | 8 618 | 6 653 – 8 916 | 0,78× | sí |
+  | CPU-mt | 2 | 9 127 | 7 124 – 9 396 | 0,74× | sí |
+  | CPU-mt | 4 | 10 022 | 8 551 – 10 476 | 0,67× | sí |
+
+  - Los cuatro `.bpe` son idénticos byte a byte entre sí y al tokenizer guardado en la 1.3.
+  - En el contenedor de desarrollo (4 vCPU) el mismo código daba ~1,35× con 2 hilos y ~1,5× con 4 (ADR-015).
+- **Conclusión:**
+  - **La corrección se cumple; la aceleración no, y la causa es el hardware.** Esta máquina tiene **un solo núcleo físico**: los dos "CPU" de `nproc` son hilos SMT que comparten unidades de ejecución, L1 y L2. El conteo es de acceso aleatorio a memoria y la fusión es de ancho de banda; dos hilos SMT compiten por los mismos recursos en lugar de sumarlos.
+  - **CPU-mt con 1 hilo cuesta 28 % más que CPU-seq:** es el precio de la formulación paralela (la reducción de celdas tocadas y la segunda pasada de la fusión, contar y luego escribir), que CPU-seq no paga. Con un solo núcleo no hay paralelismo que lo compense.
+  - Con 4 hilos sobre 2 hilos de hardware se suman cambios de contexto: 0,67×.
+  - Lección para el informe: el mismo código pasa de 0,74× a 1,35× con 2 hilos según la máquina. Una aceleración de CPU-mt solo tiene sentido junto con la topología (`lscpu`), por eso el notebook la guarda.
+  - Para la 1.5 esto no cambia nada: la comparación importante es CPU-seq contra GPU, y el esquema contar → prefijo → escribir sí aprovecha los miles de hilos de la T4.
+- **Qué probar después:** si se quiere una cifra de CPU-mt con núcleos reales, repetir en una máquina con ≥ 4 núcleos físicos; en la 1.5, medir GPU contra CPU-seq en la misma sesión.

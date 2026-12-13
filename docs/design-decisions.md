@@ -201,5 +201,5 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Repartir el conteo por filas (cada hilo lee toda la secuencia y solo cuenta sus filas): elimina la reducción, pero cada hilo lee la secuencia completa y el ancho de banda limita.
 - **Consecuencias:**
   - Pruebas: CPU-mt coincide con CPU-seq en fusiones, conteos y tokens con 1, 2, 3, 4, 7 y 8 hilos, con rachas que cruzan los bordes, con más hilos que tokens y con texto UTF-8. Pasan limpias con TSan.
-  - Escala poco: en el contenedor de desarrollo (4 vCPU) da ~1,35× con 2 hilos y ~1,5× con 4. La reducción es secuencial y crece con T (ley de Amdahl), y el conteo es de acceso aleatorio limitado por memoria, como predijo EXP-001. La cifra oficial sale de Colab (EXP-005).
+  - Escala poco: en el contenedor de desarrollo (4 vCPU) da ~1,35× con 2 hilos y ~1,5× con 4. La reducción es secuencial y crece con T (ley de Amdahl), y el conteo es de acceso aleatorio limitado por memoria, como predijo EXP-001. En Colab (1 núcleo físico con 2 hilos SMT) es **más lento** que CPU-seq: 0,78× con 1 hilo y 0,74× con 2 (EXP-005); sin núcleos reales no hay paralelismo que pague el costo de la formulación paralela.
   - Las cabeceras de `std::vector` contiguas compartidas entre hilos causaron *false sharing* (P-007): cada hilo llena su lista en una variable local.

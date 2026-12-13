@@ -197,9 +197,37 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
 - **Qué probar después:** EXP-008, el mismo entrenamiento acortado para que el calendario de la tasa de aprendizaje termine cerca del mínimo de validación. Con más tiempo, más datos de dominio público codificados con el mismo tokenizer (tarea extra del calendario).
 
 ## EXP-008: barrido de la duración del entrenamiento (750, 1000 y 1500 pasos)
-- **Fecha · subetapa · máquina:** 13 dic 2026 · 2.2 · Colab, Tesla T4. *(Resultados pendientes.)*
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 2.2 · Colab, Tesla T4, misma configuración que EXP-007. Runs `MyDrive/tinyllm/runs/steps-0750/`, `steps-1000/` y `steps-1500/` (entorno de cada uno en `env-<sello>.txt`).
 - **Pregunta y lo que esperaba:** si el entrenamiento se acorta para que el calendario coseno termine cerca del punto donde la validación toca fondo, ¿mejora la mejor pérdida de validación respecto de EXP-007 (3,698 en el paso 750)? Espero que sí, un poco, porque los últimos pasos con tasa baja afinan el modelo sin darle tiempo a memorizar. Mi predicción: el mejor de los tres es el de **1000 pasos**, con validación entre **3,55 y 3,65**; el de 750 queda cerca, y el de 1500 peor que ambos porque vuelve a sobreajustar (≈ 19,5 épocas).
 - **Qué cambié (todo lo demás fijo):** solo `--steps` (750, 1000, 1500). Se evalúa cada 125 pasos (`--eval-every 125`) para ver mejor dónde está el mínimo. La semilla fija hace que los tres runs partan de los mismos pesos, vean los mismos lotes en el mismo orden y se validen con los mismos 20 lotes: la única diferencia es la duración del calendario (más el ruido numérico de la GPU, cuyas sumas en paralelo no son deterministas).
 - **Cómo lo medí:** `notebooks/06_train.ipynb`, un run por duración: `RUN = "steps-0750"`, `"steps-1000"`, `"steps-1500"` con `TRAIN_ARGS = ["--steps", "N", "--eval-every", "125"]`.
-- **Resultado:** *(pendiente)*
-- **Conclusión:** *(pendiente)*
+- **Resultado:** pérdida de validación en cada evaluación (nats por token; en negrita, el mínimo de cada run).
+
+  | Paso | Épocas | 750 pasos | 1000 pasos | 1500 pasos | EXP-007 (3000 pasos) |
+  | --- | --- | --- | --- | --- | --- |
+  | 125 | 1,6 | 6,185 | 6,185 | 6,185 | — |
+  | 250 | 3,3 | 4,525 | 4,512 | 4,504 | 4,500 |
+  | 375 | 4,9 | 4,059 | 4,028 | 4,012 | — |
+  | 500 | 6,5 | 3,863 | 3,820 | 3,800 | 3,791 |
+  | 625 | 8,1 | 3,775 | 3,717 | 3,703 | — |
+  | 750 | 9,8 | **3,740** | 3,671 | **3,675** | **3,698** |
+  | 875 | 11,4 | | 3,649 | 3,689 | — |
+  | 1000 | 13,0 | | **3,642** | 3,735 | 3,887 |
+  | 1500 | 19,5 | | | 3,927 | 4,764 |
+
+  | Run | Mejor val | Paso | Perplejidad | Train en ese paso | Tiempo total |
+  | --- | --- | --- | --- | --- | --- |
+  | 750 pasos | 3,740 | 750 | 42,1 | 3,437 | 93 s |
+  | **1000 pasos** | **3,642** | 1000 | **38,2** | 3,051 | 131 s |
+  | 1500 pasos | 3,675 | 750 | 39,4 | 3,130 | 199 s |
+  | EXP-007 (3000 pasos) | 3,698 | 750 | 40,4 | 3,203 | 438 s |
+
+  - Las tres primeras evaluaciones casi coinciden entre runs (6,185 en el paso 125): mismos pesos iniciales y mismos lotes; las diferencias crecen a medida que los calendarios de la tasa de aprendizaje se separan.
+  - Muestras greedy sobre el mismo fragmento de val: la de 1000 pasos combina vocabulario del libro («los galeotes», «los caballeros andantes», «un gigante»); las de 750 y 1500 (paso 750) caen en un bucle («por lo que yo… me ha dicho…»), típico de la decodificación greedy en modelos chicos.
+- **Conclusión:**
+  - **El mejor modelo es el de 1000 pasos:** validación 3,642 (perplejidad 38,2), 0,056 nats por debajo de EXP-007 (perplejidad −5,5 %), en 131 s. Se exporta su checkpoint final (ADR-018).
+  - **Predicción:** acertó el ganador (1000 pasos) y su rango (3,55–3,65, en el borde alto). Falló el orden de los otros dos: esperaba 750 cerca del mejor y 1500 último, y fue al revés (750: 3,740; 1500: 3,675).
+  - **Por qué 750 pasos queda peor que el paso 750 de los demás:** con un calendario corto la tasa de aprendizaje baja antes, y el modelo aprende menos (train 3,44 contra 3,13–3,20 en el mismo paso). Bajar la tasa ayuda solo si antes hubo suficiente aprendizaje: con 750 pasos el modelo queda **subentrenado**, no afinado.
+  - **Con 1000 pasos los dos efectos se equilibran:** la validación sigue bajando hasta el último paso (3,649 → 3,642), con la tasa ya en el mínimo, y termina antes de que empiece la memorización. Con 1500, a partir del paso 875 vuelve a sobreajustar.
+  - El margen entre runs es chico (0,03–0,10 nats); con un solo run por duración no hay forma de medir cuánto es ruido. La conclusión práctica (exportar 1000 pasos) no cambia si el orden de los otros dos fuera ruido.
+- **Qué probar después:** con tiempo, duraciones intermedias (1100–1250 pasos) y varias semillas por duración para medir la dispersión; y la tarea extra de más datos, que ataca la causa del sobreajuste en lugar de esquivarla.

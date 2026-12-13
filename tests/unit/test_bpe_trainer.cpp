@@ -205,3 +205,55 @@ TEST(BpeTrainer, PrintableToken) {
     EXPECT_EQ(printable_token(std::string("\xC3", 1)), "\\xC3");  // UTF-8 incompleto
     EXPECT_EQ(printable_token("\xE2\x80\x94"), "—");
 }
+
+// ---------------------------------------------------------------- CPU-mt (1.4)
+
+namespace {
+void expect_mt_equals_seq(const std::string& text, int vocab_size, std::uint64_t min_freq, std::size_t threads) {
+    tinyllm::ThreadPool pool(threads);
+    const auto seq = train_bpe(text, {vocab_size, min_freq});
+    const auto mt = train_bpe_mt(text, {vocab_size, min_freq}, pool);
+    expect_same_merges(mt.merges, seq.merges);
+    EXPECT_EQ(mt.tokens, seq.tokens);
+    EXPECT_EQ(mt.vocab, seq.vocab);
+    EXPECT_EQ(mt.input_bytes, seq.input_bytes);
+}
+}  // namespace
+
+TEST(BpeTrainerMt, MatchesSequentialForAnyThreadCount) {
+    std::mt19937 rng(77);
+    const auto text = random_text(rng, 20000, "el quijote de la mancha, dijo sancho.\n");
+    for (std::size_t t : {1u, 2u, 3u, 4u, 7u, 8u}) {
+        SCOPED_TRACE("hilos=" + std::to_string(t));
+        expect_mt_equals_seq(text, 256 + 200, 2, t);
+    }
+}
+
+// Rachas del mismo byte que cruzan los bordes entre hilos: el caso delicado de la fusión.
+TEST(BpeTrainerMt, RunsAcrossChunkBordersMergeLikeSequential) {
+    std::mt19937 rng(78);
+    for (std::size_t n : {2u, 3u, 5u, 9u, 64u, 1001u}) {
+        for (const std::string alphabet : {"a", "aab", "aaaab "}) {
+            const auto text = random_text(rng, n, alphabet);
+            for (std::size_t t : {2u, 3u, 4u, 8u}) {
+                SCOPED_TRACE("n=" + std::to_string(n) + " alfabeto='" + alphabet + "' hilos=" + std::to_string(t));
+                expect_mt_equals_seq(text, 256 + 40, 1, t);
+            }
+        }
+    }
+}
+
+TEST(BpeTrainerMt, TinyInputsAndMoreThreadsThanTokens) {
+    for (const std::string text : {"", "x", "xy", "xyx"}) {
+        expect_mt_equals_seq(text, 300, 1, 8);
+    }
+}
+
+TEST(BpeTrainerMt, Utf8TextMatchesSequential) {
+    const std::vector<std::string> chars = {"e", "a", " ", "ñ", "á", "é", "—", "¿", "q", "u", ",", "\n"};
+    std::mt19937 rng(79);
+    std::uniform_int_distribution<std::size_t> pick(0, chars.size() - 1);
+    std::string text;
+    for (int i = 0; i < 15000; ++i) text += chars[pick(rng)];
+    expect_mt_equals_seq(text, 512, 2, 4);
+}

@@ -61,3 +61,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** la emulación devuelve `cudaErrorInvalidValue` en ese caso, y la prueba exige que el lanzamiento se rechace y que el código coincida con el observado en la T4.
 - **Verificación:** 50/50 en CPU y 50/50 en la T4 (sesión `20261213-031859`).
 - **Aprendizaje:** la emulación se calibra contra el hardware real, no contra suposiciones; por eso cada archivo de pruebas corre en los dos modos.
+
+## P-006: el chequeo del índice detectó una región de 0 caracteres
+- **Fecha · subetapa:** 13 dic 2026 · 1.2 (primera corrida de `02_bpe_cpu.ipynb`)
+- **Síntoma:** "Región del índice: 0 caracteres" y, por eso, 0 tokens sospechosos: el chequeo no medía nada.
+- **Diagnóstico:** se buscaba la segunda aparición exacta del primer título (`Capítulo primero. Que trata de…`) como párrafo completo; esa segunda aparición no existe tal cual en el cuerpo.
+- **Causa:** el chequeo suponía que el título del índice y el encabezado del cuerpo son el mismo párrafo, y no se verificó con el texto real (solo con un corpus sintético que sí cumplía esa suposición).
+- **Solución:** la región preliminar se define como todo lo anterior al primer párrafo de más de 400 caracteres, y el notebook imprime su inicio, su final y cuántos títulos contiene para comprobarla a ojo.
+- **Verificación:** con el corpus sintético detecta el índice y marca los títulos memorizados; pendiente de la corrida real.
+- **Aprendizaje:** un chequeo que devuelve "0 problemas" tiene que mostrar también qué miró; si no, un fallo silencioso parece un éxito.

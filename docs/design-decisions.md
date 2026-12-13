@@ -49,7 +49,9 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
     cualquier diferencia de resultados obligaría a revisar dos versiones.
   - Una implementación externa como nanoGPT: otra arquitectura (sin la convolución causal ni la ventana).
 - **Consecuencias:**
-  - `sha256sum -c SHA256SUMS` demuestra en cualquier momento que los archivos siguen idénticos.
+  - La prueba `python.reference_integrity` (CTest) recalcula los hashes en cada corrida de
+    `run_all_tests.sh` y falla si un archivo cambió o si aparece uno no listado; a mano,
+    `sha256sum -c SHA256SUMS` hace la misma comprobación.
   - Los motores se validan contra `reference.json`, que genera `export.py` con el mismo `model.py`.
   - `train.py` lee `train.bin` y `val.bin` de `--data`; los ids del tokenizer propio (ADR-014)
     ya tienen ese formato (`uint16` little-endian, sin cabecera) y se usan sin conversión.

@@ -24,4 +24,7 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME python.prepare_corpus
     COMMAND ${Python3_EXECUTABLE} -m unittest -v test_prepare_corpus
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+  add_test(NAME python.reference_integrity
+    COMMAND ${Python3_EXECUTABLE} -m unittest -v test_reference_integrity
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
 endif()

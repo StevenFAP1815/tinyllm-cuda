@@ -6,7 +6,8 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 
 > Proyecto final académico. Estado: **Etapa 2** (modelo y entrenamiento): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
-> integrados y modelo entrenado (1000 pasos, perplejidad de validación 38,2).
+> integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
+> motor junto con 4 configuraciones de escala (hasta 154 M de parámetros).
 
 ## Requisitos
 
@@ -73,6 +74,20 @@ python reference/train.py --data <MyDrive>/tinyllm/data/tokens --out <MyDrive>/t
 El modelo que usa el motor es el de **1000 pasos** (validación 3,642 nats/token, perplejidad 38,2):
 con 3000 pasos el modelo memoriza el corpus ([EXP-007 y EXP-008](docs/experiments.md),
 [ADR-018](docs/design-decisions.md#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario)).
+Las curvas de pérdida están en `results/figures/`.
+
+Exportaciones para el motor (`notebooks/07_export.ipynb`, [EXP-009](docs/experiments.md)), en
+`MyDrive/tinyllm/export/<nombre>/`: `weights.bin`, `model.pt` y `reference.json` (logits de la
+última posición y hasta 50 tokens greedy por prompt). Formato en
+[docs/architecture.md](docs/architecture.md).
+
+| Nombre | Configuración | Parámetros | `weights.bin` |
+| --- | --- | --- | --- |
+| `trained` | d 256, 6 capas, contexto 256 (entrenado) | 5,08 M | 20,3 MB |
+| `scale_512x6_c512` | d 512, 6 capas, contexto 512 | 19,7 M | 78,9 MB |
+| `scale_512x6_c512_w128` | igual, con ventana deslizante de 128 | 19,7 M | 78,9 MB |
+| `scale_768x12_c1024` | d 768, 12 capas, contexto 1024 | 86,7 M | 346,8 MB |
+| `scale_1024x12_c2048` | d 1024, 12 capas, contexto 2048 | 154,4 M | 617,6 MB |
 
 ## Tokenizer
 

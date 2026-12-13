@@ -222,6 +222,7 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   | 1500 pasos | 3,675 | 750 | 39,4 | 3,130 | 199 s |
   | EXP-007 (3000 pasos) | 3,698 | 750 | 40,4 | 3,203 | 438 s |
 
+  - Curvas de pérdida: `results/figures/losses-steps-750.png`, `losses-steps-1000.png` y `losses-steps-1500.png`.
   - Las tres primeras evaluaciones casi coinciden entre runs (6,185 en el paso 125): mismos pesos iniciales y mismos lotes; las diferencias crecen a medida que los calendarios de la tasa de aprendizaje se separan.
   - Muestras greedy sobre el mismo fragmento de val: la de 1000 pasos combina vocabulario del libro («los galeotes», «los caballeros andantes», «un gigante»); las de 750 y 1500 (paso 750) caen en un bucle («por lo que yo… me ha dicho…»), típico de la decodificación greedy en modelos chicos.
 - **Conclusión:**
@@ -231,3 +232,31 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **Con 1000 pasos los dos efectos se equilibran:** la validación sigue bajando hasta el último paso (3,649 → 3,642), con la tasa ya en el mínimo, y termina antes de que empiece la memorización. Con 1500, a partir del paso 875 vuelve a sobreajustar.
   - El margen entre runs es chico (0,03–0,10 nats); con un solo run por duración no hay forma de medir cuánto es ruido. La conclusión práctica (exportar 1000 pasos) no cambia si el orden de los otros dos fuera ruido.
 - **Qué probar después:** con tiempo, duraciones intermedias (1100–1250 pasos) y varias semillas por duración para medir la dispersión; y la tarea extra de más datos, que ataca la causa del sobreajuste en lugar de esquivarla.
+
+## EXP-009: exportación de pesos y salidas de referencia
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 2.3 · Colab, Tesla T4. Salida en `MyDrive/tinyllm/export/<nombre>/` (entorno en `env-<sello>.txt`).
+- **Pregunta y lo que esperaba:** ¿el formato de `weights.bin` que leerá el cargador del motor (etapa 3) contiene exactamente los tensores del modelo de PyTorch, en el orden documentado, para las cinco configuraciones? Es una verificación, no una medición: esperaba que todas pasaran y que los parámetros coincidieran con `ModelConfig::num_parameters()`.
+- **Qué cambié:** la configuración exportada. El modelo entrenado sale del checkpoint de 1000 pasos (ADR-018); las cuatro de escala, de pesos aleatorios con semilla 0 (la variante con ventana tiene los mismos pesos que `scale_512x6_c512`).
+- **Cómo lo medí:** `notebooks/07_export.ipynb`. Por cada exportación:
+  - se lee la cabecera (`TLLM`, versión 1, 7 enteros) y se comprueba que el tamaño del archivo sea 36 + 4 × parámetros;
+  - se reconstruye cada tensor desde `weights.bin` y se compara con `model.pt` (`np.array_equal`);
+  - se revisa que `reference.json` tenga logits de largo V y la cantidad esperada de tokens greedy.
+- **Resultado:**
+
+  | Exportación | d_model | Capas | Cabezas | Contexto | Ventana | Parámetros | `weights.bin` | Tensores idénticos | Tiempo |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `trained` | 256 | 6 | 4 | 256 | — | 5 077 504 | 20,3 MB | 100 de 100 | 8 s |
+  | `scale_512x6_c512` | 512 | 6 | 8 | 512 | — | 19 723 264 | 78,9 MB | 100 de 100 | 6 s |
+  | `scale_512x6_c512_w128` | 512 | 6 | 8 | 512 | 128 | 19 723 264 | 78,9 MB | 100 de 100 | 8 s |
+  | `scale_768x12_c1024` | 768 | 12 | 12 | 1024 | — | 86 693 376 | 346,8 MB | 196 de 196 | 27 s |
+  | `scale_1024x12_c2048` | 1024 | 12 | 16 | 2048 | — | 154 388 480 | 617,6 MB | 196 de 196 | 54 s |
+
+  - Prompts de referencia: 1, 8, 32, 128 tokens y el contexto completo de cada configuración (256 a 2048). En los cinco del modelo entrenado, el argmax de los logits coincide con el primer token greedy (304, 117, 272, 112, 277).
+  - Con el prompt de 256 tokens el greedy tiene un solo token: el contexto ya está lleno.
+  - Muestras greedy del modelo entrenado: frases con vocabulario y puntuación del libro («—¿Qué es lo que yo digo eso? —replic…») y bucles de repetición («con las manos con las manos con las manos»).
+- **Conclusión:**
+  - **El formato es correcto en las cinco configuraciones:** 100 tensores por modelo de 6 capas y 196 por el de 12 (16 por capa + 4 globales), todos idénticos a PyTorch. El cargador del motor puede seguir el orden documentado en `docs/architecture.md`.
+  - **Los parámetros coinciden con `ModelConfig::num_parameters()`**; desde esta subetapa, la prueba `ModelConfig.ParameterCountsMatchExportedModels` fija esos cinco números.
+  - Los bucles son propios de la decodificación greedy en un modelo de 5 M de parámetros. Para el motor no importan: lo que se valida es que reproduzca **estos mismos** tokens. La temperatura, top-k y top-p (etapa 5) son la forma de evitarlos.
+  - Los 2,3 GB de exportaciones ocupan Drive; los checkpoints intermedios de EXP-007 y EXP-008 se pueden borrar si falta espacio.
+- **Qué probar después:** en la 3.4, comparar los logits del motor en CPU contra `reference.json` con `compare()` y reproducir los 50 tokens greedy; en la 4.2, lo mismo en la GPU.

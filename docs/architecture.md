@@ -95,9 +95,11 @@ flowchart TB
 | `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
 | `src/engine`, `src/sampling`, `src/server` | partes B a D del brief | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
-| `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
-| `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer) | Hecho (0.4, 1.1 a 1.5) |
+| `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |
+| `reference/` | modelo (especificación del forward), entrenamiento, exportación y medición en PyTorch; copia sin modificar con `SOURCE.md` y `SHA256SUMS` ([ADR-001](design-decisions.md#adr-001-materiales-de-referencia-provistos-y-su-integración)) | Integrado (2.1a) |
+| `server_example/` | servidor de ejemplo con modelo de juguete, base del servidor de la etapa 6; copia sin modificar | Integrado (2.1a) |
+| `external/course/ec2/common/` | `cuda_compat.h` provisto; copia sin modificar, se integra con el código CUDA en la 2.1b | Copiado (2.1a) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer), `06_train.ipynb` (entrenamiento del modelo a Drive) | Hecho (0.4, 1.1 a 1.5, 2.1a) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ### Entrenamiento del BPE (CPU-seq)

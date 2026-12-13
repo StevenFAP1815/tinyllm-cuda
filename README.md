@@ -4,8 +4,9 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 1** (tokenizer BPE): corpus, entrenamiento CPU-seq, CPU-mt
-> y GPU, codificar/decodificar y formato `.bpe` listos.
+> Proyecto final académico. Estado: **Etapa 2** (modelo y entrenamiento): tokenizer BPE completo
+> (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
+> integrados y notebook de entrenamiento listo.
 
 ## Requisitos
 
@@ -56,6 +57,17 @@ clona la rama indicada en `BRANCH`):
 | `03_tokenizer.ipynb` | guarda el tokenizer y codifica train/val a ids | `data/tokenizer/`, `data/tokens/` |
 | `04_bpe_cpu_mt.ipynb` | compara BPE secuencial y multihilo en la misma sesión | `results/raw/<sello>/bpe_cpu_mt/` |
 | `05_bpe_gpu.ipynb` | BPE en la T4 contra CPU-seq y CPU-mt (256, 512 y 768 fusiones), compute-sanitizer | `results/raw/<sello>/bpe_gpu/` |
+| `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
+
+## Modelo de referencia
+
+`reference/` (PyTorch), `server_example/` y `external/course/ec2/common/cuda_compat.h` son
+materiales de referencia copiados sin modificar ([ADR-001](docs/design-decisions.md#adr-001-materiales-de-referencia-provistos-y-su-integración));
+cada carpeta tiene un `SOURCE.md` y un `SHA256SUMS`. Entrenamiento con los ids del tokenizer:
+
+```bash
+python reference/train.py --data <MyDrive>/tinyllm/data/tokens --out <MyDrive>/tinyllm/runs/trained-v1024-d256 --vocab-size 1024
+```
 
 ## Tokenizer
 
@@ -92,7 +104,9 @@ apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode;
 tests/unit/        una prueba por componente; cada kernel GPU contra su gemelo CPU
 tests/integration/ motor completo contra las salidas de referencia de PyTorch
 bench/             harness de benchmarks (mediana, dispersión, CSV)
-reference/         modelo, entrenamiento y exportación en PyTorch
+reference/         modelo, entrenamiento, exportación y medición en PyTorch (referencia, sin modificar)
+server_example/    servidor de ejemplo con modelo de juguete (referencia, sin modificar)
+external/          cabecera de emulación de CUDA provista (referencia, sin modificar)
 scripts/           corpus, gráficas y utilidades
 notebooks/         notebooks de Colab (sin salidas guardadas)
 results/           CSV crudos y figuras del informe

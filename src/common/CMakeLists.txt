@@ -1,3 +1,12 @@
+# tinyllm_cuda_compat: solo cabecera. Con nvcc enlaza el runtime de CUDA; sin nvcc,
+# cuda_compat.h emula CUDA en CPU con hilos de sistema.
+add_library(tinyllm_cuda_compat INTERFACE)
+target_include_directories(tinyllm_cuda_compat INTERFACE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(tinyllm_cuda_compat INTERFACE Threads::Threads)
+if(USE_CUDA)
+  target_link_libraries(tinyllm_cuda_compat INTERFACE CUDA::cudart)
+endif()
+
 # tinyllm_common: utilidades compartidas por todas las partes del sistema.
 add_library(tinyllm_common STATIC build_info.cpp)
 

@@ -44,6 +44,7 @@ find_package(Threads REQUIRED)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerOptions)
+include(CudaSources)
 
 # --- Código -------------------------------------------------------------------------
 add_subdirectory(src)

@@ -118,7 +118,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 - **Contexto:** las sesiones de Colab se desconectan y borran el disco; el entrenamiento y las corridas largas no pueden perderse, y el informe debe poder rastrear cada número hasta su corrida.
 - **Decisión:** el código vive en Git; los datos, pesos, checkpoints y resultados viven en `MyDrive/tinyllm/`.
   Cada sesión genera un sello `AAAAMMDD-HHMMSS`: los resultados van a `results/raw/<sello>/` junto con el entorno (`tinyllm_info`, `nvidia-smi`).
-  El notebook clona una rama configurable (`BRANCH`) para validar cada PR antes de fusionarlo.
+  Cada notebook es **autocontenido**: monta Drive y clona la rama configurable (`BRANCH`) por su cuenta, porque en Colab cada notebook corre en su propia máquina y solo Drive es compartido.
 - **Alternativas:** subir resultados a Git (archivos pesados y binarios en el historial); un solo archivo de resultados que se sobrescribe (pierde la trazabilidad).
 - **Consecuencias:** cada tabla del informe apunta a un sello concreto; los notebooks no guardan salidas en Git.
 

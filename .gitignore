@@ -33,3 +33,7 @@ mapa-proyecto.html
 
 # Resultados crudos de cada sesión: viven en Drive o en la máquina que midió (ADR-010)
 results/raw/*/
+
+# Guía local de trabajo y configuración del asistente (no se versionan)
+CLAUDE.md
+.claude/

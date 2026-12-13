@@ -1,0 +1,29 @@
+# Compilación
+build/
+build-*/
+*.configure.log
+cmake-build-*/
+*.o
+*.a
+*.so
+*.out
+
+# Datos pesados: viven en Google Drive y se regeneran con scripts/
+data/
+*.bin
+*.pt
+*.safetensors
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# Editores y sistema
+.vscode/
+.idea/
+.DS_Store

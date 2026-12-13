@@ -67,7 +67,7 @@ reference/         modelo, entrenamiento y exportación en PyTorch
 scripts/           corpus, gráficas y utilidades
 notebooks/         notebooks de Colab (sin salidas guardadas)
 results/           CSV crudos y figuras del informe
-docs/              registro de experimentos, bitácora de problemas y decisiones, informe
+docs/              architecture.md, design-decisions.md (ADR), tools-analysis.md, registros e informe
 data/              (no versionado) corpus, IDs y pesos; viven en Google Drive
 ```
 

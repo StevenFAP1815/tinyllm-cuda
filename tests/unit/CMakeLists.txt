@@ -1,0 +1,1 @@
+tinyllm_add_test(test_build_info test_build_info.cpp LIBS tinyllm_common)

@@ -1,0 +1,5 @@
+# Finales de línea LF en todo el repositorio (evita diffs falsos en Windows)
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
+*.pdf binary

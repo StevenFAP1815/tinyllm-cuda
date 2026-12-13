@@ -52,3 +52,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** `float2`, `float4`, `int2`, `int4` con la misma alineación que en CUDA (8 y 16 bytes).
 - **Verificación:** compila en ambos modos; 50/50 pruebas.
 - **Aprendizaje:** la alineación importa: con `alignas(16)` la copia `float4` emulada se comporta como un acceso de 16 bytes.
+
+## P-005: código de error distinto en la T4 para un bloque de 2048 hilos
+- **Fecha · subetapa:** 13 dic 2026 · 0.4 (primera corrida en Colab)
+- **Síntoma:** en la T4, `CudaCompat.InvalidLaunchConfigurationIsReported` falló: `cudaGetLastError()` devolvió 1 (`cudaErrorInvalidValue`) y la prueba esperaba 9 (`cudaErrorInvalidConfiguration`). Las otras 49 pruebas pasaron en CPU y en GPU.
+- **Diagnóstico:** el mismo archivo pasaba emulado; la diferencia estaba en el código que devuelve el runtime real, no en el kernel.
+- **Causa:** la emulación y la prueba asumían el código de error de la documentación antigua; el runtime de CUDA 12 en la T4 informa un bloque de más de 1024 hilos como valor inválido.
+- **Solución:** la emulación devuelve `cudaErrorInvalidValue` en ese caso, y la prueba exige que el lanzamiento se rechace y que el código coincida con el observado en la T4.
+- **Verificación:** 50/50 en CPU; pendiente confirmar 50/50 en la T4.
+- **Aprendizaje:** la emulación se calibra contra el hardware real, no contra suposiciones; por eso cada archivo de pruebas corre en los dos modos.

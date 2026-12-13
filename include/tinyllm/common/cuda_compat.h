@@ -196,8 +196,9 @@ template <typename Kernel, typename... Args>
 cudaError_t launch(dim3 grid, dim3 block, std::size_t shared_bytes, Kernel kernel, Args... args) {
     const std::size_t threads = std::size_t{block.x} * block.y * block.z;
     const std::size_t blocks = std::size_t{grid.x} * grid.y * grid.z;
-    if (threads == 0 || threads > kMaxThreadsPerBlock || blocks == 0 ||
-        shared_bytes > kMaxSharedBytesPerBlock) {
+    // Mismos códigos que la T4 con CUDA 12: más de 1024 hilos por bloque -> cudaErrorInvalidValue.
+    if (threads > kMaxThreadsPerBlock) return set_error(cudaErrorInvalidValue);
+    if (threads == 0 || blocks == 0 || shared_bytes > kMaxSharedBytesPerBlock) {
         return set_error(cudaErrorInvalidConfiguration);
     }
 

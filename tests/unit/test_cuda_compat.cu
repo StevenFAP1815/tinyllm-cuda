@@ -288,7 +288,11 @@ TEST_F(CudaCompat, ExitedThreadsDoNotBlockSyncthreads) {
 TEST_F(CudaCompat, InvalidLaunchConfigurationIsReported) {
     int* dout = zeros_on_device<int>(1);
     TINYLLM_LAUNCH(early_exit_then_sync, dim3(1), dim3(2048), 0, nullptr, dout, 1);  // > 1024 hilos
-    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidConfiguration);
+    // En la T4 con CUDA 12 el código observado es cudaErrorInvalidValue (1), no
+    // cudaErrorInvalidConfiguration (9): lo que importa es que el lanzamiento se rechace.
+    const cudaError_t err = cudaGetLastError();
+    EXPECT_NE(err, cudaSuccess);
+    EXPECT_EQ(err, cudaErrorInvalidValue) << cudaGetErrorString(err);
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);  // el error se limpia al leerlo
     cudaFree(dout);
 }

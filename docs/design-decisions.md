@@ -22,6 +22,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [014](#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids) | Encode por rango y formatos del tokenizer y de los ids | Aceptado | 1.3 |
 | [015](#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo) | BPE multihilo: histogramas locales y fusión con prefijo | Aceptado | 1.4 |
 | [016](#adr-016-colab-como-máquina-de-medición-la-laptop-solo-si-alcanza-el-tiempo) | Colab como máquina de medición; la laptop solo si alcanza el tiempo | Aceptado | 1.4 |
+| [017](#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan) | BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan | Aceptado | 1.5 |
 
 ---
 
@@ -220,3 +221,26 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Laptop como CPU principal y T4 como GPU: máquinas distintas, sin PCIe común ni Torch-CPU comparable; el cruce no sería real.
   - Medir siempre en las dos: duplica las corridas largas de CPU-seq y exige compilar en Windows (`cuda_compat.h` usa `__atomic` de GCC: WSL o MinGW).
 - **Consecuencias:** las aceleraciones de CPU-mt en Colab serán bajas o menores que 1; el informe las explica con la topología (1 núcleo físico, SMT, ancho de banda) en lugar de esconderlas. `scripts/bench_bpe_cpu.sh` queda listo para la medición opcional en la laptop.
+
+## ADR-017: BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** la 1.5 pide entrenar el BPE en la GPU con **exactamente** las mismas fusiones que CPU (ADR-013), sin CUB ni Thrust. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
+- **Decisión:** la secuencia vive en la GPU toda la vida del entrenamiento (`uint32`, dos búferes que se alternan); por iteración, cinco kernels de 256 hilos por bloque:
+  - **Conteo:** `cudaMemset` de la tabla `V×V` (4 MiB) y un hilo por par adyacente con `atomicAdd` en memoria global (bucle *grid-stride*).
+  - **Mejor par:** reducción del máximo sobre la tabla con la clave `(conteo << 32) | (0xFFFFFFFF − índice)`: su máximo es el par de mayor conteo y, a igual conteo, el de menor `a·V + b`, así que la regla de desempate no necesita un segundo paso. Warp con `__shfl_down_sync`, bloque con memoria compartida y un `atomicMax` de 64 bits por bloque. Al host bajan 8 bytes.
+  - **Fusión (contar → prefijo → escribir):** cada bloque cuenta con un *scan* por bloque cuántas posiciones sobreviven; un solo bloque calcula el prefijo exclusivo de esos conteos (avanza de 256 en 256 arrastrando el acumulado) y deja la nueva longitud; cada bloque vuelve a hacer su *scan* y escribe en `desplazamiento del bloque + prefijo propio`. Al host bajan 4 bytes.
+  - **Rachas `a == b`:** cada hilo busca hacia atrás el inicio de su racha y decide por paridad, igual que CPU-mt (ADR-015).
+  - **Scan por bloque:** dos niveles, `__shfl_up_sync` dentro del warp y los 8 totales de warp en el warp 0.
+- **Alternativas:**
+  - Histograma privado por bloque en memoria compartida: la tabla de 4 MiB no cabe en 48 KiB; habría que repartir la tabla por bloques y leer la secuencia varias veces.
+  - Reducir solo las celdas tocadas (como CPU-mt): exige construir la lista en la GPU (otra compactación); recorrer las 1 M celdas cuesta ~4 MiB de lectura por iteración, unos 20 µs a 230 GB/s (EXP-001).
+  - Copiar la tabla al host y buscar el máximo en CPU: 4 MiB por PCIe (≈ 0,3 ms a 12 GB/s) en cada una de las 768 iteraciones.
+  - Guardar el prefijo por posición entre "contar" y "escribir": un arreglo de `n` enteros más de tráfico; repetir el *scan* en el kernel de escritura es más barato que leerlo de memoria global.
+  - Resolver las rachas con un *scan* segmentado: correcto en el peor caso, pero un kernel más; en el texto las rachas son cortas.
+- **Consecuencias:**
+  - Pruebas: la GPU coincide con CPU-seq en fusiones, conteos, tokens y vocabulario (ejemplo clásico, empates, rachas en los bordes de bloque, UTF-8, entradas diminutas). Corren emuladas en cualquier máquina y en la T4.
+  - Dos sincronizaciones por iteración (8 B y 4 B al host); con 768 iteraciones son ~1 500 viajes cortos por PCIe. Medirlo dice si conviene dejar la decisión en la GPU (EXP-006).
+  - Límite `V ≤ 4096` (tabla de 64 MiB) e índices de 32 bits (texto < 4 GiB).
+  - Una racha de `L` tokens iguales cuesta O(L²) en la búsqueda hacia atrás; un texto patológico (un solo byte repetido millones de veces) sería lento, aunque correcto.
+  - La emulación crea 256 hilos de sistema por lanzamiento: las pruebas usan textos y vocabularios chicos (la reducción recorre `V×V` celdas por iteración).

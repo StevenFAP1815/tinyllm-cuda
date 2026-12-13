@@ -136,3 +136,11 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Lección para el informe: el mismo código pasa de 0,74× a 1,35× con 2 hilos según la máquina. Una aceleración de CPU-mt solo tiene sentido junto con la topología (`lscpu`), por eso el notebook la guarda.
   - Para la 1.5 esto no cambia nada: la comparación importante es CPU-seq contra GPU, y el esquema contar → prefijo → escribir sí aprovecha los miles de hilos de la T4.
 - **Qué probar después:** en la 1.5, medir GPU contra CPU-seq y CPU-mt en la misma sesión de Colab. Solo si alcanza el tiempo, repetir en la laptop (4 núcleos físicos) con `scripts/bench_bpe_cpu.sh` y reportarla en una tabla aparte (ADR-016).
+
+## EXP-006: BPE en GPU contra CPU-seq y CPU-mt en la T4
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 1.5 · Colab (Tesla T4 y su CPU, misma sesión). *Pendiente de correr.*
+- **Pregunta y lo que esperaba:** ¿cuánto acelera la GPU el entrenamiento del BPE y qué fase domina? Por iteración estimo, con los techos de EXP-001 (230 GB/s): limpiar la tabla (4 MiB) ≈ 20 µs; contar ≈ 8 MiB de lectura más las atómicas, con contención en los pares calientes (`e·` aparece 63 000 veces) ≈ 50–100 µs; buscar el máximo (4 MiB) ≈ 20 µs; fusionar ≈ 40 µs; cinco lanzamientos y dos copias cortas al host ≈ 30–50 µs. En total, 0,15–0,25 ms por fusión, es decir 0,1–0,2 s para 768 fusiones frente a 3,5–7 s de CPU-seq: **entre 15× y 40×**. Espero que la latencia fija (lanzamientos y sincronizaciones) pese tanto como el trabajo, porque la secuencia se acorta y cada iteración mueve pocos megabytes.
+- **Qué cambié:** la implementación (CPU-seq, CPU-mt con 2 hilos, GPU) y el número de fusiones (256, 512, 768); el corpus y las reglas, fijos.
+- **Cómo lo medí:** `notebooks/05_bpe_gpu.ipynb`, `tinyllm_bpe_train --repeat 10 --warmup 1`, mediana de extremo a extremo (`steady_clock`, incluye copias y reservas de memoria) y desglose por fase con eventos CUDA. Los `.bpe` de las tres implementaciones se comparan byte a byte.
+- **Resultado:** *(pendiente)*
+- **Conclusión:** *(pendiente)*

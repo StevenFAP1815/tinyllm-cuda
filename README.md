@@ -41,6 +41,11 @@ Opciones de CMake:
 | `TINYLLM_SANITIZER` | vacío | `address` o `thread` (ThreadSanitizer para el servidor) |
 | `TINYLLM_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` |
 
+## Colab
+
+`notebooks/00_setup_colab.ipynb` prepara una sesión con T4: monta Drive, clona la rama indicada,
+compila, ejecuta todas las pruebas y guarda el entorno y `bench_memory` en `MyDrive/tinyllm/`.
+
 ## Código CUDA sin GPU
 
 Los `.cu` compilan en dos modos con `include/tinyllm/common/cuda_compat.h`:

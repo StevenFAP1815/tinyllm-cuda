@@ -35,6 +35,7 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   | D2H | fijada | 20,44 | 13,1 | |
   | D2D (kernel `float4`) | GPU | 2,34 | 229,8 | 72 % del pico teórico de 320 GB/s |
 
+- **Reproducibilidad:** una segunda sesión (`20261213-031859`) dio 230,2 GB/s en GPU, 12,4 / 13,1 GB/s en PCIe fijada y 10,3 / 11,4 GB/s en CPU: diferencias por debajo del 2 % entre sesiones.
 - **Conclusión:**
   - El techo de memoria práctico de la T4 para el roofline es **~230 GB/s**, por debajo de lo esperado. Hipótesis a comprobar: la ECC activa en las T4 de Colab y la configuración del kernel de copia (rejilla limitada a 4096 bloques).
   - La CPU de Colab está limitada por memoria (~10–11 GB/s) y el segundo hilo casi no ayuda: CPU-mt solo ganará en operaciones con más cómputo que tráfico.

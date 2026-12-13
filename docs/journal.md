@@ -59,5 +59,5 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Diagnóstico:** el mismo archivo pasaba emulado; la diferencia estaba en el código que devuelve el runtime real, no en el kernel.
 - **Causa:** la emulación y la prueba asumían el código de error de la documentación antigua; el runtime de CUDA 12 en la T4 informa un bloque de más de 1024 hilos como valor inválido.
 - **Solución:** la emulación devuelve `cudaErrorInvalidValue` en ese caso, y la prueba exige que el lanzamiento se rechace y que el código coincida con el observado en la T4.
-- **Verificación:** 50/50 en CPU; pendiente confirmar 50/50 en la T4.
+- **Verificación:** 50/50 en CPU y 50/50 en la T4 (sesión `20261213-031859`).
 - **Aprendizaje:** la emulación se calibra contra el hardware real, no contra suposiciones; por eso cada archivo de pruebas corre en los dos modos.

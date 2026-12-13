@@ -27,3 +27,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Mapa del proyecto (bitácora local, no se versiona)
+mapa-proyecto.html

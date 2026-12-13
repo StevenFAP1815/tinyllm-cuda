@@ -14,6 +14,7 @@ project(tinyllm
 # --- Opciones -----------------------------------------------------------------
 option(USE_CUDA "Compila el motor GPU (requiere nvcc)" OFF)
 option(TINYLLM_BUILD_TESTS "Compila las pruebas unitarias e integración" ON)
+option(TINYLLM_BUILD_BENCH "Compila el harness y los benchmarks" ON)
 option(TINYLLM_WARNINGS_AS_ERRORS "Trata las advertencias como errores" OFF)
 set(TINYLLM_SANITIZER "" CACHE STRING "Sanitizer para C++: '', 'address' o 'thread'")
 set_property(CACHE TINYLLM_SANITIZER PROPERTY STRINGS "" address thread)
@@ -49,6 +50,9 @@ include(CudaSources)
 # --- Código -------------------------------------------------------------------------
 add_subdirectory(src)
 add_subdirectory(apps)
+if(TINYLLM_BUILD_BENCH)
+  add_subdirectory(bench)
+endif()
 
 if(TINYLLM_BUILD_TESTS)
   enable_testing()
@@ -64,4 +68,5 @@ if(USE_CUDA)
   message(STATUS "  Arquitecturas CUDA  : ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 message(STATUS "  Pruebas             : ${TINYLLM_BUILD_TESTS}")
+message(STATUS "  Benchmarks          : ${TINYLLM_BUILD_BENCH}")
 message(STATUS "  Sanitizer           : '${TINYLLM_SANITIZER}'")

@@ -3,3 +3,9 @@
 *.sh text eol=lf
 *.png binary
 *.pdf binary
+
+# Materiales de referencia: se guardan byte a byte, sin normalizar finales de línea,
+# para que su SHA-256 coincida con el original (ver SOURCE.md en cada carpeta)
+reference/** -text
+server_example/** -text
+external/** -text

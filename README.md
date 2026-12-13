@@ -6,7 +6,7 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 
 > Proyecto final académico. Estado: **Etapa 2** (modelo y entrenamiento): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
-> integrados y notebook de entrenamiento listo.
+> integrados y modelo entrenado (1000 pasos, perplejidad de validación 38,2).
 
 ## Requisitos
 
@@ -66,8 +66,12 @@ materiales de referencia copiados sin modificar ([ADR-001](docs/design-decisions
 cada carpeta tiene un `SOURCE.md` y un `SHA256SUMS`. Entrenamiento con los ids del tokenizer:
 
 ```bash
-python reference/train.py --data <MyDrive>/tinyllm/data/tokens --out <MyDrive>/tinyllm/runs/trained-v1024-d256 --vocab-size 1024
+python reference/train.py --data <MyDrive>/tinyllm/data/tokens --out <MyDrive>/tinyllm/runs/steps-1000 --vocab-size 1024 --steps 1000 --eval-every 125
 ```
+
+El modelo que usa el motor es el de **1000 pasos** (validación 3,642 nats/token, perplejidad 38,2):
+con 3000 pasos el modelo memoriza el corpus ([EXP-007 y EXP-008](docs/experiments.md),
+[ADR-018](docs/design-decisions.md#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario)).
 
 ## Tokenizer
 

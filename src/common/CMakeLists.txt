@@ -8,7 +8,11 @@ if(USE_CUDA)
 endif()
 
 # tinyllm_common: utilidades compartidas por todas las partes del sistema.
-add_library(tinyllm_common STATIC build_info.cpp)
+add_library(tinyllm_common STATIC
+  build_info.cpp
+  compare.cpp
+  model_config.cpp
+  thread_pool.cpp)
 
 # La misma interfaz (device_info.h) tiene dos implementaciones; CMake elige una.
 if(USE_CUDA)

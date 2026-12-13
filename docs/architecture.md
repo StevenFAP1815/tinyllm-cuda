@@ -79,7 +79,8 @@ flowchart TB
 | `tests/unit` | una prueba por componente | Creciendo |
 | `src/tokenizer`, `src/engine`, `src/sampling`, `src/server` | partes A a D del brief | *(pendiente)* |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | notebooks de Colab | *(pendiente, 0.4)* |
+| `notebooks/` | `00_setup_colab.ipynb`: entorno, pruebas y `bench_memory` en la T4 | Hecho (0.4) |
+| `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ## 4. Modos de compilación
 

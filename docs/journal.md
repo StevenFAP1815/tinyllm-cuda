@@ -1,0 +1,63 @@
+# Bitácora de problemas
+
+Cada problema encontrado, cómo se diagnosticó y cómo se resolvió (sección 6.5 del brief).
+Las entradas van en orden cronológico; un problema sin resolver también se registra, con lo que se probó.
+
+**Plantilla**
+
+```
+## P-NNN: título corto
+- Fecha · subetapa:
+- Síntoma: qué se observó.
+- Diagnóstico: cómo se acotó (pruebas, prints, sanitizers, nsys, caso más pequeño).
+- Causa:
+- Solución:
+- Verificación: cómo se comprobó que quedó resuelto.
+- Aprendizaje:
+```
+
+---
+
+## P-001: GoogleTest no se descargaba como .tar.gz
+- **Fecha · subetapa:** 13 dic 2026 · 0.1
+- **Síntoma:** `cmake` fallaba al configurar: `FetchContent` recibía HTTP 403 al bajar `googletest/archive/refs/tags/v1.15.2.tar.gz`.
+- **Diagnóstico:** el log de configuración mostraba el 403 en la descarga; el mismo repositorio por `git` sí era accesible.
+- **Causa:** el proxy del entorno de desarrollo rechazaba la URL del archivo comprimido.
+- **Solución:** `FetchContent` con `GIT_REPOSITORY` y `GIT_TAG v1.15.2` ([ADR-004](design-decisions.md#adr-004-googletest-descargado-por-git-con-versión-fijada)).
+- **Verificación:** configuración limpia y 4/4 pruebas pasando.
+- **Aprendizaje:** fijar la versión por etiqueta mantiene la reproducibilidad aunque cambie el método de descarga.
+
+## P-002: carrera de datos en `atomicAdd(float)` emulado
+- **Fecha · subetapa:** 13 dic 2026 · 0.5
+- **Síntoma:** las pruebas pasaban, pero ThreadSanitizer reportó una *data race* en `atomic_cas_loop_add<float>` durante `AtomicHistogram`.
+- **Diagnóstico:** el reporte señalaba una lectura simple contra una escritura atómica sobre la misma dirección.
+- **Causa:** el bucle CAS leía el valor inicial con `*address`, una lectura no atómica.
+- **Solución:** leer con `__atomic_load` antes del bucle.
+- **Verificación:** 3 corridas de la prueba bajo TSan sin advertencias.
+- **Aprendizaje:** que una prueba pase no prueba que no haya carreras; TSan se corre sobre todo código concurrente.
+
+## P-003: pruebas CUDA fallaban con nvcc en una máquina sin GPU
+- **Fecha · subetapa:** 13 dic 2026 · 0.5
+- **Síntoma:** con `USE_CUDA=ON` y sin GPU, 10 pruebas abortaban con "CUDA driver version is insufficient for CUDA runtime version".
+- **Diagnóstico:** el error salía de la primera llamada a `cudaMalloc`; el entorno no tiene driver ni GPU.
+- **Causa:** las pruebas asumían que siempre hay una GPU cuando el código se compila con nvcc.
+- **Solución:** `cuda_compat::device_available()` y `GTEST_SKIP()` en las pruebas que ejecutan kernels.
+- **Verificación:** el build CUDA sin GPU termina con las pruebas de kernels marcadas como omitidas.
+- **Aprendizaje:** separar "compila con nvcc" de "corre en GPU" permite comprobar lo primero en cualquier máquina.
+
+## P-004: `float4` no existía en la emulación
+- **Fecha · subetapa:** 13 dic 2026 · 0.3
+- **Síntoma:** `bench_memory_gpu.cu` no compilaba en modo CPU: "'float4' does not name a type".
+- **Causa:** `cuda_compat.h` no definía los tipos vectoriales de CUDA.
+- **Solución:** `float2`, `float4`, `int2`, `int4` con la misma alineación que en CUDA (8 y 16 bytes).
+- **Verificación:** compila en ambos modos; 50/50 pruebas.
+- **Aprendizaje:** la alineación importa: con `alignas(16)` la copia `float4` emulada se comporta como un acceso de 16 bytes.
+
+## P-005: código de error distinto en la T4 para un bloque de 2048 hilos
+- **Fecha · subetapa:** 13 dic 2026 · 0.4 (primera corrida en Colab)
+- **Síntoma:** en la T4, `CudaCompat.InvalidLaunchConfigurationIsReported` falló: `cudaGetLastError()` devolvió 1 (`cudaErrorInvalidValue`) y la prueba esperaba 9 (`cudaErrorInvalidConfiguration`). Las otras 49 pruebas pasaron en CPU y en GPU.
+- **Diagnóstico:** el mismo archivo pasaba emulado; la diferencia estaba en el código que devuelve el runtime real, no en el kernel.
+- **Causa:** la emulación y la prueba asumían el código de error de la documentación antigua; el runtime de CUDA 12 en la T4 informa un bloque de más de 1024 hilos como valor inválido.
+- **Solución:** la emulación devuelve `cudaErrorInvalidValue` en ese caso, y la prueba exige que el lanzamiento se rechace y que el código coincida con el observado en la T4.
+- **Verificación:** 50/50 en CPU y 50/50 en la T4 (sesión `20261213-031859`).
+- **Aprendizaje:** la emulación se calibra contra el hardware real, no contra suposiciones; por eso cada archivo de pruebas corre en los dos modos.

@@ -16,6 +16,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [008](#adr-008-threadpool-con-reparto-estático) | ThreadPool con reparto estático | Aceptado | 0.2 |
 | [009](#adr-009-protocolo-de-medición-y-formato-de-resultados) | Protocolo de medición y formato de resultados | Aceptado | 0.3 |
 | [010](#adr-010-persistencia-en-drive-con-un-sello-por-sesión) | Persistencia en Drive con un sello por sesión | Aceptado | 0.4 |
+| [011](#adr-011-preparación-del-corpus-nfc-un-párrafo-por-línea-y-división-contigua) | Preparación del corpus: NFC, un párrafo por línea y división contigua | Aceptado | 1.1 |
 
 ---
 
@@ -117,6 +118,19 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 - **Contexto:** las sesiones de Colab se desconectan y borran el disco; el entrenamiento y las corridas largas no pueden perderse, y el informe debe poder rastrear cada número hasta su corrida.
 - **Decisión:** el código vive en Git; los datos, pesos, checkpoints y resultados viven en `MyDrive/tinyllm/`.
   Cada sesión genera un sello `AAAAMMDD-HHMMSS`: los resultados van a `results/raw/<sello>/` junto con el entorno (`tinyllm_info`, `nvidia-smi`).
-  El notebook clona una rama configurable (`BRANCH`) para validar cada PR antes de fusionarlo.
+  Cada notebook es **autocontenido**: monta Drive y clona la rama configurable (`BRANCH`) por su cuenta, porque en Colab cada notebook corre en su propia máquina y solo Drive es compartido.
 - **Alternativas:** subir resultados a Git (archivos pesados y binarios en el historial); un solo archivo de resultados que se sobrescribe (pierde la trazabilidad).
 - **Consecuencias:** cada tabla del informe apunta a un sello concreto; los notebooks no guardan salidas en Git.
+
+## ADR-011: Preparación del corpus: NFC, un párrafo por línea y división contigua
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** el corpus es el Quijote de Gutenberg (#2000, dominio público, ~2 MB). El archivo trae licencia, BOM, finales CRLF y líneas cortadas a ~70 columnas. El tokenizer es BPE a nivel de bytes, así que cada byte del texto influye en las fusiones.
+- **Decisión:**
+  - Quitar todo lo que está fuera de las marcas `*** START OF` / `*** END OF`.
+  - Normalizar a Unicode **NFC** (cada vocal acentuada es un solo código, 2 bytes en UTF-8), BOM fuera, finales LF.
+  - **Un párrafo por línea:** se unen las líneas cortadas y se colapsan los espacios; se conservan mayúsculas, acentos y puntuación (¿, ¡, —, «»).
+  - **División contigua 90/10** por bytes, en un límite de párrafo: validación es el final del libro.
+  - Se registran tamaños y SHA-256 de `train.txt` y `val.txt` en `corpus_stats.json`.
+- **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información y no lo pide el brief).
+- **Consecuencias:** el corpus es reproducible byte a byte (la huella SHA-256 lo prueba); validación tiene un pequeño desplazamiento de distribución (final de la segunda parte), que se declara al analizar la pérdida.

@@ -41,7 +41,22 @@ Entrada: embedding de token + embedding de posición. Salida: LayerNorm final y
 | Entrenada | 1024 | 256 | 6 | 4 × 64 | 256 | apagada | 5 077 504 |
 | Escala máxima | 1024 | 1024 | 12 | 16 × 64 | 2048 | apagada / 128 / 512 | ~154 M |
 
-## 3. Módulos del código
+## 3. Flujo de datos
+
+```mermaid
+flowchart LR
+    G[Gutenberg #2000] -->|prepare_corpus.py| C[data/corpus<br/>train.txt · val.txt · corpus_stats.json]
+    C -->|BPE CPU/GPU *pendiente*| V[merges + vocab]
+    C --> I[IDs de token *pendiente*]
+    V --> I
+    I -->|train.py en la T4 *pendiente*| W[pesos]
+    W -->|export.py *pendiente*| B[binario + referencias]
+    B --> E[motor C++/CUDA]
+```
+
+Todo lo que está en `data/` se regenera con scripts y se guarda en Drive, nunca en Git ([ADR-010](design-decisions.md#adr-010-persistencia-en-drive-con-un-sello-por-sesión)).
+
+## 4. Módulos del código
 
 ```mermaid
 flowchart TB
@@ -78,11 +93,13 @@ flowchart TB
 | `apps/` | `tinyllm_info` | Hecho (0.1) |
 | `tests/unit` | una prueba por componente | Creciendo |
 | `src/tokenizer`, `src/engine`, `src/sampling`, `src/server` | partes A a D del brief | *(pendiente)* |
+| `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
+| `tests/python` | pruebas de los scripts (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo, entrenamiento y exportación en PyTorch | *(pendiente)* |
-| `notebooks/` | `00_setup_colab.ipynb`: entorno, pruebas y `bench_memory` en la T4 | Hecho (0.4) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive) | Hecho (0.4, 1.1) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
-## 4. Modos de compilación
+## 5. Modos de compilación
 
 | Modo | Comando | Kernels `.cu` | Uso |
 | --- | --- | --- | --- |
@@ -92,6 +109,6 @@ flowchart TB
 
 Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) y [ADR-005](design-decisions.md#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda).
 
-## 5. Disposiciones de datos
+## 6. Disposiciones de datos
 
 *(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote, formato del binario exportado.)*

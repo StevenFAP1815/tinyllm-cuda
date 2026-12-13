@@ -17,3 +17,11 @@ function(tinyllm_add_test name)
 endfunction()
 
 add_subdirectory(unit)
+
+# Pruebas de los scripts de Python (preparación de datos), si hay intérprete.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME python.prepare_corpus
+    COMMAND ${Python3_EXECUTABLE} -m unittest -v test_prepare_corpus
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+endif()

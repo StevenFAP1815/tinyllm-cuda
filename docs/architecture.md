@@ -73,7 +73,8 @@ flowchart TB
         TE[Tensor + compare]
         TP[ThreadPool + Stopwatch]
     end
-    CC[tinyllm_cuda_compat<br/>cuda_compat.h]
+    CC[tinyllm_cuda_compat<br/>cuda_compat.h: capa fina]
+    EMU[external/course<br/>cuda_compat.h provisto: emulación]
     subgraph bench[tinyllm_bench]
         ST[stats + measure + gpu_timer]
         RS[CSV + entorno JSON]
@@ -85,6 +86,8 @@ flowchart TB
     bench --> common
     bench --> CC
     TOK --> common
+    TOK --> CC
+    CC --> EMU
     ENG --> common
     ENG --> CC
     SMP --> ENG
@@ -95,7 +98,7 @@ flowchart TB
 
 | Carpeta | Contenido | Estado |
 | --- | --- | --- |
-| `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare, Stopwatch, ThreadPool, cuda_compat.h | Hecho (0.1, 0.2, 0.5) |
+| `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare, Stopwatch, ThreadPool, cuda_compat.h (capa sobre la cabecera provista, [ADR-019](design-decisions.md#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia)) | Hecho (0.1, 0.2, 0.5, 2.1b) |
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
@@ -105,7 +108,7 @@ flowchart TB
 | `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo (especificación del forward), entrenamiento, exportación y medición en PyTorch; copia sin modificar con `SOURCE.md` y `SHA256SUMS` ([ADR-001](design-decisions.md#adr-001-materiales-de-referencia-provistos-y-su-integración)) | Integrado (2.1a) |
 | `server_example/` | servidor de ejemplo con modelo de juguete, base del servidor de la etapa 6; copia sin modificar | Integrado (2.1a) |
-| `external/course/ec2/common/` | `cuda_compat.h` provisto; copia sin modificar, se integra con el código CUDA en la 2.1b | Copiado (2.1a) |
+| `external/course/ec2/common/` | `cuda_compat.h` provisto; copia sin modificar que hace toda la emulación de CUDA en CPU | Integrado (2.1b) |
 | `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer), `06_train.ipynb` (entrenamiento del modelo a Drive) | Hecho (0.4, 1.1 a 1.5, 2.1a) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
@@ -182,11 +185,11 @@ caracteres UTF-8 completos.
 
 | Modo | Comando | Kernels `.cu` | Uso |
 | --- | --- | --- | --- |
-| CPU (por defecto) | `cmake -S . -B build` | g++ + emulación en CPU | desarrollo y pruebas sin GPU |
+| CPU (por defecto) | `cmake -S . -B build` | g++ + emulación en CPU (cabecera provista) | desarrollo y pruebas sin GPU |
 | CUDA | `cmake -S . -B build-cuda -DUSE_CUDA=ON` | nvcc, `sm_75` | validación y mediciones en la T4 |
 | Sanitizers | `-DTINYLLM_SANITIZER=thread` o `address` | igual que CPU | carreras y accesos inválidos |
 
-Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) y [ADR-005](design-decisions.md#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda).
+Detalle en [ADR-003](design-decisions.md#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) y [ADR-019](design-decisions.md#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia).
 
 ## 6. Disposiciones de datos
 

@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -274,6 +275,35 @@ TEST(Engine, CacheMemoryMatchesTheConfigFormula) {
     const ModelConfig c = tiny_config();
     const KvCache cache(c);
     EXPECT_EQ(cache.bytes(), c.kv_cache_bytes(1, c.max_seq_len) + sizeof(float) * c.n_layers * 3 * c.d_model);
+}
+
+// ---- CPU-mt ---------------------------------------------------------------------------------
+
+TEST(Engine, MultithreadedEngineIsBitIdenticalToSequential) {
+    // Cada salida de las lineales y cada par (consulta, cabeza) de la atención lo calcula un solo
+    // hilo en el mismo orden: logits, caché y greedy no dependen del número de hilos (ADR-023).
+    for (int window : {0, 3}) {
+        const ModelConfig c = tiny_config(window);
+        const ModelWeights w = random_model(c);
+        const auto prompt = random_tokens(7, c.vocab_size);
+        CpuEngine seq(w);
+        KvCache cs(c);
+        const auto want = copy_logits(seq.prefill(prompt.data(), 7, cs), c);
+        const auto want_greedy = seq.generate_greedy(prompt, 5);
+        for (int threads : {2, 3, 4}) {
+            SCOPED_TRACE(std::to_string(threads) + " hilos, ventana " + std::to_string(window));
+            tinyllm::ThreadPool pool(threads);
+            CpuEngine mt(w, &pool);
+            KvCache cm(c);
+            EXPECT_EQ(copy_logits(mt.prefill(prompt.data(), 7, cm), c), want);
+            for (int l = 0; l < c.n_layers; ++l) {
+                const std::size_t n = 7u * c.d_model;
+                EXPECT_TRUE(std::equal(cm.k(l), cm.k(l) + n, cs.k(l)));
+                EXPECT_TRUE(std::equal(cm.v(l), cm.v(l) + n, cs.v(l)));
+            }
+            EXPECT_EQ(mt.generate_greedy(prompt, 5), want_greedy);
+        }
+    }
 }
 
 }  // namespace

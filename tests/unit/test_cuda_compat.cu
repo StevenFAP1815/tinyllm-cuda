@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <numeric>
 #include <vector>
 
@@ -112,21 +113,37 @@ __global__ void transpose(const float* in, float* out, int rows, int cols) {
     if (r < rows && c < cols) out[c * rows + r] = in[r * cols + c];
 }
 
-// Hilos que retornan antes: los demás siguen sincronizándose sin bloquearse.
-__global__ void early_exit_then_sync(int* out, int active) {
+// Solo trabajan los primeros `active` hilos, pero todos llegan a cada __syncthreads: se usa una
+// guarda y no un `return` temprano (regla 4 de cuda_compat.h; con la emulación provista, un
+// `return` antes de la barrera bloquea al resto del bloque).
+__global__ void guarded_then_sync(int* out, int active) {
     __shared__ int counter;
     const int tid = threadIdx.x;
-    if (tid >= active) return;
     if (tid == 0) counter = 0;
     __syncthreads();
-    atomicAdd(&counter, 1);
+    if (tid < active) atomicAdd(&counter, 1);
     __syncthreads();
     if (tid == 0) out[0] = counter;
+}
+
+// atomicMax de 64 bits: la base del argmax del BPE (conteo arriba, índice invertido abajo).
+__global__ void max_key(unsigned long long* best, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const unsigned long long count = static_cast<unsigned long long>((i * 37) % 101);
+        atomicMax(best, (count << 32) | (0xFFFFFFFFull - static_cast<unsigned long long>(i)));
+    }
 }
 
 }  // namespace
 
 // --- Pruebas -----------------------------------------------------------------------------------
+
+// La emulación es la de la cabecera provista (ec2/common/cuda_compat.h): solo ella define
+// CUDA_BACKEND. No necesita GPU, así que no usa el fixture.
+TEST(CudaCompatHeader, UsesProvidedEmulationHeader) {
+    EXPECT_STREQ(CUDA_BACKEND, TINYLLM_CUDA_EMULATED ? "CPU emulation (threads)" : "GPU (nvcc)");
+}
 
 // Con nvcc en una máquina sin GPU (por ejemplo, compilando fuera de Colab) se omiten.
 class CudaCompat : public ::testing::Test {
@@ -277,9 +294,23 @@ TEST_F(CudaCompat, TwoDimensionalGridTranspose) {
     cudaFree(dout);
 }
 
-TEST_F(CudaCompat, ExitedThreadsDoNotBlockSyncthreads) {
+TEST_F(CudaCompat, AtomicMaxOn64BitKeys) {
+    const int n = 1000;
+    unsigned long long expected = 0;
+    for (int i = 0; i < n; ++i) {
+        const unsigned long long count = static_cast<unsigned long long>((i * 37) % 101);
+        expected = std::max(expected, (count << 32) | (0xFFFFFFFFull - static_cast<unsigned long long>(i)));
+    }
+    unsigned long long* dbest = zeros_on_device<unsigned long long>(1);
+    TINYLLM_LAUNCH(max_key, dim3((n + 255) / 256), dim3(256), 0, nullptr, dbest, n);
+    TINYLLM_CUDA_CHECK_LAUNCH();
+    EXPECT_EQ(to_host(dbest, 1)[0], expected);  // el mayor conteo y, entre empatados, el menor índice
+    cudaFree(dbest);
+}
+
+TEST_F(CudaCompat, GuardedThreadsReachSyncthreads) {
     int* dout = zeros_on_device<int>(1);
-    TINYLLM_LAUNCH(early_exit_then_sync, dim3(1), dim3(128), 0, nullptr, dout, 40);
+    TINYLLM_LAUNCH(guarded_then_sync, dim3(1), dim3(128), 0, nullptr, dout, 40);
     TINYLLM_CUDA_CHECK_LAUNCH();
     EXPECT_EQ(to_host(dout, 1)[0], 40);
     cudaFree(dout);
@@ -287,12 +318,13 @@ TEST_F(CudaCompat, ExitedThreadsDoNotBlockSyncthreads) {
 
 TEST_F(CudaCompat, InvalidLaunchConfigurationIsReported) {
     int* dout = zeros_on_device<int>(1);
-    TINYLLM_LAUNCH(early_exit_then_sync, dim3(1), dim3(2048), 0, nullptr, dout, 1);  // > 1024 hilos
+    TINYLLM_LAUNCH(guarded_then_sync, dim3(1), dim3(2048), 0, nullptr, dout, 1);  // > 1024 hilos
     // En la T4 con CUDA 12 el código observado es cudaErrorInvalidValue (1), no
     // cudaErrorInvalidConfiguration (9): lo que importa es que el lanzamiento se rechace.
     const cudaError_t err = cudaGetLastError();
     EXPECT_NE(err, cudaSuccess);
-    EXPECT_EQ(err, cudaErrorInvalidValue) << cudaGetErrorString(err);
+    EXPECT_EQ(err, cudaErrorInvalidValue) << tinyllm::cuda_compat::error_string(err);
+    EXPECT_STREQ(tinyllm::cuda_compat::error_string(err), "invalid argument");
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);  // el error se limpia al leerlo
     cudaFree(dout);
 }
@@ -304,7 +336,7 @@ TEST_F(CudaCompat, EventsMeasureElapsedTime) {
     int* dout = zeros_on_device<int>(1);
 
     TINYLLM_CUDA_CHECK(cudaEventRecord(start));
-    TINYLLM_LAUNCH(early_exit_then_sync, dim3(1), dim3(32), 0, nullptr, dout, 32);
+    TINYLLM_LAUNCH(guarded_then_sync, dim3(1), dim3(32), 0, nullptr, dout, 32);
     TINYLLM_CUDA_CHECK(cudaEventRecord(stop));
     TINYLLM_CUDA_CHECK(cudaEventSynchronize(stop));
 

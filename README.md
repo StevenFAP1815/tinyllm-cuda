@@ -35,6 +35,10 @@ cmake --build build-cuda -j
 ./run_all_tests.sh
 ```
 
+Una vez por copia del repositorio, `git config core.hooksPath .githooks` activa un hook de
+pre-commit: si el commit toca algún `.cu`, comprueba que ningún kernel retorne antes de una barrera
+de bloque (`tests/python/test_cuda_barriers.py`).
+
 Opciones de CMake:
 
 | Opción | Valor por defecto | Efecto |
@@ -105,13 +109,19 @@ Exportaciones para el motor (`notebooks/07_export.ipynb`, [EXP-009](docs/experim
 ## Código CUDA sin GPU
 
 Los `.cu` compilan en dos modos con `include/tinyllm/common/cuda_compat.h`:
-con nvcc corren en la GPU; sin nvcc se compilan con g++ y los kernels se ejecutan en CPU
-(bloques, hilos, `__syncthreads`, memoria compartida, shuffles de warp, atómicas y eventos emulados).
+con nvcc corren en la GPU; sin nvcc se compilan con g++ y los kernels se ejecutan en CPU.
+La emulación (bloques, hilos, `__syncthreads`, memoria compartida, shuffles de warp y atómicas) es
+la de la cabecera provista `external/course/ec2/common/cuda_compat.h`, sin modificar; la cabecera
+del proyecto es una capa fina que agrega lo que falta: lanzamiento con memoria compartida dinámica,
+eventos, streams, memoria fijada y algunas atómicas e intrínsecas
+([ADR-019](docs/design-decisions.md#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia)).
 La emulación sirve para probar corrección, nunca para medir tiempos. Para que un kernel sea portable:
 
 - Lanzar con `TINYLLM_LAUNCH(kernel, grid, block, smem, stream, args...)` en lugar de `<<< >>>`.
 - Declarar memoria compartida dinámica con `TINYLLM_DYNAMIC_SHARED(tipo, nombre)`.
 - No depender del orden ni del paralelismo entre bloques.
+- No retornar antes de un `__syncthreads`: usar guardas (`if (i < n) {...}`) para que todos los
+  hilos lleguen a cada barrera. Los shuffles los llaman todos los carriles del warp.
 
 En CMake, `tinyllm_target_cuda_sources(objetivo archivos.cu...)` elige el modo según `USE_CUDA`.
 

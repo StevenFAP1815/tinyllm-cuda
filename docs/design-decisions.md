@@ -10,7 +10,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [002](#adr-002-una-rama-y-un-pr-pequeño-por-subetapa) | Una rama y un PR pequeño por subetapa | Aceptado | Plan |
 | [003](#adr-003-tres-modos-de-compilación-cpu-emulado-y-cuda) | Tres modos de compilación: CPU, emulado y CUDA | Aceptado | 0.1 / 0.5 |
 | [004](#adr-004-googletest-descargado-por-git-con-versión-fijada) | GoogleTest descargado por git con versión fijada | Aceptado | 0.1 |
-| [005](#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda) | Emulación de CUDA con un hilo de sistema por hilo CUDA | Aceptado | 0.5 |
+| [005](#adr-005-emulación-de-cuda-con-un-hilo-de-sistema-por-hilo-cuda) | Emulación de CUDA con un hilo de sistema por hilo CUDA | Reemplazado por ADR-019 | 0.5 |
 | [006](#adr-006-capas-lineales-con-sesgo-y-proyección-de-salida-atada) | Capas lineales con sesgo y proyección de salida atada | Aceptado | 0.2 |
 | [007](#adr-007-tensor-simple-y-kernels-con-punteros-crudos) | Tensor simple y kernels con punteros crudos | Aceptado | 0.2 |
 | [008](#adr-008-threadpool-con-reparto-estático) | ThreadPool con reparto estático | Aceptado | 0.2 |
@@ -24,6 +24,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [016](#adr-016-colab-como-máquina-de-medición-la-laptop-solo-si-alcanza-el-tiempo) | Colab como máquina de medición; la laptop solo si alcanza el tiempo | Aceptado | 1.4 |
 | [017](#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan) | BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan | Aceptado | 1.5 |
 | [018](#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario) | Modelo exportado: 1000 pasos (detención por duración del calendario) | Aceptado | 2.2 |
+| [019](#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia) | Emulación de CUDA con la cabecera provista y una capa fina propia | Aceptado | 2.1b |
 
 ---
 
@@ -70,13 +71,14 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-003: Tres modos de compilación: CPU, emulado y CUDA
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige que `cmake .. && make` compile sin CUDA, que `-DUSE_CUDA=ON`
-  agregue la GPU y que el código CUDA "compile y pase sus pruebas" sin GPU. No hay GPU local.
+- **Contexto:** no hay GPU local: el desarrollo diario ocurre en una laptop y la GPU solo está en
+  Colab. Para no depender de la GPU en cada cambio, `cmake .. && make` debe compilar sin CUDA,
+  `-DUSE_CUDA=ON` debe agregar la GPU, y el código CUDA debe compilar y pasar sus pruebas sin GPU.
 - **Decisión:** `USE_CUDA=OFF` (por defecto) compila los `.cu` como C++ con g++ a través de
   `cuda_compat.h` (los kernels corren emulados); `USE_CUDA=ON` los compila con nvcc para `sm_75` (T4).
   La función CMake `tinyllm_target_cuda_sources` elige el modo. Las interfaces con dos
   implementaciones (por ejemplo `device_info`) tienen un `.cpp` y un `.cu`, y CMake elige cuál.
-- **Alternativas:** `#ifdef` en cada archivo (código ilegible); compilar los kernels solo con nvcc (incumple el brief).
+- **Alternativas:** `#ifdef` en cada archivo (código ilegible); compilar los kernels solo con nvcc (sin GPU no se podrían compilar ni probar).
 - **Consecuencias:** todos los kernels se prueban en cualquier máquina; los tiempos emulados no sirven para medir.
 
 ## ADR-004: GoogleTest descargado por git con versión fijada
@@ -90,7 +92,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 
 ## ADR-005: Emulación de CUDA con un hilo de sistema por hilo CUDA
 
-- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Fecha:** 13 dic 2026 · **Estado:** Reemplazado por [ADR-019](#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia)
 - **Contexto:** `cuda_compat.h` debe ejecutar kernels con `__syncthreads`, memoria compartida y shuffles de warp sin GPU.
 - **Decisión:** cada lanzamiento crea `blockDim` hilos reales; los bloques se ejecutan en
   secuencia; `__syncthreads` es una barrera con "abandono" (un hilo que retorna deja de contar);
@@ -104,7 +106,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-006: Capas lineales con sesgo y proyección de salida atada
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief no dice si las capas lineales llevan sesgo; sí dice que la proyección de salida está atada al embedding.
+- **Contexto:** la descripción del modelo fija que la proyección de salida está atada al embedding, pero no dice si las capas lineales llevan sesgo.
 - **Decisión:** todas las lineales (Q, K, V, O y las dos del MLP) y la convolución llevan sesgo, como GPT-2.
   `logits = X · W_embᵀ` sin sesgo. Con esto el modelo entrenado tiene 5 077 504 parámetros.
 - **Alternativas:** sin sesgos (como LLaMA): 0,1 % menos parámetros, sin diferencia relevante.
@@ -125,13 +127,13 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 - **Contexto:** CPU-mt necesita paralelizar miles de bucles cortos (uno por operación) sin crear hilos cada vez.
 - **Decisión:** pool fijo; `parallel_for` divide el rango en un bloque contiguo por hilo; los
   trabajadores esperan en una variable de condición; el hilo que llama también trabaja.
-- **Alternativas:** reparto dinámico o robo de trabajo (útil con carga irregular, no es el caso del motor); OpenMP (oculta el patrón que el curso pide reconocer).
+- **Alternativas:** reparto dinámico o robo de trabajo (útil con carga irregular, no es el caso del motor); OpenMP (oculta el reparto del trabajo y la sincronización, que son justo lo que se quiere estudiar y medir).
 - **Consecuencias:** sin espera activa y con sobrecarga baja; en Colab el barrido es de 1 a 2 hilos.
 
 ## ADR-009: Protocolo de medición y formato de resultados
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige medianas de al menos 10 corridas tras calentamiento, con dispersión, eventos CUDA en GPU y `steady_clock` en CPU, y declarar el entorno de cada tabla.
+- **Contexto:** un tiempo aislado no sirve para comparar: la primera corrida paga cachés frías y la inicialización de CUDA, y el resto varía con la carga del sistema. Para que las comparaciones sean justas y reproducibles hacen falta medianas de al menos 10 corridas tras calentamiento, con dispersión, eventos CUDA en GPU (miden en el propio stream) y `steady_clock` en CPU (monótono), y el entorno declarado en cada tabla.
 - **Decisión:** 3 corridas de calentamiento y 10 medidas por defecto; se reportan mediana,
   percentiles 25/75, media, desviación estándar, mínimo y máximo. Una fila CSV por medición,
   escrita en disco de inmediato, y el entorno en un JSON aparte.
@@ -158,7 +160,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - **Un párrafo por línea:** se unen las líneas cortadas y se colapsan los espacios; se conservan mayúsculas, acentos y puntuación (¿, ¡, —, «»).
   - **División contigua 90/10** por bytes, en un límite de párrafo: validación es el final del libro.
   - Se registran tamaños y SHA-256 de `train.txt` y `val.txt` en `corpus_stats.json`.
-- **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información y no lo pide el brief).
+- **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información: nombres propios, inicio de oración).
 - **Consecuencias:** el corpus es reproducible byte a byte (la huella SHA-256 lo prueba); validación tiene un pequeño desplazamiento de distribución (final de la segunda parte), que se declara al analizar la pérdida.
 
 ## ADR-012: Se conserva el índice del libro en el corpus
@@ -177,7 +179,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-013: Reglas del BPE compartidas por CPU y GPU
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige que el BPE entrenado en GPU aprenda exactamente las mismas fusiones que el de CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (`aaa`), que son justo los casos donde dos implementaciones razonables divergen.
+- **Contexto:** el BPE entrenado en GPU debe aprender exactamente las mismas fusiones que el de CPU: así el tokenizer es uno solo, se entrene donde se entrene, y la GPU se valida comparando contra la CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (`aaa`), que son justo los casos donde dos implementaciones razonables divergen.
 - **Decisión:** las reglas viven en `bpe_trainer.h` y las tres versiones (CPU-seq, CPU-mt, GPU) las cumplen:
   1. Vocabulario inicial de 256 bytes; el token nuevo `k` recibe el id `256 + k`.
   2. **Conteo con solapamiento:** cada posición `i` aporta 1 al par `(t[i], t[i+1])`; `aaa` aporta 2 a `(a, a)`.
@@ -229,7 +231,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-016: Colab como máquina de medición; la laptop solo si alcanza el tiempo
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** CPU-mt da 0,74× en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con la entrega el 19 de diciembre.
+- **Contexto:** CPU-mt da 0,74× en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con el cierre del proyecto el 19 de diciembre.
 - **Decisión:**
   - Todas las tablas del informe se miden en **Colab**, con CPU y GPU en la **misma sesión**: CPU-seq, CPU-mt (barrido de 1 a 2 hilos), GPU, Torch-CPU con los mismos hilos y Torch-GPU.
   - La laptop queda como **experimento opcional, solo si alcanza el tiempo**, en una tabla aparte con su topología (`lscpu`), para mostrar el escalado de CPU-mt con núcleos reales. No bloquea ninguna subetapa.
@@ -280,3 +282,29 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - La corrección del motor no depende de esta elección: CPU y GPU se validan contra los logits y los tokens greedy que `export.py` calcula con estos mismos pesos (2.3).
   - El modelo sigue siendo chico para el corpus: el texto generado tiene la forma del Quijote pero poca coherencia, y con greedy puede entrar en bucles. Es lo esperable con 5 M de parámetros y se declara en el informe.
   - Los runs de 750 y 1500 pasos y el de 3000 quedan en Drive como evidencia de EXP-007 y EXP-008; sus checkpoints intermedios se pueden borrar si falta espacio.
+
+## ADR-019: Emulación de CUDA con la cabecera provista y una capa fina propia
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado · **Reemplaza a:** ADR-005
+- **Contexto:** el código CUDA se prueba sin GPU con la cabecera de emulación provista, `external/course/ec2/common/cuda_compat.h` (copiada sin modificar en la 2.1a, ADR-001), en lugar de con una emulación propia: así los kernels se validan contra un modelo de ejecución común, que no se escribió a la medida del código que prueba. La cabecera provista emula bloques, hilos, `__syncthreads`, `__shared__`, shuffles y atómicas, pero el proyecto usa piezas que no trae:
+  - lanzamiento con memoria compartida dinámica y stream;
+  - `atomicMax` de 64 bits (el argmax del BPE);
+  - eventos (los tiempos por fase del BPE y `gpu_timer.h`), streams y memoria fijada (EXP-001);
+  - `__forceinline__`, `cudaErrorInvalidValue` y las intrínsecas que usará el motor.
+  Una sonda con la cabecera provista mostró además dos diferencias de comportamiento: más de 1024 hilos por bloque da el código 9 (`cudaErrorInvalidConfiguration`) en lugar del 1 (`cudaErrorInvalidValue`) que da la T4, y un hilo que retorna antes de un `__syncthreads` bloquea al resto del bloque para siempre. La causa del bloqueo: la barrera de `__syncthreads` y la de fin de bloque son el mismo objeto, así que la llegada del hilo que terminó cuenta como llegada a la barrera de los demás, y en la siguiente faltan hilos.
+- **Decisión:** `include/tinyllm/common/cuda_compat.h` incluye la cabecera provista, en los dos modos, como `"ec2/common/cuda_compat.h"` (CMake agrega `external/course` como ruta) y agrega solo lo que falta:
+  - `TINYLLM_LAUNCH` valida más de 1024 hilos con el código de la T4, prepara un búfer de memoria compartida dinámica y llama a `launch` de la provista, con un mutex porque la provista guarda la barrera, `blockDim` y `gridDim` en variables globales;
+  - `TINYLLM_DYNAMIC_SHARED` sobre ese búfer;
+  - las atómicas de 64 bits y `double`, eventos, streams, memoria fijada, códigos de error con su texto (`tinyllm::cuda_compat::error_string`, que usa `TINYLLM_CUDA_CHECK`), `__forceinline__` e intrínsecas.
+  - No define `__noinline__`, que chocaba con la biblioteca estándar de GCC reciente (P-009).
+  - Con nvcc, `TINYLLM_LAUNCH` sigue siendo `<<< >>>`.
+  Se agrega una regla para escribir kernels: ningún hilo retorna antes de un `__syncthreads` (se usan guardas `if (i < n)`), y los shuffles los llaman todos los carriles del warp.
+- **Alternativas:**
+  - Mantener la emulación propia (ADR-005): ya funcionaba, pero las pruebas no se validarían con la cabecera provista.
+  - Modificar la cabecera provista para agregarle lo que falta: se pierde la verificación de integridad (`SHA256SUMS`) y queda una variante propia con el mismo nombre.
+  - Incluir la provista solo en modo emulado: con nvcc no existirían sus nombres globales (`CHECK`, `Timer`, `cdiv`…), y el código podría compilar en un modo y no en el otro.
+- **Consecuencias:**
+  - La regla de no retornar antes de una barrera también es la correcta en la GPU: en CUDA, un `__syncthreads` en código divergente es comportamiento no definido. Los 5 kernels del BPE ya la cumplían. La prueba `ExitedThreadsDoNotBlockSyncthreads` pasa a ser `GuardedThreadsReachSyncthreads`, porque un interbloqueo no se puede probar sin colgar `ctest`.
+  - Los nombres globales de la provista (`launch`, `CHECK`, `Timer`, `cdiv`, `imin`, `imax`, `fminf_`, `fmaxf_`, `BY_BACKEND`, `CUDA_BACKEND`) quedan reservados en todo el código CUDA.
+  - La barrera de la provista espera con `yield` en lugar de con una variable de condición: en la laptop, `test_bpe_trainer` (emulado) bajó de 27,8 s a 18,4 s. Sigue sin servir para medir.
+  - Los lanzamientos se serializan, como antes; la memoria compartida dinámica es un único búfer reutilizado por todos los bloques, que corren de a uno.

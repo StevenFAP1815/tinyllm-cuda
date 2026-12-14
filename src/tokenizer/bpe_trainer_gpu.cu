@@ -20,8 +20,6 @@
 #include <utility>
 #include <vector>
 
-// Al final: en modo emulado define macros como __noinline__ que chocan con la biblioteca
-// estándar de GCC reciente si se incluye antes que ella.
 #include "tinyllm/common/cuda_compat.h"
 
 namespace tinyllm::tokenizer {

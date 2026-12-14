@@ -13,8 +13,14 @@ function(tinyllm_add_test name)
   endif()
   target_link_libraries(${name} PRIVATE GTest::gtest_main ${ARG_LIBS})
   tinyllm_configure_target(${name})
-  gtest_discover_tests(${name} DISCOVERY_TIMEOUT 30)
+  gtest_discover_tests(${name} DISCOVERY_TIMEOUT 30 PROPERTIES TIMEOUT ${TINYLLM_TEST_TIMEOUT})
 endfunction()
+
+# Tiempo máximo por prueba, en segundos. Un kernel emulado que viola una regla de sincronización
+# (por ejemplo, un `return` antes de __syncthreads) no falla: deja el proceso bloqueado. Con un
+# límite, CTest lo corta y lo informa como fallo. La prueba más lenta tarda unos segundos; el margen
+# cubre los sanitizers, que multiplican el tiempo.
+set(TINYLLM_TEST_TIMEOUT 600 CACHE STRING "Tiempo máximo por prueba de CTest (segundos)")
 
 add_subdirectory(unit)
 
@@ -27,4 +33,10 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME python.reference_integrity
     COMMAND ${Python3_EXECUTABLE} -m unittest -v test_reference_integrity
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+  # Revisión estática de los .cu: ningún `return` antes de una barrera de bloque (ADR-019).
+  add_test(NAME python.cuda_barriers
+    COMMAND ${Python3_EXECUTABLE} -m unittest -v test_cuda_barriers
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+  set_tests_properties(python.prepare_corpus python.reference_integrity python.cuda_barriers
+    PROPERTIES TIMEOUT ${TINYLLM_TEST_TIMEOUT})
 endif()

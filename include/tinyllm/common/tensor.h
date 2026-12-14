@@ -30,14 +30,12 @@ struct AlignedAllocator {
     template <typename U>
     AlignedAllocator(const AlignedAllocator<U, Alignment>&) noexcept {}
 
+    // operator new con alineación (C++17) es portable: std::aligned_alloc no existe en la
+    // biblioteca de C de Windows (P-009). Lanza std::bad_alloc si no hay memoria.
     T* allocate(std::size_t n) {
-        // aligned_alloc exige que el tamaño sea múltiplo de la alineación.
-        const std::size_t bytes = ((n * sizeof(T) + Alignment - 1) / Alignment) * Alignment;
-        void* p = std::aligned_alloc(Alignment, bytes == 0 ? Alignment : bytes);
-        if (p == nullptr) throw std::bad_alloc();
-        return static_cast<T*>(p);
+        return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{Alignment}));
     }
-    void deallocate(T* p, std::size_t) noexcept { std::free(p); }
+    void deallocate(T* p, std::size_t) noexcept { ::operator delete(p, std::align_val_t{Alignment}); }
 
     template <typename U>
     bool operator==(const AlignedAllocator<U, Alignment>&) const noexcept { return true; }

@@ -260,3 +260,25 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Los bucles son propios de la decodificación greedy en un modelo de 5 M de parámetros. Para el motor no importan: lo que se valida es que reproduzca **estos mismos** tokens. La temperatura, top-k y top-p (etapa 5) son la forma de evitarlos.
   - Los 2,3 GB de exportaciones ocupan Drive; los checkpoints intermedios de EXP-007 y EXP-008 se pueden borrar si falta espacio.
 - **Qué probar después:** en la 3.4, comparar los logits del motor en CPU contra `reference.json` con `compare()` y reproducir los 50 tokens greedy; en la 4.2, lo mismo en la GPU.
+
+## EXP-010: el cargador del motor contra `model.pt`
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 3.1 · Colab (notebook `08_engine_cpu`, build CPU en Release); pesos leídos de `MyDrive/tinyllm/export/<nombre>/`.
+- **Pregunta y lo que esperaba:** ¿`ModelWeights::load` deja cada tensor donde PyTorch lo tiene, en las 5 exportaciones de EXP-009? Es una verificación: esperaba que todas pasaran y que un archivo truncado se rechazara.
+- **Qué cambié:** la exportación cargada.
+- **Cómo lo medí:** `tinyllm_weights --tsv` imprime por tensor nombre, forma, número de elementos, suma en double (en el orden del archivo) y primer y último valor; el notebook calcula lo mismo desde `model.pt` y exige número de tensores y formas iguales, extremos idénticos en float32 y suma con error relativo menor que 1e-9. Después trunca una copia del modelo entrenado en 4 bytes. El tiempo de carga es de una sola corrida, con el archivo ya leído una vez (caché de Drive): orientativo, no sigue el protocolo de ADR-009.
+- **Resultado:**
+
+  | Exportación | Tensores | `weights.bin` | Peor error relativo de la suma | Carga (1 corrida) |
+  | --- | --- | --- | --- | --- |
+  | `trained` | 100 | 20,3 MB | 2,5e-16 | 40,8 ms |
+  | `scale_512x6_c512` | 100 | 78,9 MB | 4,3e-18 | 199,9 ms |
+  | `scale_512x6_c512_w128` | 100 | 78,9 MB | 4,3e-18 | 149,1 ms |
+  | `scale_768x12_c1024` | 196 | 346,8 MB | 2,9e-18 | 657,5 ms |
+  | `scale_1024x12_c2048` | 196 | 617,6 MB | 8,6e-18 | 1519,6 ms |
+
+  - Archivo truncado: código de salida 1 y `mide 20310048 bytes y la configuración (…) pide 20310052: está truncado`.
+- **Conclusión:**
+  - **El cargador lee exactamente lo que exportó PyTorch** en las 5 configuraciones: mismos tensores, mismas formas, extremos idénticos. Las diferencias en las sumas son del orden del épsilon de double (~1e-16): solo el redondeo de sumar en otro orden.
+  - Un archivo incompleto se rechaza con el motivo exacto (le falta un float), en vez de cargar pesos corridos.
+  - La carga ronda los 400–500 MB/s; el modelo más grande tarda ~1,5 s. Es un costo de arranque, una vez por proceso: no afecta a la latencia por token.
+- **Qué probar después:** en la 3.4, el forward completo contra los logits y los tokens greedy de `reference.json`.

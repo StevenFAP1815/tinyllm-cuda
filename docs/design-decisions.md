@@ -25,6 +25,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [017](#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan) | BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan | Aceptado | 1.5 |
 | [018](#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario) | Modelo exportado: 1000 pasos (detención por duración del calendario) | Aceptado | 2.2 |
 | [019](#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia) | Emulación de CUDA con la cabecera provista y una capa fina propia | Aceptado | 2.1b |
+| [020](#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada) | Pesos del motor en un único búfer con disposición calculada | Aceptado | 3.1 |
 
 ---
 
@@ -308,3 +309,20 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Los nombres globales de la provista (`launch`, `CHECK`, `Timer`, `cdiv`, `imin`, `imax`, `fminf_`, `fmaxf_`, `BY_BACKEND`, `CUDA_BACKEND`) quedan reservados en todo el código CUDA.
   - La barrera de la provista espera con `yield` en lugar de con una variable de condición: en la laptop, `test_bpe_trainer` (emulado) bajó de 27,8 s a 18,4 s. Sigue sin servir para medir.
   - Los lanzamientos se serializan, como antes; la memoria compartida dinámica es un único búfer reutilizado por todos los bloques, que corren de a uno.
+
+## ADR-020: Pesos del motor en un único búfer con disposición calculada
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** `weights.bin` (EXP-009) guarda una cabecera de 36 bytes y todos los tensores en `float32`, sin nombres ni formas: el orden y las formas se deducen de la configuración. El motor necesita esos pesos en la CPU (etapa 3) y en la GPU (etapa 4), y los kernels reciben punteros crudos (ADR-007). Con 6 capas son 100 tensores; con 12, 196.
+- **Decisión:**
+  - `WeightsLayout` calcula, solo a partir de `ModelConfig`, el desplazamiento, la forma y el nombre de cada tensor en el orden de `reference/model.py:ordered_tensors()`, y comprueba que el total coincide con `num_parameters()`.
+  - `ModelWeights::load` lee el archivo de una vez en un único búfer alineado a 64 bytes, con el mismo orden; `layer_weights(layout, base, l)` da los punteros de una capa sobre cualquier copia del búfer (host o GPU).
+  - Validaciones, cada una con el archivo y el motivo en el mensaje: firma `TLLM`, versión 1, dimensiones en rango y `d_model` divisible entre las cabezas (`head_dim` se deriva), tamaño exacto `36 + 4 × parámetros` (truncado o con bytes de sobra) y ningún peso `NaN` o `Inf`.
+- **Alternativas:**
+  - Un `Tensor` por peso: más directo de leer, pero 196 lecturas y, en la GPU, 196 reservas y copias.
+  - Proyectar el archivo en memoria (`mmap`): evita la copia, pero no es portable entre Linux y Windows y deja los pesos sin la alineación de 64 bytes.
+  - Validar solo la cabecera: un archivo truncado o de otra configuración cargaría pesos corridos, y el error aparecería como logits incorrectos lejos de su causa.
+- **Consecuencias:**
+  - Una sola lectura del disco y, en la etapa 4, un solo `cudaMemcpy`: los desplazamientos valen igual sobre el puntero del dispositivo.
+  - Como todos los tamaños son múltiplos de `d_model` floats y `d_model` es múltiplo de 16 en todas las configuraciones, cada tensor empieza alineado a 64 bytes.
+  - El tamaño exacto es la comprobación principal de que archivo y motor están de acuerdo; la prueba de orden y la comparación con `model.pt` (notebook 08) cubren el resto.

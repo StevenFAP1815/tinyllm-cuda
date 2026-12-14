@@ -12,3 +12,8 @@ tinyllm_configure_target(tinyllm_bpe_train)
 add_executable(tinyllm_encode tinyllm_encode.cpp)
 target_link_libraries(tinyllm_encode PRIVATE tinyllm_tokenizer)
 tinyllm_configure_target(tinyllm_encode)
+
+# Carga un weights.bin con el cargador del motor y lo describe por tensor (subetapa 3.1).
+add_executable(tinyllm_weights tinyllm_weights.cpp)
+target_link_libraries(tinyllm_weights PRIVATE tinyllm_engine)
+tinyllm_configure_target(tinyllm_weights)

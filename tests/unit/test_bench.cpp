@@ -81,6 +81,7 @@ TEST(Results, CsvWriterCreatesDirectoriesAndRows) {
     EXPECT_FALSE(std::getline(in, extra));
     EXPECT_EQ(header, CsvWriter::header());
     EXPECT_EQ(row.rfind("memcpy,CPU-seq,bytes=4096;threads=1,4096,3,2,", 0), 0u) << row;
+    in.close();  // Windows no permite borrar un archivo abierto (Linux sí)
     std::filesystem::remove_all(dir.parent_path());
 }
 

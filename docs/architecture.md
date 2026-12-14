@@ -80,7 +80,7 @@ flowchart TB
         RS[CSV + entorno JSON]
     end
     TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq y CPU-mt · encode/decode · .bpe]
-    ENG[engine CPU/GPU *pendiente*]
+    ENG[tinyllm_engine<br/>pesos · operaciones CPU/GPU *pendientes*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
     bench --> common
@@ -103,7 +103,8 @@ flowchart TB
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
 | `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
-| `src/engine`, `src/sampling`, `src/server` | motor de inferencia, muestreo y servidor | *(pendiente)* |
+| `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones, prefill, decode y caché KV | En curso (3.1) |
+| `src/sampling`, `src/server` | muestreo y servidor | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo (especificación del forward), entrenamiento, exportación y medición en PyTorch; copia sin modificar con `SOURCE.md` y `SHA256SUMS` ([ADR-001](design-decisions.md#adr-001-materiales-de-referencia-provistos-y-su-integración)) | Integrado (2.1a) |
@@ -216,4 +217,9 @@ sesgada; GELU exacta `0,5·x·(1 + erf(x/√2))`; atención escalada por `1/√6
 posición `t` es `b[c] + Σ_j w[c][j] · x[t − (ancho−1) + j][c]`, con ceros antes de la posición 0;
 logits = `x · tok_embᵀ`.
 
-*(Se completa en las etapas 3, 4 y 6: pesos en memoria, caché KV por petición y por lote.)*
+**Pesos en memoria (3.1).** Un único búfer de `float32` alineado a 64 bytes con el contenido de
+`weights.bin` tras la cabecera, en el mismo orden. `WeightsLayout` da el desplazamiento de cada
+tensor y `layer_weights(layout, base, l)` los punteros de una capa sobre cualquier copia del
+búfer (en la etapa 4, la de la GPU). Detalle en [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada).
+
+*(Se completa en las etapas 3, 4 y 6: caché KV por petición y por lote.)*

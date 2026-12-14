@@ -26,6 +26,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [018](#adr-018-modelo-exportado-1000-pasos-detención-por-duración-del-calendario) | Modelo exportado: 1000 pasos (detención por duración del calendario) | Aceptado | 2.2 |
 | [019](#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia) | Emulación de CUDA con la cabecera provista y una capa fina propia | Aceptado | 2.1b |
 | [020](#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada) | Pesos del motor en un único búfer con disposición calculada | Aceptado | 3.1 |
+| [021](#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride) | Operaciones del motor como funciones sobre punteros con stride | Aceptado | 3.2 |
 
 ---
 
@@ -326,3 +327,22 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Una sola lectura del disco y, en la etapa 4, un solo `cudaMemcpy`: los desplazamientos valen igual sobre el puntero del dispositivo.
   - Como todos los tamaños son múltiplos de `d_model` floats y `d_model` es múltiplo de 16 en todas las configuraciones, cada tensor empieza alineado a 64 bytes.
   - El tamaño exacto es la comprobación principal de que archivo y motor están de acuerdo; la prueba de orden y la comparación con `model.pt` (notebook 08) cubren el resto.
+
+## ADR-021: Operaciones del motor como funciones sobre punteros con stride
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** el motor necesita embedding, LayerNorm, convolución causal, lineal, GELU, residual, atención (causal y con ventana) y logits, con la definición exacta de `reference/model.py`. Cada operación de CPU es además la referencia del kernel de la etapa 4, y la misma operación sirve para el prefill (N posiciones) y el decode (una posición, con la caché KV).
+- **Decisión:**
+  - Una función libre por operación en `tinyllm::engine::cpu` (`include/tinyllm/engine/ops.h`), sobre punteros crudos a matrices por filas, sin reservar memoria (salvo el búfer de puntuaciones de la atención). El kernel tendrá la misma firma, así que la prueba CPU contra GPU compara dos llamadas iguales.
+  - `rows` es el número de posiciones: la lineal es matriz × matriz en el prefill y vector × matriz en el decode con el mismo código. Los logits son la lineal sin sesgo sobre `tok_emb`.
+  - La atención recibe Q, K, V y la salida con su paso entre filas (*stride*): lee la salida de `qkv` (paso 3·d) sin copiarla y, en la 3.3, la caché (paso d). Se calcula consulta por consulta con un búfer de N puntuaciones; las claves fuera de la ventana no se recorren.
+  - La convolución recibe la historia (las `width − 1` filas anteriores) o `nullptr` para ceros: el decode la usará con la historia guardada en la caché.
+  - Acumulación en float, como en la GPU; LayerNorm en dos pasadas y softmax restando el máximo.
+- **Alternativas:**
+  - Clases por capa con su estado: más cerca de PyTorch, pero no se corresponden con kernels y esconden la memoria que cada uno toca.
+  - Guardar la matriz de puntuaciones completa: con contexto 2048 y 16 cabezas son 268 MB por capa.
+  - Acumular en double en la CPU: más exacto, pero la CPU dejaría de ser una referencia del mismo cálculo que hace la GPU, y el error en float ya queda muy por debajo de la tolerancia de 1e-3 de los logits.
+- **Consecuencias:**
+  - Pruebas contra una referencia en double con atol 1e-5 y rtol 1e-4: el error de sumar K productos en float crece como √K · ε, unos 8e-6 relativos con K = 4096. Las propiedades (causalidad, ventana, un paso igual al cálculo completo) cubren lo que una referencia escrita por la misma persona podría compartir mal; siete mutaciones típicas (varianza sin sesgo, filtro invertido, ventana corrida en uno, sin escala, GELU con tanh, W traspuesta, consulta que no se ve a sí misma) hacen fallar las pruebas.
+  - La comparación con PyTorch es de punta a punta en la 3.4 (`reference.json`).
+  - La 3.5 reparte entre hilos los bucles externos (filas y cabezas), que son independientes.

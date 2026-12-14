@@ -80,7 +80,7 @@ flowchart TB
         RS[CSV + entorno JSON]
     end
     TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq y CPU-mt · encode/decode · .bpe]
-    ENG[tinyllm_engine<br/>pesos · operaciones CPU/GPU *pendientes*]
+    ENG[tinyllm_engine<br/>pesos · operaciones CPU · GPU *pendiente*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
     bench --> common
@@ -103,7 +103,7 @@ flowchart TB
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
 | `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
-| `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones, prefill, decode y caché KV | En curso (3.1) |
+| `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones en CPU (`ops.h`, [ADR-021](design-decisions.md#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride)); prefill, decode y caché KV | En curso (3.2) |
 | `src/sampling`, `src/server` | muestreo y servidor | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |

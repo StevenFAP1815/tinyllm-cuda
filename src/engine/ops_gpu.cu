@@ -1,4 +1,4 @@
-// Operaciones del transformer en GPU, versión naive (4.1, ADR-024).
+// Operaciones del transformer en GPU: versiones naive (4.1, ADR-024) y optimizadas (4.3, ADR-026).
 //
 // Cada kernel es el gemelo de una función de ops_cpu.cpp. El reparto del trabajo:
 //
@@ -13,7 +13,12 @@
 //                                     W es [out, in]: hilos vecinos (o, o + 1) leen W a `in`
 //                                     floats de distancia, así que el acceso a W NO es
 //                                     coalescente. Es a propósito: es la línea base que la 4.3
-//                                     mejora con tiling en memoria compartida.
+//                                     mejora (linear_naive).
+//   linear (warp por salida, 4.3a)    un warp por salida: los 32 carriles se reparten k = carril,
+//                                     carril + 32, … y suman sus parciales con shuffles. Lee W y
+//                                     x de forma coalescente y lanza 32 veces más hilos, que es lo
+//                                     que le falta al decode (EXP-016: con 1 fila, la versión
+//                                     naive deja la latencia de memoria sin ocultar).
 //   attention                         un bloque por par (consulta, cabeza), con las tres fases de
 //                                     la CPU: puntuaciones (los hilos se reparten las claves),
 //                                     softmax (reducciones del máximo y de la suma) y suma
@@ -184,8 +189,8 @@ __global__ void layernorm_kernel(const float* x, const float* w, const float* b,
 // idx = r · out + o: los hilos de un warp comparten r (leen la misma fila de x, una dirección por
 // k para todo el warp) y tienen o consecutivos (escriben y de forma coalescente). Cada uno lee su
 // propia fila de W: 32 filas distintas por k, 32 transacciones donde una bastaría.
-__global__ void linear_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
-                              int out) {
+__global__ void linear_naive_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
+                                    int out) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < static_cast<std::size_t>(rows) * out) {
         const std::size_t r = idx / out;
@@ -196,6 +201,31 @@ __global__ void linear_kernel(const float* x, const float* W, const float* bias,
         for (int k = 0; k < in; ++k) acc += xr[k] * wo[k];
         y[idx] = bias != nullptr ? acc + bias[o] : acc;
     }
+}
+
+// Un warp por salida (4.3a, ADR-026). El warp w calcula la salida (r, o) = (w / out, w % out): el
+// carril l suma x[r][k]·W[o][k] para k = l, l + 32, …, así que en cada vuelta los 32 carriles leen
+// 32 floats seguidos de la fila de W (128 B, 4 sectores) y de la fila de x. Después, 5 pasos de
+// __shfl_down_sync dejan la suma del warp en el carril 0: los carriles se pasan valores por
+// registros, sin memoria compartida ni barreras de bloque. Un warp sin salida (el último bloque)
+// suma 0 y también hace los shuffles, porque los 32 carriles deben participar (regla 5 de
+// cuda_compat.h).
+constexpr unsigned int kWarpsPerBlock = kBlock / 32;
+__global__ void linear_warp_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
+                                   int out) {
+    const unsigned int lane = threadIdx.x % 32;
+    const std::size_t warp = static_cast<std::size_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
+    const bool valid = warp < static_cast<std::size_t>(rows) * out;
+    const std::size_t r = valid ? warp / out : 0;
+    const std::size_t o = valid ? warp % out : 0;
+    float acc = 0.0f;
+    if (valid) {
+        const float* xr = x + r * in;
+        const float* wo = W + o * in;
+        for (int k = static_cast<int>(lane); k < in; k += 32) acc += xr[k] * wo[k];
+    }
+    for (int offset = 16; offset > 0; offset /= 2) acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    if (valid && lane == 0) y[warp] = bias != nullptr ? acc + bias[o] : acc;
 }
 
 // --- Caché: historia de la convolución y K/V ---------------------------------------------------
@@ -300,14 +330,30 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
     check_launch("layernorm");
 }
 
-void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
-            cudaStream_t stream) {
-    require(rows >= 0 && in > 0 && out > 0, "linear", "dimensiones inválidas");
+void linear_naive(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                  cudaStream_t stream) {
+    require(rows >= 0 && in > 0 && out > 0, "linear_naive", "dimensiones inválidas");
     const std::size_t total = static_cast<std::size_t>(rows) * out;
     if (total == 0) return;
-    TINYLLM_LAUNCH(linear_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, W, bias, y, rows, in,
-                   out);
-    check_launch("linear");
+    TINYLLM_LAUNCH(linear_naive_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, W, bias, y,
+                   rows, in, out);
+    check_launch("linear_naive");
+}
+
+void linear_warp(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                 cudaStream_t stream) {
+    require(rows >= 0 && in > 0 && out > 0, "linear_warp", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * out;  // un warp por salida
+    if (total == 0) return;
+    TINYLLM_LAUNCH(linear_warp_kernel, dim3(blocks_for(total, kWarpsPerBlock)), dim3(kBlock), 0, stream, x, W, bias,
+                   y, rows, in, out);
+    check_launch("linear_warp");
+}
+
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+            cudaStream_t stream) {
+    // 4.3a: el warp por salida en todas las filas (EXP-018 compara las dos versiones de 1 a 256 filas).
+    linear_warp(x, W, bias, y, rows, in, out, stream);
 }
 
 void gelu(float* x, std::size_t n, cudaStream_t stream) {

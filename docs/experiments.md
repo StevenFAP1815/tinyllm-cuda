@@ -282,3 +282,21 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Un archivo incompleto se rechaza con el motivo exacto (le falta un float), en vez de cargar pesos corridos.
   - La carga ronda los 400–500 MB/s; el modelo más grande tarda ~1,5 s. Es un costo de arranque, una vez por proceso: no afecta a la latencia por token.
 - **Qué probar después:** en la 3.4, el forward completo contra los logits y los tokens greedy de `reference.json`.
+
+## EXP-011: el motor en CPU contra PyTorch
+- **Fecha · subetapa · máquina:** 13 dic 2026 · 3.4 · Colab (notebook `08_engine_cpu`, sección 2; build CPU en Release, un hilo). Resultados en `MyDrive/tinyllm/results/raw/<sello>/engine_cpu/validation.csv`.
+- **Pregunta y lo que esperaba:** ¿el motor reproduce los logits y el greedy de PyTorch en las 5 exportaciones de EXP-009? Esperaba errores absolutos de 1e-5 a 1e-4 en los logits: PyTorch suma en otro orden (bloques de MKL/oneDNN), y tras 6–12 capas en float32 la diferencia se acumula.
+- **Qué cambié:** la exportación (entrenada y 4 de escala, una con ventana de 128) y el prompt (1, 8, 32 y 128 tokens y el contexto completo): 25 casos.
+- **Cómo lo medí:** `tinyllm_generate` hace el prefill de cada prompt de `reference.json`, escribe los logits de la última posición y sigue con el greedy (hasta 50 tokens) usando la caché KV. El notebook compara con `last_logits` y `greedy`. Criterios: error absoluto máximo ≤ 1e-3 (los logits del modelo entrenado son del orden de 10, así que equivale a ~1e-4 relativo) y greedy igual o, si difiere, con la primera diferencia en un casi empate (margen entre los dos mejores logits de PyTorch ≤ 1e-3).
+- **Resultado:**
+
+  | Casos | Logits dentro de 1e-3 | Greedy igual o casi empate | Peor error absoluto | Peor error relativo (al mayor \|logit\|) |
+  | --- | --- | --- | --- | --- |
+  | 25 (5 exportaciones × 5 prompts) | 25/25 | 25/25 | 1,05e-5 | 2,36e-6 |
+
+  - Modelo entrenado: el texto del motor y el de PyTorch son idénticos en los 5 prompts (por ejemplo, tras «…se adelantaba a sus añ»: «os a sus señores del mundo. Y así, le dijo: — ¿Qué es lo que yo me ha dicho, señor mío…»).
+  - Demo («En un lugar de la Mancha», 8 tokens, 60 generados): prefill 41,4 ms y decode 5,11 ms por token en una sola corrida.
+- **Conclusión:**
+  - **El motor en CPU reproduce a PyTorch**: el peor error queda en el extremo bajo de lo esperado y unas 100 veces por debajo de la tolerancia, también con 12 capas, contexto 2048 y atención con ventana. La caché KV, la historia de la convolución y la regla de parada del greedy coinciden con la referencia.
+  - Con un error de 1e-5, solo un margen menor que eso entre los dos mejores logits podría cambiar un token greedy: la tolerancia de 1e-3 deja espacio de sobra para el motor en GPU (etapa 4), que sumará en otro orden.
+- **Qué probar después:** el mismo criterio para el motor en GPU (4.2) y la versión multihilo (3.5), que cambia el orden de las sumas.

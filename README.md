@@ -4,10 +4,10 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 2** (modelo y entrenamiento): tokenizer BPE completo
+> Proyecto final académico. Estado: **Etapa 3** (motor en CPU): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
-> motor junto con 4 configuraciones de escala (hasta 154 M de parámetros).
+> motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); cargador de pesos del motor.
 
 ## Requisitos
 
@@ -64,6 +64,7 @@ clona la rama indicada en `BRANCH`):
 | `05_bpe_gpu.ipynb` | BPE en la T4 contra CPU-seq y CPU-mt (256, 512 y 768 fusiones), compute-sanitizer | `results/raw/<sello>/bpe_gpu/` |
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
+| `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch; hoy, el cargador de pesos contra `model.pt` en las 5 exportaciones | — |
 
 ## Modelo de referencia
 
@@ -92,6 +93,14 @@ Exportaciones para el motor (`notebooks/07_export.ipynb`, [EXP-009](docs/experim
 | `scale_512x6_c512_w128` | igual, con ventana deslizante de 128 | 19,7 M | 78,9 MB |
 | `scale_768x12_c1024` | d 768, 12 capas, contexto 1024 | 86,7 M | 346,8 MB |
 | `scale_1024x12_c2048` | d 1024, 12 capas, contexto 2048 | 154,4 M | 617,6 MB |
+
+El motor los lee con `ModelWeights::load` (valida firma, versión, configuración, tamaño exacto y
+que no haya `NaN`/`Inf`). Para inspeccionar un archivo:
+
+```bash
+./build/apps/tinyllm_weights export/trained/weights.bin          # configuración y tabla por tensor
+./build/apps/tinyllm_weights export/trained/weights.bin --tsv    # solo la tabla, para comparar en Python
+```
 
 ## Tokenizer
 
@@ -130,7 +139,7 @@ En CMake, `tinyllm_target_cuda_sources(objetivo archivos.cu...)` elige el modo s
 ```
 include/tinyllm/   interfaces públicas de cada módulo (common, tokenizer, engine, sampling, server)
 src/               implementación; cada módulo es una biblioteca estática
-apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode; luego cli y servidor)
+apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode, tinyllm_weights; luego cli y servidor)
 tests/unit/        una prueba por componente; cada kernel GPU contra su gemelo CPU
 tests/integration/ motor completo contra las salidas de referencia de PyTorch
 bench/             harness de benchmarks (mediana, dispersión, CSV)

@@ -218,7 +218,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-015: BPE multihilo: histogramas locales y fusión con prefijo
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** la 1.4 pide paralelizar el entrenamiento del BPE en CPU con el `ThreadPool` (sin espera activa) y obtener **exactamente** las mismas fusiones que CPU-seq (ADR-013), para cualquier número de hilos. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
+- **Contexto:** el entrenamiento del BPE en CPU se reparte entre los hilos del `ThreadPool` (sin espera activa), y debe dar **exactamente** las mismas fusiones que CPU-seq (ADR-013) con cualquier número de hilos: así CPU-seq sirve de oráculo y las tres versiones son comparables en tiempo. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
 - **Decisión:**
   - **Conteo map-reduce:** cada hilo cuenta su tramo de posiciones en su propio histograma `V×V` y anota las celdas que tocó; no hay atómicas ni bloqueos. La reducción suma solo las celdas tocadas (unas 40 000 por iteración, no V² = 1 M) y elige el mejor par con la regla de desempate de siempre.
   - **Fusión en dos pasadas:** cada hilo cuenta cuántos tokens produce su tramo, un prefijo exclusivo (secuencial, T valores) da el desplazamiento de cada tramo, y cada hilo escribe el suyo en un búfer nuevo. Es el mismo esquema *contar → scan → escribir* de la compactación en GPU (1.5).
@@ -252,7 +252,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-017: BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** la 1.5 pide entrenar el BPE en la GPU con **exactamente** las mismas fusiones que CPU (ADR-013), sin CUB ni Thrust. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
+- **Contexto:** el BPE se entrena también en la GPU, con **exactamente** las mismas fusiones que en CPU (ADR-013) para que las tres versiones sean comparables, y sin CUB ni Thrust: los kernels de conteo, reducción y compactación son propios y se pueden medir y explicar uno por uno. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
 - **Decisión:** la secuencia vive en la GPU toda la vida del entrenamiento (`uint32`, dos búferes que se alternan); por iteración, cinco kernels de 256 hilos por bloque:
   - **Conteo:** `cudaMemset` de la tabla `V×V` (4 MiB) y un hilo por par adyacente con `atomicAdd` en memoria global (bucle *grid-stride*).
   - **Mejor par:** reducción del máximo sobre la tabla con la clave `(conteo << 32) | (0xFFFFFFFF − índice)`: su máximo es el par de mayor conteo y, a igual conteo, el de menor `a·V + b`, así que la regla de desempate no necesita un segundo paso. Warp con `__shfl_down_sync`, bloque con memoria compartida y un `atomicMax` de 64 bits por bloque. Al host bajan 8 bytes.

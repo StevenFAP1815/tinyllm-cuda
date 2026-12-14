@@ -1,17 +1,24 @@
-// Mide el motor en GPU naive (4.2): la línea base que la 4.3 tiene que superar (ADR-009, ADR-025).
+// Mide el motor en GPU: kernels naive (4.1, 4.2) frente a optimizados (4.3) (ADR-009, ADR-026).
 //
 //   bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]
+//                    [--rows 1,2,4,...] [--linear naive,warp] [--kernels naive,optimized]
+//                    [--profile prefill|decode]
 //                    [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]] ...
 //
-// 1. Lineal naive aislada (gpu::linear), con las mismas formas y filas (1 y 256) que
-//    bench_engine_cpu: solo el kernel, con los datos ya en la GPU.
-// 2. Por cada --weights: prefill de --prefill tokens y decode de --decode tokens tras un prompt de
-//    --decode-from tokens, de punta a punta: subir los ids, todos los kernels y bajar los logits
-//    (en el decode, también el argmax en el host entre pasos, que deja a la GPU esperando).
+// 1. La lineal aislada, cada versión de --linear, con las formas de bench_engine_cpu y las filas de
+//    --rows (de 1, el decode, a 256, un prefill): solo el kernel, con los datos ya en la GPU. El
+//    barrido de filas dice desde cuántas filas conviene cada versión.
+// 2. Por cada --weights y cada modo de --kernels: prefill de --prefill tokens y decode de --decode
+//    tokens tras un prompt de --decode-from tokens, de punta a punta: subir los ids, todos los
+//    kernels y bajar los logits (en el decode, también el argmax en el host entre pasos).
 //
 // Tiempos con eventos CUDA (bench/gpu_timer.h): mediana de --runs corridas tras --warmup.
 // Escribe DIR/engine_gpu.csv y DIR/engine_gpu.env.json. GFLOP/s cuenta solo las lineales, como
 // bench_engine_cpu, para comparar las dos tablas fila por fila.
+//
+// --profile prefill|decode no mide: para cada modelo y modo hace una corrida de calentamiento y
+// después una sola corrida de esa fase entre cudaProfilerStart y cudaProfilerStop, para que
+// `ncu --profile-from-start off` perfile solo esos kernels (tiempos por kernel, ADR-027).
 // Sin GPU corre emulado: sirve para comprobar que funciona, nunca para medir (ADR-019); con
 // --skip-linear 1 se salta la sección 1, que emulada lanzaría cientos de miles de hilos del sistema.
 
@@ -20,6 +27,7 @@
 #include <cstdlib>
 #include <exception>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,10 +42,28 @@
 #include "tinyllm/common/device_buffer.h"
 #include "tinyllm/engine/ops_gpu.h"
 
+#if !TINYLLM_CUDA_EMULATED
+#include <cuda_profiler_api.h>
+#endif
+
 using namespace tinyllm;
 using namespace tinyllm::engine;
 
 namespace {
+
+void profiler_start() {
+#if !TINYLLM_CUDA_EMULATED
+    TINYLLM_CUDA_CHECK(cudaDeviceSynchronize());
+    TINYLLM_CUDA_CHECK(cudaProfilerStart());
+#endif
+}
+
+void profiler_stop() {
+#if !TINYLLM_CUDA_EMULATED
+    TINYLLM_CUDA_CHECK(cudaDeviceSynchronize());
+    TINYLLM_CUDA_CHECK(cudaProfilerStop());
+#endif
+}
 
 struct ModelRun {
     std::string weights, name;
@@ -46,8 +72,11 @@ struct ModelRun {
 };
 
 struct Args {
-    std::string out;
+    std::string out, profile;
     bool skip_linear = false;
+    std::vector<int> rows = {1, 2, 4, 8, 16, 32, 64, 128, 256};
+    std::vector<std::string> linear = {"naive", "warp"};
+    std::vector<GpuKernels> kernels = {GpuKernels::naive, GpuKernels::optimized};
     bench::MeasureConfig cfg;
     std::vector<ModelRun> models;
 };
@@ -55,6 +84,8 @@ struct Args {
 [[noreturn]] void usage(const std::string& why) {
     std::fprintf(stderr,
                  "error: %s\nuso: bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]\n"
+                 "       [--rows 1,2,4,...] [--linear naive,warp] [--kernels naive,optimized]"
+                 " [--profile prefill|decode]\n"
                  "       [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]"
                  " [--warmup N] [--runs N]] ...\n",
                  why.c_str());
@@ -70,6 +101,13 @@ int to_int(const std::string& k, const std::string& v, int min) {
     usage(k + " debe ser un entero >= " + std::to_string(min));
 }
 
+std::vector<std::string> split(const std::string& v) {
+    std::vector<std::string> parts;
+    std::stringstream ss(v);
+    for (std::string p; std::getline(ss, p, ',');) parts.push_back(p);
+    return parts;
+}
+
 Args parse(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -80,7 +118,24 @@ Args parse(int argc, char** argv) {
         bench::MeasureConfig& cfg = m ? m->cfg : a.cfg;
         if (k == "--out") a.out = v;
         else if (k == "--skip-linear") a.skip_linear = to_int(k, v, 0) != 0;
-        else if (k == "--warmup") cfg.warmup = to_int(k, v, 0);
+        else if (k == "--rows") {
+            a.rows.clear();
+            for (const auto& p : split(v)) a.rows.push_back(to_int(k, p, 1));
+        } else if (k == "--linear") {
+            a.linear = split(v);
+            for (const auto& p : a.linear)
+                if (p != "naive" && p != "warp") usage("--linear admite naive y warp");
+        } else if (k == "--kernels") {
+            a.kernels.clear();
+            for (const auto& p : split(v)) {
+                if (p == "naive") a.kernels.push_back(GpuKernels::naive);
+                else if (p == "optimized") a.kernels.push_back(GpuKernels::optimized);
+                else usage("--kernels admite naive y optimized");
+            }
+        } else if (k == "--profile") {
+            if (v != "prefill" && v != "decode") usage("--profile admite prefill o decode");
+            a.profile = v;
+        } else if (k == "--warmup") cfg.warmup = to_int(k, v, 0);
         else if (k == "--runs") cfg.runs = to_int(k, v, 1);
         else if (k == "--weights") a.models.push_back({v, "", 256, 128, 32, a.cfg});
         else if (!m && (k == "--name" || k == "--prefill" || k == "--decode-from" || k == "--decode")) {
@@ -97,14 +152,16 @@ Args parse(int argc, char** argv) {
     return a;
 }
 
+const char* kernels_name(GpuKernels k) { return k == GpuKernels::naive ? "GPU-naive" : "GPU-opt"; }
+
 void report(bench::CsvWriter& csv, const bench::Record& r) {
     csv.write(r);
-    std::printf("%-8s %-9s %-48s mediana %10.3f ms  [p25 %.3f, p75 %.3f]  %8.2f GFLOP/s\n", r.benchmark.c_str(),
+    std::printf("%-8s %-9s %-52s mediana %10.3f ms  [p25 %.3f, p75 %.3f]  %8.2f GFLOP/s\n", r.benchmark.c_str(),
                 r.impl.c_str(), r.config.c_str(), r.stats.median, r.stats.p25, r.stats.p75, r.gflops);
     std::fflush(stdout);
 }
 
-// ---- 1. La lineal naive aislada ------------------------------------------------------------------
+// ---- 1. La lineal aislada ------------------------------------------------------------------------
 
 void bench_linear(const Args& a, bench::CsvWriter& csv) {
     struct Shape { const char* what; int in, out; };
@@ -113,7 +170,7 @@ void bench_linear(const Args& a, bench::CsvWriter& csv) {
     std::mt19937 rng(0);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     for (const Shape& s : shapes) {
-        for (int rows : {1, 256}) {
+        for (int rows : a.rows) {
             std::vector<float> x(static_cast<std::size_t>(rows) * s.in), W(static_cast<std::size_t>(s.out) * s.in), b(s.out);
             for (auto* v : {&x, &W, &b})
                 for (auto& e : *v) e = dist(rng);
@@ -121,15 +178,23 @@ void bench_linear(const Args& a, bench::CsvWriter& csv) {
             dx.upload(x.data(), x.size());
             dW.upload(W.data(), W.size());
             db.upload(b.data(), b.size());
-            bench::Record r;
-            r.benchmark = "linear";
-            r.impl = "GPU-naive";
-            r.config = std::string(s.what) + ";rows=" + std::to_string(rows) + ";in=" + std::to_string(s.in) +
-                       ";out=" + std::to_string(s.out);
-            r.size = rows;
-            r.stats = bench::measure_gpu([&] { gpu::linear(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out); }, a.cfg);
-            r.gflops = bench::gflop_per_s(2.0 * rows * s.in * s.out, r.stats.median);
-            report(csv, r);
+            for (const std::string& version : a.linear) {
+                const bool naive = version == "naive";
+                bench::Record r;
+                r.benchmark = "linear";
+                r.impl = naive ? "GPU-naive" : "GPU-warp";
+                r.config = std::string(s.what) + ";rows=" + std::to_string(rows) + ";in=" + std::to_string(s.in) +
+                           ";out=" + std::to_string(s.out);
+                r.size = rows;
+                r.stats = bench::measure_gpu(
+                    [&] {
+                        if (naive) gpu::linear_naive(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out);
+                        else gpu::linear_warp(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out);
+                    },
+                    a.cfg);
+                r.gflops = bench::gflop_per_s(2.0 * rows * s.in * s.out, r.stats.median);
+                report(csv, r);
+            }
         }
     }
 }
@@ -141,34 +206,44 @@ double linear_flops_per_token(const ModelConfig& c) {
     return 2.0 * c.n_layers * (3 * d * d + d * d + 2 * 4 * d * d);
 }
 
-void bench_model(const ModelRun& m, bench::CsvWriter& csv) {
-    const ModelWeights w = ModelWeights::load(m.weights);
-    const ModelConfig& c = w.config();
-    const int prefill = std::min(m.prefill, c.max_seq_len);
-    const int decode_from = std::min(m.decode_from, c.max_seq_len - m.decode);
-    if (decode_from < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
+struct ModelInputs {
+    int prefill, decode_from;
+    std::vector<int> prompt;
+};
+
+ModelInputs model_inputs(const ModelRun& m, const ModelConfig& c) {
+    ModelInputs in;
+    in.prefill = std::min(m.prefill, c.max_seq_len);
+    in.decode_from = std::min(m.decode_from, c.max_seq_len - m.decode);
+    if (in.decode_from < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
     std::mt19937 rng(1);
     std::uniform_int_distribution<int> tok(0, c.vocab_size - 1);
-    std::vector<int> prompt(static_cast<std::size_t>(std::max(prefill, decode_from)));
-    for (auto& t : prompt) t = tok(rng);
+    in.prompt.resize(static_cast<std::size_t>(std::max(in.prefill, in.decode_from)));
+    for (auto& t : in.prompt) t = tok(rng);
+    return in;
+}
+
+void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, bench::CsvWriter& csv) {
+    const ModelConfig& c = w.config();
+    const ModelInputs in = model_inputs(m, c);
     const double per_token = linear_flops_per_token(c), logits = 2.0 * c.d_model * c.vocab_size;
 
-    GpuEngine engine(w);
+    GpuEngine engine(w, kernels);
     GpuKvCache cache(c);
     const std::string cfg = "model=" + m.name;
 
     bench::Record r;
     r.benchmark = "prefill";
-    r.impl = "GPU-naive";
-    r.config = cfg + ";tokens=" + std::to_string(prefill) + ";runs=" + std::to_string(m.cfg.runs);
-    r.size = prefill;
+    r.impl = kernels_name(kernels);
+    r.config = cfg + ";tokens=" + std::to_string(in.prefill) + ";runs=" + std::to_string(m.cfg.runs);
+    r.size = in.prefill;
     r.stats = bench::measure_gpu(
         [&] {
             cache.reset();
-            engine.prefill(prompt.data(), prefill, cache);
+            engine.prefill(in.prompt.data(), in.prefill, cache);
         },
         m.cfg);
-    r.gflops = bench::gflop_per_s(per_token * prefill + logits, r.stats.median);
+    r.gflops = bench::gflop_per_s(per_token * in.prefill + logits, r.stats.median);
     report(csv, r);
 
     // Decode: el prefill de decode_from tokens va antes de cada medición y queda fuera; se mide
@@ -179,7 +254,7 @@ void bench_model(const ModelRun& m, bench::CsvWriter& csv) {
     TINYLLM_CUDA_CHECK(cudaEventCreate(&stop));
     for (int i = 0; i < m.cfg.warmup + m.cfg.runs; ++i) {
         cache.reset();
-        int next = argmax(engine.prefill(prompt.data(), decode_from, cache), c.vocab_size);
+        int next = argmax(engine.prefill(in.prompt.data(), in.decode_from, cache), c.vocab_size);
         TINYLLM_CUDA_CHECK(cudaEventRecord(start));
         for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
         TINYLLM_CUDA_CHECK(cudaEventRecord(stop));
@@ -193,13 +268,38 @@ void bench_model(const ModelRun& m, bench::CsvWriter& csv) {
 
     bench::Record d;
     d.benchmark = "decode";
-    d.impl = "GPU-naive";
-    d.config = cfg + ";from=" + std::to_string(decode_from) + ";steps=" + std::to_string(m.decode) +
+    d.impl = kernels_name(kernels);
+    d.config = cfg + ";from=" + std::to_string(in.decode_from) + ";steps=" + std::to_string(m.decode) +
                ";runs=" + std::to_string(m.cfg.runs);
     d.size = 1;
     d.stats = bench::summarize(samples);
     d.gflops = bench::gflop_per_s(per_token + logits, d.stats.median);
     report(csv, d);
+}
+
+// Una corrida de calentamiento (sin perfilar) y una de la fase pedida entre cudaProfilerStart y
+// cudaProfilerStop. En el decode, el prefill previo queda fuera de la región perfilada.
+void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, const std::string& phase) {
+    const ModelConfig& c = w.config();
+    const ModelInputs in = model_inputs(m, c);
+    GpuEngine engine(w, kernels);
+    GpuKvCache cache(c);
+    for (int run = 0; run < 2; ++run) {
+        const bool profiled = run == 1;
+        cache.reset();
+        if (phase == "prefill") {
+            if (profiled) profiler_start();
+            engine.prefill(in.prompt.data(), in.prefill, cache);
+            if (profiled) profiler_stop();
+        } else {
+            int next = argmax(engine.prefill(in.prompt.data(), in.decode_from, cache), c.vocab_size);
+            if (profiled) profiler_start();
+            for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
+            if (profiled) profiler_stop();
+        }
+    }
+    std::printf("perfilado: %s, %s, %s (%d %s)\n", m.name.c_str(), kernels_name(kernels), phase.c_str(),
+                phase == "prefill" ? in.prefill : m.decode, phase == "prefill" ? "tokens" : "pasos");
 }
 
 }  // namespace
@@ -209,10 +309,20 @@ int main(int argc, char** argv) {
     try {
         if (!gpu::available()) throw std::runtime_error("no hay GPU disponible");
         if (TINYLLM_CUDA_EMULATED) std::fprintf(stderr, "aviso: GPU emulada; los tiempos no son mediciones\n");
+        if (!a.profile.empty()) {
+            for (const ModelRun& m : a.models) {
+                const ModelWeights w = ModelWeights::load(m.weights);
+                for (GpuKernels k : a.kernels) profile_model(m, w, k, a.profile);
+            }
+            return 0;
+        }
         bench::CsvWriter csv(a.out + "/engine_gpu.csv");
         bench::write_environment(a.out + "/engine_gpu.env.json");
         if (!a.skip_linear) bench_linear(a, csv);
-        for (const ModelRun& m : a.models) bench_model(m, csv);
+        for (const ModelRun& m : a.models) {
+            const ModelWeights w = ModelWeights::load(m.weights);
+            for (GpuKernels k : a.kernels) bench_model(m, w, k, csv);
+        }
         std::printf("\nresultados: %s\n", csv.path().c_str());
         return 0;
     } catch (const std::exception& e) {

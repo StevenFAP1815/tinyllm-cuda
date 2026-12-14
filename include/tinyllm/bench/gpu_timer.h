@@ -1,5 +1,6 @@
 #pragma once
-// Medición en GPU con eventos CUDA (exigido por el brief). Solo para archivos .cu.
+// Medición en GPU con eventos CUDA: miden en la propia GPU, sin incluir la latencia de
+// lanzamiento ni la sincronización del host. Solo para archivos .cu.
 //
 // Cada corrida: evento start -> fn() -> evento stop -> esperar a stop. El tiempo es el que
 // la GPU tarda entre ambos eventos, sin contar la espera del host.

@@ -3,7 +3,7 @@
 //
 // Criterio por elemento (el mismo que numpy.allclose):  |a - b| <= atol + rtol * |b|
 // donde b es la referencia. Además se informan el error absoluto y el relativo máximos,
-// que son los números que pide la sección 5 del brief.
+// porque el criterio sí/no por sí solo no dice cuánto margen queda.
 
 #include <cstddef>
 #include <string>

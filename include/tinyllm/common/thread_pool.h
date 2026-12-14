@@ -1,7 +1,7 @@
 #pragma once
 // Pool de hilos fijo con parallel_for: la base del motor CPU-mt y del BPE multihilo.
 //
-// Diseño (patrones de la primera mitad del curso):
+// Diseño:
 //   - Los trabajadores se crean una vez y esperan en una variable de condición: sin espera activa.
 //   - parallel_for divide [begin, end) en bloques contiguos, uno por hilo (reparto estático:
 //     los bucles del motor tienen trabajo uniforme por iteración). El hilo que llama también

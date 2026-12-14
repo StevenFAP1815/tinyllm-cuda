@@ -1,0 +1,59 @@
+#pragma once
+// Operaciones del transformer en CPU, una función por operación (ADR-021).
+//
+// Cada una es la referencia de un kernel de la etapa 4: reciben punteros crudos a matrices fila
+// por fila (row-major) y no reservan memoria salvo la atención (un búfer de puntuaciones), así
+// que el kernel tendrá la misma firma. `rows` es el número de posiciones: N en prefill, 1 en
+// decode. Las definiciones siguen reference/model.py:
+//   - LayerNorm con varianza sesgada (divide entre d) y eps de la configuración.
+//   - Lineal: y = x · Wᵀ + b, con W de forma [out, in] como nn.Linear.
+//   - GELU exacta: 0,5 · x · (1 + erf(x / √2)).
+//   - Convolución causal depthwise: y[t][c] = b[c] + Σ_j w[c][j] · x[t − (width−1) + j][c].
+//   - Atención causal con escala 1/√head_dim y ventana opcional.
+// Todo se acumula en float, como en la GPU. Argumentos fuera de rango: std::invalid_argument.
+
+#include <cstddef>
+
+namespace tinyllm::engine::cpu {
+
+// x[i] = tok_emb[tokens[i]] + pos_emb[first_pos + i], para i en [0, n). x: [n, d].
+void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size,
+           const float* pos_emb, int max_positions, int d, float* x);
+
+// y = LayerNorm(x) · w + b por filas. x, y: [rows, d] (pueden ser el mismo búfer).
+void layernorm(const float* x, const float* w, const float* b, float* y, int rows, int d, float eps);
+
+// y = x · Wᵀ + bias. x: [rows, in], W: [out, in], bias: [out] o nullptr, y: [rows, out].
+// y no puede solapar a x. Los logits son linear(x, tok_emb, nullptr, ..., d, vocab_size).
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out);
+
+// GELU exacta sobre n valores, en el sitio.
+void gelu(float* x, std::size_t n);
+
+// Conexión residual: x += y sobre n valores.
+void add(float* x, const float* y, std::size_t n);
+
+// Convolución causal depthwise sobre las filas [0, rows) de x: [rows, d]; w: [d, width], b: [d].
+// history: las width − 1 filas anteriores a la fila 0, de la más antigua a la más reciente
+// ([width − 1, d]); nullptr equivale a ceros (inicio de la secuencia). y: [rows, d], sin solapar x.
+void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y,
+                   int rows, int d, int width);
+
+// Atención multicabeza. La consulta i está en la posición first_query_pos + i; la clave j, en la
+// posición j. Una consulta en p ve las claves j <= p y, si window > 0, solo las que cumplen
+// p − j < window. Q, K, V y out guardan las cabezas una tras otra en cada fila
+// (cabeza h = columnas h·head_dim .. +head_dim) y cada uno tiene su paso entre filas (stride),
+// para leer directamente la salida de qkv (paso 3·d) o una caché (paso d).
+// Requiere first_query_pos + n_queries <= n_keys. out no puede solapar q, k ni v.
+struct AttentionShape {
+    int n_queries;
+    int n_keys;
+    int first_query_pos;
+    int n_heads;
+    int head_dim;
+    int window;  // 0 = causal completa
+};
+void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
+               float* out, int out_stride, const AttentionShape& shape);
+
+}  // namespace tinyllm::engine::cpu

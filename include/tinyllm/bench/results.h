@@ -4,7 +4,7 @@
 //   <nombre>.csv       una fila por medición (formato fijo, fácil de leer con pandas)
 //   <nombre>.env.json  el entorno de la corrida: CPU, GPU, versiones de CUDA y del binario
 //
-// El brief exige informar el entorno de cada tabla; separarlo del CSV mantiene las filas limpias.
+// Cada tabla necesita su entorno para poder reproducirse; separarlo del CSV mantiene las filas limpias.
 
 #include <fstream>
 #include <string>

@@ -1,5 +1,5 @@
 #pragma once
-// Hiperparámetros del transformer solo-decoder (sección 2 del brief).
+// Hiperparámetros del transformer solo-decoder (reference/model.py).
 //
 // Cada capa:  h = X + CausalConv1d(LN(X));  h = h + Attn(LN(h));  X = h + MLP(LN(h))
 // Entrada: embedding de token + embedding de posición aprendido.
@@ -37,7 +37,7 @@ struct ModelConfig {
 
     std::string to_string() const;
 
-    // Configuración entrenada del brief (~5 M de parámetros).
+    // Configuración del modelo entrenado (~5 M de parámetros).
     static ModelConfig trained();
     // Configuraciones de escala para medir rendimiento (pesos aleatorios).
     static ModelConfig scale(int d_model, int n_layers, int max_seq_len, int window = 0);

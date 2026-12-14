@@ -424,3 +424,55 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **El decode del modelo grande deja de mejorar con 8 hilos (0,85× frente a 4)** y queda en 33 ms/token: leer 617 MB de pesos por token a ese ritmo son ~18,5 GB/s, del orden del ancho de banda de memoria de la laptop. A partir de 4 hilos el decode está limitado por memoria, no por cálculo: más hilos solo compiten por el mismo bus.
   - **Sin explicar:** el prefill del modelo completo escala bastante menos que su lineal aislada (2 hilos: 1,15–1,20× frente a ~2×), aunque la lineal es la mayor parte del cálculo. Con estas mediciones (tiempo total por forward) no se puede saber qué parte del forward no escala.
 - **Qué probar después:** medir el tiempo por operación dentro del forward (lineales, atención y el resto) con 1, 2 y 4 hilos, para encontrar la parte del prefill que no escala.
+
+## EXP-016: Motor GPU-naive contra PyTorch y su línea base
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.2 · Colab, Tesla T4 (ADR-016). Resultados en `MyDrive/tinyllm/results/raw/20261214-215323/` (`ops_gpu/`, `engine_gpu/`, `engine_gpu_bench/`).
+- **Pregunta y lo que esperaba:** ¿el motor GPU completo da los mismos logits y el mismo greedy que PyTorch, y cuánto tarda la versión naive? Predicciones escritas antes de medir (notebook 09):
+  1. errores contra PyTorch del mismo orden que la CPU en EXP-011 (peor 1,05e-5);
+  2. decode del modelo entrenado en **0,5–1 ms/token**, limitado por el costo de lanzar ~80 kernels;
+  3. decode del modelo de 154 M en **5–20 ms/token** (leer ~0,6 GB de pesos a 230 GB/s ya cuesta 2,7 ms);
+  4. lineal naive con 256 filas a **100–500 GFLOP/s**, muy por debajo del pico de 8,1 TFLOP/s.
+- **Qué cambié:** el modelo (las 5 exportaciones) y, en el bench, la forma de la lineal (las del modelo entrenado y del de 154 M, con 1 fila como en el decode y 256 como en el prefill).
+- **Cómo lo medí:**
+  - Validación: `tinyllm_generate --device gpu` contra `reference.json`, con el criterio de la CPU (1e-3 absoluto; margen top-2 si el greedy difiere).
+  - Motor contra CPU: `test_engine_gpu`, con memcheck e initcheck de compute-sanitizer.
+  - Bench: `bench_engine_gpu` con eventos CUDA, 3 corridas de calentamiento y mediana de 10. La lineal mide solo el kernel; el prefill y el decode van de punta a punta (subir los ids, los kernels y bajar los logits).
+- **Resultado:**
+  - **Kernels de la 4.1 en la misma sesión:** el peor caso usa el 6,8 % de su cota. `update_conv_history` y `store_kv` dan exactamente lo mismo que la CPU. compute-sanitizer da 0 errores con sus 4 herramientas.
+  - **Motor contra CPU** (6 casos, prefill y decode hasta llenar el contexto): peor error 7,2e-7. memcheck e initcheck sobre el motor: 0 errores.
+  - **Contra PyTorch:** 25/25 logits dentro de 1e-3 y 25/25 greedy idénticos (50 de 50 tokens). Peor error absoluto 8,6e-6 y relativo 2,2e-6. La demo, desde "En un lugar de la Mancha", genera 60 tokens a 2,43 ms/token.
+
+  | Lineal naive (in → out) | 1 fila | ns por elemento de la entrada | 256 filas | GFLOP/s (256 filas) |
+  | --- | --- | --- | --- | --- |
+  | qkv 256 → 768 | 0,052 ms | 203 | 1,70 ms | 59,3 |
+  | fc1 256 → 1024 | 0,053 ms | 206 | 2,23 ms | 60,1 |
+  | fc2 1024 → 256 | 0,193 ms | 189 | 2,40 ms | 56,0 |
+  | qkv 1024 → 3072 | 0,196 ms | 191 | 30,4 ms | 53,0 |
+  | fc2 4096 → 1024 | 0,766 ms | 187 | 35,3 ms | 60,8 |
+
+  | De punta a punta | GPU-naive | GFLOP/s | CPU-seq en EXP-012 (otra sesión) | × orientativo |
+  | --- | --- | --- | --- | --- |
+  | `trained`, prefill de 256 | 43,7 ms (0,17 ms/token) | 55,3 | 520 ms | 11,9 |
+  | `trained`, decode tras 128 | 2,63 ms/token | 3,8 | 5,11 ms/token | 1,9 |
+  | `scale_1024x12_c2048`, prefill de 64 | 341 ms (5,3 ms/token) | 56,7 | 4,32 s | 12,7 |
+  | `scale_1024x12_c2048`, decode tras 128 | 17,8 ms/token | 17,1 | 85,4 ms/token | 4,8 |
+
+  La columna × compara sesiones distintas de Colab: es una referencia. La tabla oficial CPU contra GPU se mide en una sola sesión (7.1).
+- **Conclusión:**
+  - **Predicción 1 cumplida:** la GPU está tan cerca de PyTorch como la CPU (8,6e-6 frente a 1,05e-5). Sumar en otro orden y usar FMA no se nota a la escala de 1e-3.
+  - **Predicción 2 fallida, y el motivo es el hallazgo principal:**
+    - Con 1 fila, la lineal naive tarda **~190–205 ns por cada elemento de la entrada, sea cual sea la salida**: el tiempo depende de `in`, no de cuánto trabajo hay.
+    - Cada hilo recorre su producto punto en serie, y con una fila solo hay `out` hilos. En fc2 de d = 256 son 256 hilos, un solo bloque para las 40 SM de la T4. No hay hilos suficientes para ocultar la latencia de cada lectura de memoria.
+    - Las lineales explican ~2,15 de los 2,63 ms del decode (fc2 solo, el 44 %). El costo de lanzar los ~80 kernels es como mucho el medio milisegundo restante.
+  - **Predicción 3 cumplida en el número (17,8 ms), pero no por la razón que suponía:**
+    - El decode del modelo de 154 M lee los pesos a 34 GB/s, el 15 % de lo medido en EXP-001.
+    - No lo limita el ancho de banda sino la misma latencia: con la regla de ~190 ns por elemento, sus lineales suman ~16,4 ms.
+  - **Predicción 4 fallida:**
+    - Con 256 filas la lineal se queda en **53–61 GFLOP/s en todas las formas** (0,75 % del pico), con W de 0,75 MB a 16 MB.
+    - Que no dependa del tamaño de W sugiere que no la limita la DRAM, sino las transacciones: cada carga de un warp pide 32 sectores de W distintos para usar 4 bytes de cada uno.
+    - Es una hipótesis; ncu la confirma o la descarta en la 4.3.
+    - El prefill entero es esa lineal: ~41 de los 43,7 ms.
+- **Qué probar después (4.3):**
+  - ncu sobre la lineal naive (sectores por petición, eficiencia de carga, ocupación) como línea base.
+  - Para 1 fila (decode): más hilos por salida, por ejemplo un warp por salida con lectura coalescente de W y reducción con shuffles. Ataca la latencia, que es lo que hoy domina.
+  - Para 256 filas (prefill): tiling en memoria compartida, para que cada W leída sirva a muchas filas.

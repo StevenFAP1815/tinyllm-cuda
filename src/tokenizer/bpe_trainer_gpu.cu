@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "tinyllm/common/cuda_compat.h"
+#include "tinyllm/common/device_buffer.h"
 
 namespace tinyllm::tokenizer {
 
@@ -33,26 +34,6 @@ constexpr unsigned int kFullMask = 0xffffffffu;
 constexpr unsigned int kMaxCountBlocks = 1024;  // conteo: bucle grid-stride
 constexpr unsigned int kMaxArgmaxBlocks = 256;  // reducción: ~6 bloques por SM en la T4 (40 SM)
 constexpr unsigned int kArgmaxItemsPerThread = 16;
-
-// --- Memoria de la GPU con RAII: se libera aunque algo falle a mitad de camino. ------------------
-template <typename T>
-class DeviceBuffer {
-public:
-    explicit DeviceBuffer(std::size_t n) : n_(n) {
-        if (n_ > 0) TINYLLM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ptr_), n_ * sizeof(T)));
-    }
-    ~DeviceBuffer() {
-        if (ptr_) cudaFree(ptr_);
-    }
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    T* get() const { return ptr_; }
-    std::size_t bytes() const { return n_ * sizeof(T); }
-
-private:
-    T* ptr_ = nullptr;
-    std::size_t n_ = 0;
-};
 
 // --- Clave del mejor par ---------------------------------------------------------------------------
 // Conteo en los 32 bits altos y (0xFFFFFFFF - índice) en los bajos: el máximo de la clave es el

@@ -476,3 +476,97 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - ncu sobre la lineal naive (sectores por petición, eficiencia de carga, ocupación) como línea base.
   - Para 1 fila (decode): más hilos por salida, por ejemplo un warp por salida con lectura coalescente de W y reducción con shuffles. Ataca la latencia, que es lo que hoy domina.
   - Para 256 filas (prefill): tiling en memoria compartida, para que cada W leída sirva a muchas filas.
+
+## EXP-017: Qué limita a la lineal naive y cuánto pesa cada kernel (ncu)
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.3a · Colab, Tesla T4, ncu 2025.3.1 (ADR-027). Resultados en `MyDrive/tinyllm/results/raw/20261214-234436/ncu/`.
+- **Pregunta y lo que esperaba:** ¿los contadores de hardware confirman las hipótesis de EXP-016? Escrito antes de medir:
+  - naive con 1 fila: SM activos muy poco tiempo, muchos warps esperando memoria, DRAM por debajo del 5 % de su pico;
+  - naive con 256 filas: ~32 sectores por pedido y ~12,5 % de bytes útiles, lecturas servidas por L1/L2;
+  - warp por salida: ~4 sectores por pedido, ~100 % de bytes útiles y más SM activos con 1 fila.
+- **Qué cambié:** la versión de la lineal (naive, warp por salida), las filas (1 y 256) y la forma. Para los tiempos por kernel: el modelo, la fase y los kernels (naive u optimizados).
+- **Cómo lo medí:** ncu sobre `bench_engine_gpu --warmup 0 --runs 1` (una ejecución de cada lineal, con la caché vacía, que es el valor por defecto de ncu), con `--clock-control none`. Para los tiempos por kernel, `bench_engine_gpu --profile` y `ncu --profile-from-start off` con solo la duración.
+- **Resultado:**
+
+  | Lineal | Filas | Versión | µs | SM activo % | Sectores/pedido | B útiles/sector % | DRAM % pico | L2 aciertos % |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | fc2 1024 → 256 | 1 | naive | 193 | 2,5 | 16,5 | 12,5 | 3,5 | 58 |
+  | fc2 1024 → 256 | 1 | warp | 7,0 | 68 | 3,95 | 99,7 | 58 | 15 |
+  | qkv 1024 → 3072 | 1 | naive | 195 | 30 | 16,5 | 12,5 | 42 | 50 |
+  | qkv 1024 → 3072 | 1 | warp | 56 | ~100 | 3,95 | 99,7 | 98 | 2,2 |
+  | qkv 256 → 768 | 256 | naive | 1710 | 96 | 16,5 | 12,5 | 0,4 | 99,9 |
+  | qkv 256 → 768 | 256 | warp | 242 | ~100 | 3,82 | 98,7 | 3,9 | 99,4 |
+  | qkv 1024 → 3072 | 256 | naive | 27 000 | ~100 | 16,5 | 12,5 | 39 | 81 |
+  | qkv 1024 → 3072 | 256 | warp | 12 000 | 99 | 3,95 | 99,7 | 97 | 1,7 |
+
+  Las 20 combinaciones (5 formas × 2 filas × 2 versiones) están en `linear_metrics.csv`. «SM activo» pasa del 100 % en dos casos por cómo ncu promedia los ciclos; se lee como «todos».
+
+  | Tiempo por kernel (% de la suma de kernels) | Lineal | Atención | LayerNorm | Resto |
+  | --- | --- | --- | --- | --- |
+  | `trained`, prefill de 256, naive → opt | 94 % → 66 % | 5 % → 30 % | 0,3 % → 1,9 % | < 2 % |
+  | `trained`, decode, naive → opt | 84 % → 18 % | 10 % → 55 % | 2,5 % → 13 % | ~14 % |
+  | 154 M, prefill de 64, naive → opt | 99,5 % → 97,5 % | 0,4 % → 1,8 % | < 0,3 % | < 0,5 % |
+  | 154 M, decode, naive → opt | 95 % → 57 % | 2,9 % → 26 % | 1,1 % → 9,5 % | ~7 % |
+  | 154 M, prefill de 1024, naive → opt | 96 % → 88 % | 4,1 % → 12 % | < 0,1 % | < 0,2 % |
+
+- **Conclusión:**
+  - **Coalescencia, confirmada con números exactos:**
+    - La naive pide 16,5 sectores por pedido y usa el 12,5 % de cada sector. 16,5 es el promedio de sus dos lecturas por vuelta: W, 32 sectores (un hilo por fila), y x, 1 sector (todo el warp lee la misma dirección).
+    - El warp por salida pide 3,8–4 sectores por pedido y usa el 99 %.
+  - **Decode naive: latencia sin ocultar, confirmada.**
+    - fc2 de d = 256 tiene a un SM promedio activo el 2,5 % del tiempo: 1 bloque para 40 SM.
+    - La DRAM al 3,5 % de su pico sí cumple la predicción en esa forma, pero no en qkv de d = 1024 (42 %), que lanza 12 bloques.
+  - **Una métrica mal elegida.** La de esperas por memoria («warps esperando por instrucción emitida») sale más alta en el warp por salida (20–67) que en la naive (2–3), al revés de lo previsto. No mide qué fracción del tiempo espera un warp, sino cuántos warps esperan cada vez que uno emite. Con más warps en vuelo el número crece, y eso es justamente ocultar la latencia. La hipótesis estaba bien; la métrica no servía para comprobarla.
+  - **Hallazgo nuevo: con muchas filas y W grande, el warp por salida queda limitado por la DRAM.**
+    - qkv de d = 1024 con 256 filas lee 3,7 GB de la DRAM (295 veces los 12,6 MB de W) al 97 % del pico, con un 1,7 % de aciertos en L2.
+    - Los warps vecinos recorren todas las salidas de una fila de x antes de pasar a la siguiente. Así W entera (más grande que los 4 MB de L2) vuelve a leerse desde la DRAM para cada fila.
+    - Con d = 256, W cabe en L2 (99 % de aciertos) y la misma lineal llega a 432 GFLOP/s.
+    - Es lo que arreglan los mosaicos de la 4.3b: que cada trozo de W leído sirva a muchas filas.
+  - **Qué pesa ahora:**
+    - En el prefill, la lineal sigue mandando (66–98 %): la 4.3b es el paso correcto.
+    - En el decode del modelo entrenado, la lineal bajó al 18 % y la **atención pasó al 55 %**. En el de 154 M, al 26 %. La atención del decode lanza un bloque por cabeza (4 o 16 bloques para 40 SM): el mismo problema de paralelismo que tenía la lineal. La 4.3c tiene motivo.
+    - Con cautela: estas proporciones vienen de mediciones con la caché vacía, que inflan sobre todo a la atención (lee la caché K/V). La suma de kernels de un paso (1,23 ms) supera al bench (0,68 ms) (P-013).
+- **Qué probar después:**
+  - Repetir los tiempos por kernel con `--cache-control none` (ya en el notebook), en la corrida de la 4.3b.
+  - 4.3b: mosaicos para el prefill, con el objetivo de bajar la DRAM leída por la lineal de d = 1024 cerca del tamaño de W.
+  - 4.3c: atención del decode con más bloques, repartiendo las claves.
+## EXP-018: La lineal con un warp por salida
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.3a · Colab, Tesla T4 (ADR-016). Resultados en `MyDrive/tinyllm/results/raw/20261214-234436/` (`engine_gpu_bench/`, `ops_gpu/`, `engine_gpu/`).
+- **Pregunta y lo que esperaba:** ¿cuánto acelera el warp por salida (ADR-026), en la lineal sola y en el motor? Predicciones escritas antes de medir (notebook 09, sección 5):
+  1. fc2 de d = 256 con 1 fila, de 193 µs a **6–15 µs**;
+  2. decode del entrenado, de 2,63 a **0,6–0,9 ms/token**, ya dominado por los demás kernels y por lanzarlos;
+  3. decode del 154 M, de 17,8 a **3,5–6 ms/token** (piso: ~0,6 GB a 230 GB/s, 2,6 ms);
+  4. con 256 filas, más rápido que la naive pero lejos del pico.
+- **Qué cambié:** la versión de la lineal y de 1 a 256 filas, y el motor naive frente al optimizado, en la misma sesión.
+- **Cómo lo medí:**
+  - `bench_engine_gpu`: eventos CUDA, mediana de 10 tras 3 de calentamiento.
+  - Corrección: las pruebas de la lineal con las 3 versiones contra la CPU, el motor en los dos modos contra la CPU, la validación contra PyTorch de las 5 exportaciones y compute-sanitizer.
+- **Resultado:**
+
+  | Lineal (in → out) | 1 fila: naive → warp | × | 16 filas × | 256 filas: naive → warp | × | GFLOP/s warp (256) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | qkv 256 → 768 | 53,3 → 7,5 µs | 7,1 | 6,5 | 1,71 → 0,233 ms | 7,4 | 432 |
+  | fc1 256 → 1024 | 53,4 → 8,1 µs | 6,6 | 6,8 | 2,23 → 0,299 ms | 7,4 | 449 |
+  | fc2 1024 → 256 | 194,6 → 8,2 µs | 23,8 | 9,4 | 2,40 → 0,224 ms | 10,7 | 600 |
+  | qkv 1024 → 3072 | 198,7 → 53,5 µs | 3,7 | 2,3 | 28,2 → 12,0 ms | 2,4 | 135 |
+  | fc2 4096 → 1024 | 765 → 69,6 µs | 11,0 | 2,7 | 35,5 → 15,9 ms | 2,2 | 135 |
+
+  | De punta a punta | GPU-naive | GPU-opt | × | CPU-seq EXP-012 (otra sesión) |
+  | --- | --- | --- | --- | --- |
+  | `trained`, prefill de 256 | 43,8 ms | 9,82 ms | 4,5 | 520 ms |
+  | `trained`, decode tras 128 | 2,63 ms/token | 0,676 ms/token | 3,9 | 5,11 ms/token |
+  | 154 M, prefill de 64 | 339 ms | 138 ms | 2,5 | 4,32 s |
+  | 154 M, decode tras 128 | 17,6 ms/token | 3,84 ms/token | 4,6 | 85,4 ms/token |
+
+  - **Corrección:**
+    - Las 27 comparaciones de la lineal con la CPU usan como mucho el 3,8 % de su cota.
+    - El motor contra la CPU, en los dos modos: peor error 7,2e-7.
+    - Contra PyTorch: 25/25 logits dentro de 1e-3 y 25/25 greedy idénticos (peor error 7,6e-6).
+    - compute-sanitizer: 0 errores.
+- **Conclusión:**
+  - **Las predicciones 1, 2 y 3 se cumplen:** 8,2 µs, 0,68 ms/token y 3,84 ms/token, dentro de los rangos escritos.
+    - La lineal de 1 fila de d = 1024 lee W a **235–241 GB/s**, al techo del ancho de banda medido (EXP-001, 230 GB/s). La Ley de Little ya no es el límite: es el bus. En esa forma no queda nada por ganar en la lineal; el decode del 154 M lee sus pesos a 158 GB/s de media, y el resto del tiempo es la atención y los demás kernels (EXP-017).
+    - En el modelo entrenado, la lineal de 1 fila (8 µs) ya no limita el decode: la atención y el costo de lanzar ~80 kernels sí.
+  - **Predicción 4, cumplida:** con 256 filas el warp gana en todas las formas (2,2–10,7×). Con d = 256 llega a 430–600 GFLOP/s, porque W cabe en L2. Con d = 1024 se queda en 135, limitado por releer W desde la DRAM (EXP-017).
+  - **Umbral:** el warp por salida gana a la naive con cualquier número de filas, así que `gpu::linear` lo usa siempre. Cuándo pasar a los mosaicos lo decide la 4.3b con el mismo barrido.
+  - **Frente a la CPU** (sesiones distintas, solo orientativo): el decode del entrenado pasó de 1,9× a 7,6× la CPU-seq, y el del 154 M de 4,8× a 22×.
+- **Qué probar después:** 4.3b, mosaicos en memoria compartida para el prefill (la lineal es el 66–98 % de sus kernels), y 4.3c, la atención del decode.

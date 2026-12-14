@@ -198,6 +198,34 @@ __global__ void linear_kernel(const float* x, const float* W, const float* bias,
     }
 }
 
+// --- Caché: historia de la convolución y K/V ---------------------------------------------------
+// Historia: un hilo por columna c recorre las filas r = 0 .. past − 1 en orden, como el bucle de
+// la CPU. La fila r se lee de la posición rows + r > r de [history; x], así que un hilo nunca lee
+// algo que él mismo ya sobrescribió, y ningún otro hilo toca su columna: sin carreras y sin
+// barreras. Hilos vecinos leen y escriben columnas vecinas (coalescente).
+__global__ void update_conv_history_kernel(float* history, const float* x, int rows, int d, int past) {
+    const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c < d) {
+        for (int r = 0; r < past; ++r) {
+            const int s = rows + r;
+            const float v = s < past ? history[static_cast<std::size_t>(s) * d + c] : x[static_cast<std::size_t>(s - past) * d + c];
+            history[static_cast<std::size_t>(r) * d + c] = v;
+        }
+    }
+}
+
+// K y V: un hilo por (fila, columna) de K; el mismo hilo copia la columna de V. qkv tiene paso 3d.
+__global__ void store_kv_kernel(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d) {
+        const std::size_t i = idx / d, c = idx % d;
+        const float* row = qkv + i * 3 * d;
+        const std::size_t dst = (static_cast<std::size_t>(first_pos) + i) * d + c;
+        k_cache[dst] = row[d + c];
+        v_cache[dst] = row[2 * d + c];
+    }
+}
+
 // --- Atención: un bloque por (consulta, cabeza) ---------------------------------------------------
 // blockIdx.x = i · n_heads + h. `scores` (memoria compartida dinámica) guarda una puntuación por
 // clave visible: la clave j va en scores[j − first_key].
@@ -302,6 +330,23 @@ void causal_conv1d(const float* x, const float* history, const float* w, const f
     TINYLLM_LAUNCH(causal_conv1d_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, history, w, b,
                    y, rows, d, width);
     check_launch("causal_conv1d");
+}
+
+void update_conv_history(float* history, const float* x, int rows, int d, int width, cudaStream_t stream) {
+    require(rows >= 1 && d > 0 && width > 0, "update_conv_history", "dimensiones inválidas");
+    if (width == 1) return;  // sin historia
+    TINYLLM_LAUNCH(update_conv_history_kernel, dim3(blocks_for(static_cast<std::size_t>(d), kBlock)), dim3(kBlock), 0,
+                   stream, history, x, rows, d, width - 1);
+    check_launch("update_conv_history");
+}
+
+void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos, cudaStream_t stream) {
+    require(rows >= 0 && d > 0 && first_pos >= 0, "store_kv", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(store_kv_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, qkv, rows, d, k_cache,
+                   v_cache, first_pos);
+    check_launch("store_kv");
 }
 
 void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,

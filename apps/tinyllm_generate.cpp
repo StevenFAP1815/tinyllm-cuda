@@ -1,8 +1,9 @@
-// Genera con el motor en CPU: valida contra PyTorch y sirve de demo.
+// Genera con el motor en CPU o en GPU: valida contra PyTorch y sirve de demo.
 //
 //   tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens 50]
 //   tinyllm_generate --weights W.bin --tokenizer T.bpe --text "En un lugar" [--tokens 50]
 //   --threads N reparte las lineales y la atención entre N hilos (CPU-mt); el resultado no cambia.
+//   --device gpu usa GpuEngine (4.2); la salida tiene el mismo formato (por defecto, cpu).
 //
 // Modo validación (--prompts): un prompt por línea, ids separados por espacios. Para cada uno
 // escribe en --out cuatro líneas:
@@ -17,6 +18,7 @@
 
 #include "tinyllm/common/stopwatch.h"
 #include "tinyllm/engine/engine.h"
+#include "tinyllm/engine/engine_gpu.h"
 #include "tinyllm/engine/weights.h"
 #include "tinyllm/tokenizer/tokenizer.h"
 
@@ -36,14 +38,15 @@ namespace {
 
 struct Args {
     std::string weights, prompts, out, tokenizer, text;
+    std::string device = "cpu";
     int tokens = 50;
     int threads = 1;  // 1 = CPU-seq; más = CPU-mt (mismo resultado, ADR-023)
 };
 
 [[noreturn]] void usage(const char* why) {
     std::fprintf(stderr,
-                 "error: %s\nuso: tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens N] [--threads N]\n"
-                 "     tinyllm_generate --weights W.bin --tokenizer T.bpe --text \"...\" [--tokens N] [--threads N]\n",
+                 "error: %s\nuso: tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens N] [--threads N] [--device cpu|gpu]\n"
+                 "     tinyllm_generate --weights W.bin --tokenizer T.bpe --text \"...\" [--tokens N] [--threads N] [--device cpu|gpu]\n",
                  why);
     std::exit(2);
 }
@@ -59,6 +62,10 @@ Args parse(int argc, char** argv) {
         else if (k == "--out") a.out = v;
         else if (k == "--tokenizer") a.tokenizer = v;
         else if (k == "--text") a.text = v;
+        else if (k == "--device") {
+            if (v != "cpu" && v != "gpu") usage("--device debe ser cpu o gpu");
+            a.device = v;
+        }
         else if (k == "--tokens") {
             try {
                 a.tokens = std::stoi(v);
@@ -80,6 +87,7 @@ Args parse(int argc, char** argv) {
     if (validation == demo) usage("usar --prompts (validación) o --text (demo), uno de los dos");
     if (validation && a.out.empty()) usage("--prompts necesita --out");
     if (demo && a.tokenizer.empty()) usage("--text necesita --tokenizer");
+    if (a.device == "gpu" && a.threads > 1) usage("--threads solo vale con --device cpu");
     return a;
 }
 
@@ -106,9 +114,12 @@ struct Generation {
     double prefill_ms = 0, decode_ms_per_token = 0;
 };
 
-Generation generate(CpuEngine& engine, const std::vector<int>& prompt, int n_new) {
+// Engine: CpuEngine o GpuEngine (misma interfaz). Con GpuEngine los tiempos incluyen la copia de
+// los logits al host, que espera a la GPU: el reloj del host mide el trabajo terminado.
+template <typename Engine>
+Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new) {
     const ModelConfig& c = engine.config();
-    KvCache cache(c);
+    typename Engine::Cache cache(c);
     Generation g;
     Stopwatch sw;
     const float* logits = engine.prefill(prompt.data(), static_cast<int>(prompt.size()), cache);
@@ -123,7 +134,8 @@ Generation generate(CpuEngine& engine, const std::vector<int>& prompt, int n_new
     return g;
 }
 
-int run_validation(const Args& a, CpuEngine& engine) {
+template <typename Engine>
+int run_validation(const Args& a, Engine& engine) {
     const auto prompts = read_prompts(a.prompts);
     std::FILE* out = std::fopen(a.out.c_str(), "w");
     if (!out) throw std::runtime_error("no se pudo escribir " + a.out);
@@ -142,7 +154,8 @@ int run_validation(const Args& a, CpuEngine& engine) {
     return 0;
 }
 
-int run_demo(const Args& a, CpuEngine& engine) {
+template <typename Engine>
+int run_demo(const Args& a, Engine& engine) {
     const auto tok = tokenizer::Tokenizer::load(a.tokenizer);
     if (tok.vocab_size() != static_cast<std::size_t>(engine.config().vocab_size)) {
         throw std::runtime_error("el tokenizer tiene " + std::to_string(tok.vocab_size()) + " tokens y el modelo " +
@@ -164,6 +177,10 @@ int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
     try {
         const ModelWeights weights = ModelWeights::load(a.weights);
+        if (a.device == "gpu") {
+            GpuEngine engine(weights);
+            return a.prompts.empty() ? run_demo(a, engine) : run_validation(a, engine);
+        }
         ThreadPool pool(static_cast<std::size_t>(a.threads));
         CpuEngine engine(weights, a.threads > 1 ? &pool : nullptr);
         return a.prompts.empty() ? run_demo(a, engine) : run_validation(a, engine);

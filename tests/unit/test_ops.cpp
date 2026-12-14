@@ -301,6 +301,52 @@ TEST(OpsConv, StepWithHistoryMatchesFullSequence) {
     EXPECT_EQ(with_zeros, full);
 }
 
+TEST(OpsConvHistory, KeepsTheLastRowsOfHistoryPlusInput) {
+    // Historia [h0, h1, h2] y entrada de 1, 2, 3 y 5 filas: queda la cola de [h0, h1, h2, x...].
+    const int d = 4, width = 4, past = width - 1;
+    for (int rows : {1, 2, 3, 5}) {
+        std::vector<float> history(past * d), x(rows * d), all;
+        for (int i = 0; i < past * d; ++i) history[i] = 100.0f + i;
+        for (int i = 0; i < rows * d; ++i) x[i] = 200.0f + i;
+        all = history;
+        all.insert(all.end(), x.begin(), x.end());
+        ops::update_conv_history(history.data(), x.data(), rows, d, width);
+        const std::vector<float> want(all.end() - past * d, all.end());
+        EXPECT_EQ(history, want) << "rows = " << rows;
+    }
+}
+
+TEST(OpsConvHistory, DecodeStepsReproduceTheFullConvolution) {
+    // Prefill de 2 filas y luego decode fila por fila, actualizando la historia como el motor:
+    // cada salida debe coincidir con la convolución de la secuencia completa.
+    const int rows = 9, d = 6, width = 4;
+    const auto x = random_vector(rows * d, 31), w = random_vector(d * width, 32), b = random_vector(d, 33);
+    std::vector<float> full(x.size()), history((width - 1) * d, 0.0f), got(x.size());
+    ops::causal_conv1d(x.data(), nullptr, w.data(), b.data(), full.data(), rows, d, width);
+    ops::causal_conv1d(x.data(), history.data(), w.data(), b.data(), got.data(), 2, d, width);
+    ops::update_conv_history(history.data(), x.data(), 2, d, width);
+    for (int t = 2; t < rows; ++t) {
+        ops::causal_conv1d(x.data() + t * d, history.data(), w.data(), b.data(), got.data() + t * d, 1, d, width);
+        ops::update_conv_history(history.data(), x.data() + t * d, 1, d, width);
+    }
+    EXPECT_EQ(got, full);
+}
+
+TEST(OpsStoreKv, CopiesKeyAndValueColumnsToTheirPositions) {
+    const int rows = 3, d = 4, capacity = 8, first = 2;
+    std::vector<float> qkv(rows * 3 * d);
+    for (std::size_t i = 0; i < qkv.size(); ++i) qkv[i] = static_cast<float>(i);
+    std::vector<float> k(capacity * d, -1.0f), v(capacity * d, -1.0f);
+    ops::store_kv(qkv.data(), rows, d, k.data(), v.data(), first);
+    for (int p = 0; p < capacity; ++p)
+        for (int c = 0; c < d; ++c) {
+            const bool written = p >= first && p < first + rows;
+            const int i = p - first;
+            EXPECT_EQ(k[p * d + c], written ? qkv[i * 3 * d + d + c] : -1.0f) << "k, p = " << p;
+            EXPECT_EQ(v[p * d + c], written ? qkv[i * 3 * d + 2 * d + c] : -1.0f) << "v, p = " << p;
+        }
+}
+
 // ---- Atención -------------------------------------------------------------------------------
 
 TEST(OpsAttention, MatchesDoubleReferenceCausalAndWindowed) {

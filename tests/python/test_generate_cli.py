@@ -100,6 +100,19 @@ class GenerateCli(unittest.TestCase):
         self.assertEqual(self.run_app("--weights", self.weights).returncode, 2)
         self.assertEqual(self.run_app("--weights", self.weights, "--text", "hola").returncode, 2)
 
+    def test_gpu_device_matches_cpu(self):
+        # El motor GPU (emulado si no hay GPU) con el mismo formato; logits dentro de 1e-3 de la CPU.
+        cpu, gpu = self.validate(), self.validate("--device", "gpu")
+        self.assertEqual([e["n"] for e in gpu], [e["n"] for e in cpu])
+        for c, g in zip(cpu, gpu):
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(c["logits"], g["logits"])), 1e-3)
+            # Modelo diminuto y aleatorio, sin casi empates: el greedy debe coincidir.
+            self.assertEqual(g["greedy"], c["greedy"])
+        self.assertEqual(self.run_app("--weights", self.weights, "--prompts", self.prompts, "--out",
+                                      self.tmp / "o.txt", "--device", "tpu").returncode, 2)
+        self.assertEqual(self.run_app("--weights", self.weights, "--prompts", self.prompts, "--out",
+                                      self.tmp / "o.txt", "--device", "gpu", "--threads", "2").returncode, 2)
+
     def test_demo_mode(self):
         tok = self.tmp / "t.bpe"  # 4 fusiones: vocabulario 256 + 4 = V
         tok.write_text("tinyllm-bpe 1\nmerges 4\n97 98\n256 99\n32 97\n100 101\n")

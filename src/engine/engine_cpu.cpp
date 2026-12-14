@@ -101,7 +101,7 @@ std::vector<int> CpuEngine::continue_greedy(KvCache& cache, const float* logits,
 const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
     namespace ops = cpu;
     const ModelConfig& c = config_;
-    const int d = c.d_model, pos = cache.pos(), past = c.conv_width - 1;
+    const int d = c.d_model, pos = cache.pos();
     const std::size_t nd = rows_of(n, d);
     float *x = x_.data(), *normed = normed_.data(), *tmp = tmp_.data();
     float *qkv = qkv_.data(), *attn = attn_.data(), *hidden = hidden_.data();
@@ -115,24 +115,13 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
         ops::layernorm(x, w.ln1_w, w.ln1_b, normed, n, d, c.layernorm_eps);
         float* history = cache.conv_history(l);
         ops::causal_conv1d(normed, history, w.conv_w, w.conv_b, tmp, n, d, c.conv_width);
-        // Nueva historia: las últimas `past` filas de [historia, normed]. La fila r sale de la
-        // posición n + r de esa concatenación; se recorre hacia adelante porque n + r > r y
-        // nunca se lee una fila ya sobrescrita.
-        for (int r = 0; r < past; ++r) {
-            const int s = n + r;
-            const float* src = s < past ? history + rows_of(s, d) : normed + rows_of(s - past, d);
-            std::memmove(history + rows_of(r, d), src, sizeof(float) * d);
-        }
+        ops::update_conv_history(history, normed, n, d, c.conv_width);  // la usa el próximo token
         ops::add(x, tmp, nd);
 
         // h = h + Attn(LN2(h)): K y V nuevos a la caché, la atención lee todo el prefijo.
         ops::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
         ops::linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d, pool_);
-        for (int i = 0; i < n; ++i) {
-            const float* row = qkv + rows_of(i, 3 * d);
-            std::memcpy(cache.k(l) + rows_of(pos + i, d), row + d, sizeof(float) * d);
-            std::memcpy(cache.v(l) + rows_of(pos + i, d), row + 2 * d, sizeof(float) * d);
-        }
+        ops::store_kv(qkv, n, d, cache.k(l), cache.v(l), pos);
         ops::attention(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d,
                        {n, pos + n, pos, c.n_heads, c.head_dim, c.window}, pool_);
         ops::linear(attn, w.proj_w, w.proj_b, tmp, n, d, d, pool_);

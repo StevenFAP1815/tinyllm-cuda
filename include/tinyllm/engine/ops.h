@@ -51,6 +51,18 @@ void add(float* x, const float* y, std::size_t n);
 void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y,
                    int rows, int d, int width);
 
+// Nueva historia de la convolución tras procesar `rows` filas: las últimas width − 1 filas de la
+// concatenación [history; x], de la más antigua a la más reciente. history: [width − 1, d], se
+// sobrescribe; x: [rows, d] (la salida de LN1 de esas filas). rows >= 1.
+// La fila r sale de la posición rows + r de la concatenación; como rows + r > r, recorrer r hacia
+// adelante nunca lee una fila ya sobrescrita (por eso la GPU usa un hilo por columna).
+void update_conv_history(float* history, const float* x, int rows, int d, int width);
+
+// Copia K y V de `rows` posiciones nuevas a la caché. qkv: [rows, 3d] (q, k, v en cada fila, la
+// salida de la lineal qkv); k_cache, v_cache: [capacidad, d]. La fila i va a la posición
+// first_pos + i.
+void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos);
+
 // Atención multicabeza. La consulta i está en la posición first_query_pos + i; la clave j, en la
 // posición j. Una consulta en p ve las claves j <= p y, si window > 0, solo las que cumplen
 // p − j < window. Q, K, V y out guardan las cabezas una tras otra en cada fila

@@ -45,6 +45,13 @@ void add(float* x, const float* y, std::size_t n, cudaStream_t stream = nullptr)
 void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y, int rows, int d,
                    int width, cudaStream_t stream = nullptr);
 
+// Nueva historia de la convolución (las últimas width − 1 filas de [history; x]); rows >= 1.
+void update_conv_history(float* history, const float* x, int rows, int d, int width, cudaStream_t stream = nullptr);
+
+// K y V de `rows` filas de qkv ([rows, 3d]) a las posiciones first_pos .. de la caché ([cap, d]).
+void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos,
+              cudaStream_t stream = nullptr);
+
 // Atención multicabeza causal, con ventana opcional. Las puntuaciones de cada consulta viven en
 // memoria compartida: las claves visibles por consulta (n_keys, o window si es menor) caben si son
 // a lo sumo kMaxAttentionKeys; si no, std::invalid_argument (la 4.3 quita ese límite).

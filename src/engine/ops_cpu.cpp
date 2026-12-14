@@ -166,6 +166,26 @@ void causal_conv1d(const float* x, const float* history, const float* w, const f
     }
 }
 
+void update_conv_history(float* history, const float* x, int rows, int d, int width) {
+    require(rows >= 1 && d > 0 && width > 0, "update_conv_history", "dimensiones inválidas");
+    const int past = width - 1;
+    for (int r = 0; r < past; ++r) {
+        const int s = rows + r;  // posición en [history; x]
+        const float* src = s < past ? history + static_cast<std::size_t>(s) * d : x + static_cast<std::size_t>(s - past) * d;
+        std::copy(src, src + d, history + static_cast<std::size_t>(r) * d);  // src va después de r: no se pisa
+    }
+}
+
+void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos) {
+    require(rows >= 0 && d > 0 && first_pos >= 0, "store_kv", "dimensiones inválidas");
+    for (int i = 0; i < rows; ++i) {
+        const float* row = qkv + static_cast<std::size_t>(i) * 3 * d;
+        const std::size_t dst = static_cast<std::size_t>(first_pos + i) * d;
+        std::copy(row + d, row + 2 * d, k_cache + dst);
+        std::copy(row + 2 * d, row + 3 * d, v_cache + dst);
+    }
+}
+
 namespace {
 
 // Una consulta i y una cabeza h. scores: búfer de al menos n_keys floats, propio del hilo.

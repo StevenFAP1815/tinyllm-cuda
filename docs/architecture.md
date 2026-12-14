@@ -80,7 +80,7 @@ flowchart TB
         RS[CSV + entorno JSON]
     end
     TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq y CPU-mt · encode/decode · .bpe]
-    ENG[tinyllm_engine<br/>pesos · operaciones CPU · GPU *pendiente*]
+    ENG[tinyllm_engine<br/>pesos · operaciones · motor CPU · GPU *pendiente*]
     SMP[sampling *pendiente*]
     SRV[server *pendiente*]
     bench --> common
@@ -103,7 +103,7 @@ flowchart TB
 | `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode` | Hecho (0.1, 1.2, 1.3) |
 | `tests/unit` | una prueba por componente | Creciendo |
 | `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
-| `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones en CPU (`ops.h`, [ADR-021](design-decisions.md#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride)); prefill, decode y caché KV | En curso (3.2) |
+| `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones en CPU (`ops.h`, [ADR-021](design-decisions.md#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride)); `KvCache` y `CpuEngine` con prefill, decode y greedy ([ADR-022](design-decisions.md#adr-022-caché-kv-por-secuencia-fuera-del-motor)) | En curso (3.3) |
 | `src/sampling`, `src/server` | muestreo y servidor | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |
@@ -182,6 +182,25 @@ flowchart LR
 `decode` concatena los bytes de cada id. En streaming, `Utf8StreamDecoder` solo entrega
 caracteres UTF-8 completos.
 
+### Generación en el motor (prefill y decode)
+
+```mermaid
+flowchart LR
+    P[prompt: N ids] --> PF[prefill<br/>N filas a la vez]
+    PF -->|K, V e historia de la conv<br/>de las N posiciones| C[(KvCache<br/>de la secuencia)]
+    PF --> L[logits de la<br/>última posición]
+    L --> A[argmax]
+    A -->|token| D[decode_step<br/>1 fila]
+    C --> D
+    D -->|K, V en pos;<br/>historia desplazada| C
+    D --> L
+```
+
+Cada capa hace, sobre las filas nuevas: LN1 → convolución con la historia de la caché → residual;
+LN2 → `qkv` → K y V a la caché → atención sobre todas las posiciones guardadas → `proj` → residual;
+LN3 → `fc1` → GELU → `fc2` → residual. Al final, LN y logits solo de la última fila
+([ADR-022](design-decisions.md#adr-022-caché-kv-por-secuencia-fuera-del-motor)).
+
 ## 5. Modos de compilación
 
 | Modo | Comando | Kernels `.cu` | Uso |
@@ -222,4 +241,9 @@ logits = `x · tok_embᵀ`.
 tensor y `layer_weights(layout, base, l)` los punteros de una capa sobre cualquier copia del
 búfer (en la etapa 4, la de la GPU). Detalle en [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada).
 
-*(Se completa en las etapas 3, 4 y 6: caché KV por petición y por lote.)*
+**Caché KV (3.3).** Una `KvCache` por secuencia: por capa, K y V `[max_seq_len, d_model]` (fila =
+posición, cabezas una tras otra) y la historia de la convolución `[conv_width − 1, d_model]`.
+Ocupa 2 × capas × contexto × d × 4 B: 3,1 MB en el modelo entrenado y 201 MB en el de 154 M
+([ADR-022](design-decisions.md#adr-022-caché-kv-por-secuencia-fuera-del-motor)).
+
+*(Se completa en las etapas 4 y 6: la caché en la GPU y por lote.)*

@@ -27,6 +27,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [019](#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia) | Emulación de CUDA con la cabecera provista y una capa fina propia | Aceptado | 2.1b |
 | [020](#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada) | Pesos del motor en un único búfer con disposición calculada | Aceptado | 3.1 |
 | [021](#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride) | Operaciones del motor como funciones sobre punteros con stride | Aceptado | 3.2 |
+| [022](#adr-022-caché-kv-por-secuencia-fuera-del-motor) | Caché KV por secuencia, fuera del motor | Aceptado | 3.3 |
 
 ---
 
@@ -346,3 +347,21 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Pruebas contra una referencia en double con atol 1e-5 y rtol 1e-4: el error de sumar K productos en float crece como √K · ε, unos 8e-6 relativos con K = 4096. Las propiedades (causalidad, ventana, un paso igual al cálculo completo) cubren lo que una referencia escrita por la misma persona podría compartir mal; siete mutaciones típicas (varianza sin sesgo, filtro invertido, ventana corrida en uno, sin escala, GELU con tanh, W traspuesta, consulta que no se ve a sí misma) hacen fallar las pruebas.
   - La comparación con PyTorch es de punta a punta en la 3.4 (`reference.json`).
   - La 3.5 reparte entre hilos los bucles externos (filas y cabezas), que son independientes.
+
+## ADR-022: Caché KV por secuencia, fuera del motor
+
+- **Fecha:** 13 dic 2026 · **Estado:** Aceptado
+- **Contexto:** para generar, el motor procesa el prompt una vez (prefill) y después un token por paso (decode). Sin caché, cada paso recalcularía K y V de todo el prefijo. La convolución causal también mira atrás: el decode necesita las últimas `conv_width − 1` salidas de LN1. En la etapa 6 un mismo motor atenderá muchas peticiones a la vez.
+- **Decisión:**
+  - `KvCache` guarda el estado de una secuencia: por capa, K y V `[max_seq_len, d_model]` (fila = posición, cabezas una tras otra en la fila), la historia de la convolución `[conv_width − 1, d_model]` y la posición actual.
+  - `CpuEngine` no guarda estado de ninguna secuencia: recibe la caché en cada llamada. Sus búferes de trabajo se reservan una vez para el contexto máximo, así que el prefill y el decode no reservan memoria.
+  - Un solo `forward(tokens, n, caché)` procesa n tokens nuevos desde `caché.pos()`: el prefill lo llama con el prompt y el decode con un token. Solo se calculan los logits de la última posición.
+  - `generate_greedy` sigue a `reference/model.py`: argmax con el primer índice ante un empate y parada cuando la caché se llena (como máximo `max_seq_len − N + 1` tokens).
+- **Alternativas:**
+  - La disposición de PyTorch, `[cabeza][posición][head_dim]`: cada cabeza contigua, pero escribir un token obliga a repartir Q, K y V por cabeza. Con `[posición][d]` guardar un token es copiar d floats y la atención de la 3.2 lo lee con paso d. Se revisa en la etapa 4 si las lecturas en la GPU lo piden.
+  - Guardar la caché dentro del motor: más simple para una sola petición, pero obliga a un motor por petición y duplica los búferes de trabajo.
+  - Calcular los logits de todas las posiciones en el prefill: N × V × d multiplicaciones que nadie usa.
+- **Consecuencias:**
+  - Memoria por secuencia, 2 × capas × contexto × d × 4 B: 3,1 MB en el modelo entrenado y 201 MB en el de 12 capas, d 1024 y contexto 2048 (un lote de 8 ocupa 1,6 GB).
+  - Pruebas: el motor coincide con un forward completo sin caché (atención sobre la salida de `qkv`) y partir el prompt en cualquier punto da los mismos logits y la misma caché. Nueve mutaciones típicas (no actualizar la historia, K en otra posición, no guardar V, posición desde 0 en el decode, logits de la primera fila, empates al último, no parar en el contexto, no avanzar la caché, convolución sin historia) hacen fallar las pruebas.
+  - Un `CpuEngine` no se usa desde dos hilos a la vez; el servidor tendrá un hilo dueño del motor.

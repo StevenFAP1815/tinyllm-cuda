@@ -7,8 +7,8 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > Proyecto final académico. Estado: **Etapa 3** (motor en CPU): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
-> motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); cargador de pesos y
-> operaciones del motor en CPU.
+> motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
+> caché KV (prefill, decode y greedy).
 
 ## Requisitos
 

@@ -35,6 +35,10 @@ cmake --build build-cuda -j
 ./run_all_tests.sh
 ```
 
+Una vez por copia del repositorio, `git config core.hooksPath .githooks` activa un hook de
+pre-commit: si el commit toca algún `.cu`, comprueba que ningún kernel retorne antes de una barrera
+de bloque (`tests/python/test_cuda_barriers.py`).
+
 Opciones de CMake:
 
 | Opción | Valor por defecto | Efecto |

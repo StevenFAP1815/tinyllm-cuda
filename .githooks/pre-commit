@@ -1,0 +1,30 @@
+#!/bin/sh
+# Antes de cada commit: si cambia algún .cu, revisa que ningún kernel retorne antes de una barrera
+# de bloque (tests/python/test_cuda_barriers.py, ADR-019). Tarda milisegundos y evita que un kernel
+# que se bloquearía en la emulación llegue a un commit.
+#
+# Se activa una vez por copia del repositorio:  git config core.hooksPath .githooks
+# Para saltarlo en un caso puntual:             git commit --no-verify
+#
+# Revisa los .cu del directorio de trabajo (no solo lo preparado): basta para el uso normal.
+
+# Solo comandos internos de sh y git: en Windows el PATH del hook puede no incluir grep.
+has_cu=0
+for file in $(git diff --cached --name-only --diff-filter=ACM); do
+    case "$file" in
+        *.cu) has_cu=1 ;;
+    esac
+done
+[ "$has_cu" -eq 1 ] || exit 0
+
+PYTHON=$(command -v python3 || command -v python || command -v py)
+if [ -z "$PYTHON" ]; then
+    echo "pre-commit: no hay Python; se omite la revisión de barreras" >&2
+    exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)/tests/python" || exit 1
+if ! "$PYTHON" -m unittest -q test_cuda_barriers; then
+    echo "pre-commit: un kernel retorna antes de una barrera de bloque (ver arriba)." >&2
+    exit 1
+fi

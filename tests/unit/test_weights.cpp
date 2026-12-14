@@ -72,8 +72,13 @@ struct WeightsFile {
 
 class Weights : public ::testing::Test {
 protected:
+    // Una carpeta por prueba: CTest corre cada prueba en su propio proceso y, con -j, en paralelo.
+    // Con una carpeta común, el TearDown de una prueba borraba el archivo que otra estaba leyendo
+    // (P-012).
     void SetUp() override {
-        dir_ = fs::temp_directory_path() / "tinyllm_test_weights";
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        dir_ = fs::temp_directory_path() /
+               (std::string("tinyllm_test_weights_") + info->test_suite_name() + "_" + info->name());
         fs::create_directories(dir_);
         path_ = (dir_ / "weights.bin").string();
     }

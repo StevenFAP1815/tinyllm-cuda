@@ -29,6 +29,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [021](#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride) | Operaciones del motor como funciones sobre punteros con stride | Aceptado | 3.2 |
 | [022](#adr-022-caché-kv-por-secuencia-fuera-del-motor) | Caché KV por secuencia, fuera del motor | Aceptado | 3.3 |
 | [023](#adr-023-cpu-seq-con-bloques-en-registros-y-cpu-mt-por-salidas-idénticos-bit-a-bit) | CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit | Aceptado | 3.5 |
+| [024](#adr-024-kernels-naive-y-tolerancia-gpu-frente-a-cpu-por-elemento) | Kernels naive y tolerancia GPU frente a CPU por elemento | Aceptado | 4.1 |
 
 ---
 
@@ -217,7 +218,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-015: BPE multihilo: histogramas locales y fusión con prefijo
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** la 1.4 pide paralelizar el entrenamiento del BPE en CPU con el `ThreadPool` (sin espera activa) y obtener **exactamente** las mismas fusiones que CPU-seq (ADR-013), para cualquier número de hilos. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
+- **Contexto:** el entrenamiento del BPE en CPU se reparte entre los hilos del `ThreadPool` (sin espera activa), y debe dar **exactamente** las mismas fusiones que CPU-seq (ADR-013) con cualquier número de hilos: así CPU-seq sirve de oráculo y las tres versiones son comparables en tiempo. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
 - **Decisión:**
   - **Conteo map-reduce:** cada hilo cuenta su tramo de posiciones en su propio histograma `V×V` y anota las celdas que tocó; no hay atómicas ni bloqueos. La reducción suma solo las celdas tocadas (unas 40 000 por iteración, no V² = 1 M) y elige el mejor par con la regla de desempate de siempre.
   - **Fusión en dos pasadas:** cada hilo cuenta cuántos tokens produce su tramo, un prefijo exclusivo (secuencial, T valores) da el desplazamiento de cada tramo, y cada hilo escribe el suyo en un búfer nuevo. Es el mismo esquema *contar → scan → escribir* de la compactación en GPU (1.5).
@@ -251,7 +252,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-017: BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** la 1.5 pide entrenar el BPE en la GPU con **exactamente** las mismas fusiones que CPU (ADR-013), sin CUB ni Thrust. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
+- **Contexto:** el BPE se entrena también en la GPU, con **exactamente** las mismas fusiones que en CPU (ADR-013) para que las tres versiones sean comparables, y sin CUB ni Thrust: los kernels de conteo, reducción y compactación son propios y se pueden medir y explicar uno por uno. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
 - **Decisión:** la secuencia vive en la GPU toda la vida del entrenamiento (`uint32`, dos búferes que se alternan); por iteración, cinco kernels de 256 hilos por bloque:
   - **Conteo:** `cudaMemset` de la tabla `V×V` (4 MiB) y un hilo por par adyacente con `atomicAdd` en memoria global (bucle *grid-stride*).
   - **Mejor par:** reducción del máximo sobre la tabla con la clave `(conteo << 32) | (0xFFFFFFFF − índice)`: su máximo es el par de mayor conteo y, a igual conteo, el de menor `a·V + b`, así que la regla de desempate no necesita un segundo paso. Warp con `__shfl_down_sync`, bloque con memoria compartida y un `atomicMax` de 64 bits por bloque. Al host bajan 8 bytes.
@@ -384,3 +385,24 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Las pruebas exigen igualdad exacta (tiling frente a la referencia en formas con bordes; 2, 3 y 4 hilos frente a 1 en la lineal, la atención y el motor completo), no una tolerancia. Cuatro mutaciones (suma en otro orden, una salida o una fila sin calcular, un par de la atención saltado) las hacen fallar; cruzar consulta y cabeza en el reparto no, porque recorre los mismos pares en otro orden (mutante equivalente).
   - `bench_engine_cpu` mide la referencia, CPU-seq y CPU-mt en la misma sesión, para separar el efecto del tiling del de los hilos (EXP-012).
   - El orden de las sumas de la CPU sigue siendo el más simple (k creciente): es la referencia natural de los kernels de la etapa 4.
+
+## ADR-024: Kernels naive y tolerancia GPU frente a CPU por elemento
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** la etapa 4 lleva a la GPU cada operación de `ops.h`. La primera versión de cada kernel es la base con la que se miden las optimizaciones de la 4.3 (GPU-naive en la tabla del informe), así que debe ser correcta y directa. La GPU no puede reproducir bit a bit a la CPU: las reducciones en paralelo suman en otro orden, y nvcc fusiona `acc += a * b` en una FMA (un solo redondeo), que g++ no usa en modo ISO (ADR-023). Hace falta una tolerancia, y una global fija (atol/rtol) es arbitraria: demasiado laxa para una suma elemento a elemento y demasiado estricta cuando los términos de un producto punto se cancelan.
+- **Decisión:**
+  - `tinyllm::engine::gpu` (`ops_gpu.h`, `ops_gpu.cu`): las mismas firmas que `cpu::` sobre punteros de la GPU, más un `cudaStream_t`; cada función valida en el host como la de CPU, lanza y vuelve sin esperar. El motor GPU de la 4.2 llama a las mismas funciones en el mismo orden.
+  - Reparto: un hilo por elemento en `embed`, `add`, `gelu` y la convolución (acceso coalescente); un bloque de 256 hilos por fila en LayerNorm, con reducción en árbol en memoria compartida y dos pasadas como en la CPU; un hilo por salida en `linear`; un bloque de 128 hilos por par (consulta, cabeza) en la atención, con las puntuaciones de las claves visibles en memoria compartida dinámica (hasta 8192 claves, 32 KB) y las tres fases de la CPU.
+  - Funciones matemáticas de precisión completa (`expf`, `erff`, `1.0f / sqrtf`), no las intrínsecas rápidas, para no sumar otra diferencia a la del orden. FMA activada (lo normal en nvcc).
+  - Tolerancia por elemento: |GPU − CPU| ≤ c · √k · ε · magnitud (`rounding_bound` y `compare_with_bounds` en `compare.h`), con ε = 2⁻²³, c = 8, k el largo de la reducción y la magnitud el tamaño de lo que se sumó: Σ|x·w| + |b| en la lineal y la convolución; |w|·(|x̂| + media(|x|)·inv_std) + |b| en LayerNorm; Σ p·|v|·(1 + 2·S) en la atención, con k = head_dim + claves visibles y S la mayor Σ|q·k|·escala; (|x| + |y|) en GELU; cota 0 (igualdad exacta) en `embed` y `add`, que hacen una sola suma en los dos lados.
+- **Alternativas:**
+  - Una tolerancia global (por ejemplo 1e-4): sin justificación por operación; con cancelación, una rtol relativa al resultado rechaza errores de redondeo normales (la prueba de LayerNorm con media 1000 da un error relativo de 1 % frente al resultado y usa menos del 1 % de su cota).
+  - Forzar en la GPU el orden de suma de la CPU y desactivar la FMA (`--fmad=false`) para volver a la igualdad bit a bit: kernels artificiales, más lentos que lo que se mide en la 4.3, y la 4.3 lo rompería igual.
+  - `linear` con un warp por salida (lectura coalescente de W y reducción con shuffles): ya es una optimización. El hilo por salida lee W con paso `in` entre hilos vecinos (no coalescente) a propósito: es la línea base que el tiling de la 4.3 debe mejorar, y ncu lo mostrará.
+  - Atención con un hilo por par (consulta, cabeza): en el decode serían 4–16 hilos para toda la GPU. Con la matriz de puntuaciones en memoria global: 268 MB por capa con contexto 2048 y 16 cabezas.
+- **Consecuencias:**
+  - `test_ops_gpu`: 17 pruebas (14 en la emulación; las 3 de tamaño real, con d = 1024, K = 4096 y contexto 2048, solo en la T4). Cada una imprime su margen error/cota, que el notebook 09 reúne. En la emulación (mismo orden que la CPU para la lineal y sin FMA) los errores son 0 o casi; las reducciones en árbol de LayerNorm y la atención usan menos del 3 % de la cota.
+  - La cota no tapa errores de significado: 13 mutantes típicos (posición del embedding, filtro invertido, historia ignorada, reducción sin el último paso, varianza con d − 1, W traspuesta, última salida sin calcular, ventana corrida en uno, consulta que no se ve a sí misma, softmax sin normalizar, sin escala, GELU con tanh, asignar en vez de sumar) hacen fallar las pruebas (`scripts/mutation`, objetivo `ops_gpu`).
+  - `DeviceBuffer` pasa a `include/tinyllm/common/device_buffer.h` (se puede mover, con `upload`/`download`): lo usan el BPE en GPU, las pruebas y el motor GPU.
+  - Límite de la atención naive: 8192 claves visibles por consulta (std::invalid_argument por encima); el modelo más grande usa 2048. La atención fusionada de la 4.3 no guarda todas las puntuaciones.
+  - Un token fuera del vocabulario no se valida en la GPU (habría que copiar los tokens al host): `embed` escribe una fila de NaN en lugar de leer fuera del arreglo, y el motor valida los tokens antes de subirlos.

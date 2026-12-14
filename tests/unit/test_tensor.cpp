@@ -74,4 +74,47 @@ TEST(Compare, NanIsAlwaysAMismatch) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float a[] = {nan};
     EXPECT_FALSE(tinyllm::compare(a, a, 1).ok);
+    const float bound[] = {1.0f};
+    EXPECT_FALSE(tinyllm::compare_with_bounds(a, a, bound, 1).ok);
+}
+
+TEST(CompareWithBounds, EachElementHasItsOwnBound) {
+    const float expected[] = {1.0f, 2.0f, 3.0f};
+    const float actual[] = {1.0f, 2.1f, 3.5f};
+    const float bounds[] = {0.0f, 0.2f, 0.25f};  // exacto, dentro (0,1 de 0,2), fuera (0,5 > 0,25)
+    const auto r = tinyllm::compare_with_bounds(actual, expected, bounds, 3);
+    EXPECT_FALSE(r.ok);
+    EXPECT_EQ(r.mismatches, 1u);
+    EXPECT_EQ(r.worst_index, 2u);
+    EXPECT_TRUE(r.bounded);
+    EXPECT_NEAR(r.max_bound_ratio, 2.0, 1e-5);
+}
+
+TEST(CompareWithBounds, ZeroBoundRequiresExactEquality) {
+    const float expected[] = {1.0f};
+    const float off_by_one_ulp[] = {std::nextafter(1.0f, 2.0f)};
+    const float zero[] = {0.0f};
+    EXPECT_TRUE(tinyllm::compare_with_bounds(expected, expected, zero, 1).ok);
+    const auto r = tinyllm::compare_with_bounds(off_by_one_ulp, expected, zero, 1);
+    EXPECT_FALSE(r.ok);
+    EXPECT_TRUE(std::isinf(r.max_bound_ratio));
+}
+
+// El caso que motiva la cota por elemento: 100 − 99,99 suma términos de tamaño ~100 y da ~0,01.
+// Un error de redondeo de los sumandos (≈ 1e-5) es enorme frente a 0,01 (rtol lo rechaza), pero
+// pequeño frente a la magnitud de lo que se sumó (la cota lo acepta).
+TEST(CompareWithBounds, CancellationIsJudgedByTermMagnitude) {
+    const float expected[] = {0.01f};
+    const float actual[] = {0.01f + 4e-6f};
+    EXPECT_FALSE(tinyllm::compare(actual, expected, 1, {1e-7f, 1e-4f}).ok);
+    const float bounds[] = {static_cast<float>(tinyllm::rounding_bound(2, 200.0))};
+    EXPECT_TRUE(tinyllm::compare_with_bounds(actual, expected, bounds, 1).ok);
+}
+
+TEST(CompareWithBounds, RoundingBoundGrowsWithSquareRootOfTerms) {
+    const double one = tinyllm::rounding_bound(1, 1.0);
+    EXPECT_DOUBLE_EQ(one, tinyllm::kRoundingSafety * tinyllm::kFloatEpsilon);
+    EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(0, 1.0), one);  // k < 1 cuenta como 1
+    EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(256, 1.0), 16.0 * one);
+    EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(256, 3.0), 48.0 * one);
 }

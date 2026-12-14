@@ -1,0 +1,334 @@
+// Operaciones del transformer en GPU, versión naive (4.1, ADR-024).
+//
+// Cada kernel es el gemelo de una función de ops_cpu.cpp. El reparto del trabajo:
+//
+//   embed, add, gelu, causal_conv1d   un hilo por elemento de la salida. Cada salida es
+//                                     independiente y hilos vecinos tocan direcciones vecinas:
+//                                     el acceso es coalescente (un warp, una transacción).
+//   layernorm                         un bloque por fila. La media y la varianza son sumas sobre
+//                                     toda la fila: cada hilo suma una parte y el bloque combina
+//                                     las partes en memoria compartida (reducción en árbol).
+//                                     Con un hilo por fila, el decode (1 fila) usaría 1 hilo.
+//   linear                            un hilo por salida (fila, o) con su producto punto completo.
+//                                     W es [out, in]: hilos vecinos (o, o + 1) leen W a `in`
+//                                     floats de distancia, así que el acceso a W NO es
+//                                     coalescente. Es a propósito: es la línea base que la 4.3
+//                                     mejora con tiling en memoria compartida.
+//   attention                         un bloque por par (consulta, cabeza), con las tres fases de
+//                                     la CPU: puntuaciones (los hilos se reparten las claves),
+//                                     softmax (reducciones del máximo y de la suma) y suma
+//                                     ponderada de V (los hilos se reparten las columnas). Las
+//                                     puntuaciones viven en memoria compartida: la matriz N × N
+//                                     no se guarda en memoria global.
+//
+// Diferencias numéricas con la CPU (por eso las pruebas usan la cota de ADR-024, no igualdad):
+// las reducciones suman en otro orden, y nvcc fusiona `acc += a * b` en una FMA (un solo
+// redondeo), que g++ en x86-64 genérico no usa. Las funciones matemáticas son las de precisión
+// completa (expf, erff), no las intrínsecas rápidas (__expf), para no sumar otra diferencia.
+//
+// Reglas de cuda_compat.h: lanzar con TINYLLM_LAUNCH y ningún `return` antes de un __syncthreads
+// (los kernels con barreras usan guardas `if`).
+
+// La biblioteca estándar va antes que ops_gpu.h: en modo emulado, cuda_compat.h define macros
+// (__shared__, __device__, ...) que no deben alcanzar a otras cabeceras (ADR-019).
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+#include "tinyllm/common/cuda_compat.h"
+#include "tinyllm/engine/ops_gpu.h"
+
+namespace tinyllm::engine::gpu {
+
+namespace {
+
+// Hilos por bloque. 256 (8 warps) es un punto de partida habitual: bloques bastante grandes para
+// esconder la latencia de memoria y bastante pequeños para que quepan varios por SM. Las
+// reducciones en árbol necesitan una potencia de 2.
+constexpr unsigned int kBlock = 256;
+// Atención: 128 hilos (4 warps). Al menos head_dim (64) para que la fase 3 sea una sola vuelta,
+// y no más, porque en decode cada bloque recorre pocas claves.
+constexpr unsigned int kAttentionBlock = 128;
+
+void require(bool ok, const char* op, const std::string& what) {
+    if (!ok) throw std::invalid_argument(std::string(op) + " (GPU): " + what);
+}
+
+// Los errores de configuración (por ejemplo, demasiados hilos) aparecen al lanzar; los de
+// ejecución, al sincronizar. Aquí se revisan los primeros sin esperar a la GPU.
+void check_launch(const char* op) {
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(op) + " (GPU): " + cuda_compat::error_string(err));
+    }
+}
+
+unsigned int blocks_for(std::size_t n, unsigned int block) {
+    return static_cast<unsigned int>((n + block - 1) / block);
+}
+
+// --- Reducciones de bloque ------------------------------------------------------------------------
+// Todos los hilos del bloque llaman con su valor parcial y reciben el total. `buffer` es memoria
+// compartida de blockDim.x floats (potencia de 2). En cada paso la mitad de los hilos activos
+// suma el valor de su pareja: log₂(blockDim) pasos. La barrera final evita que un hilo vuelva a
+// escribir en `buffer` (en la siguiente reducción) antes de que todos hayan leído el resultado.
+
+__device__ float block_reduce_sum(float value, float* buffer) {
+    buffer[threadIdx.x] = value;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) buffer[threadIdx.x] += buffer[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float total = buffer[0];
+    __syncthreads();
+    return total;
+}
+
+__device__ float block_reduce_max(float value, float* buffer) {
+    buffer[threadIdx.x] = value;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) buffer[threadIdx.x] = fmaxf(buffer[threadIdx.x], buffer[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    const float result = buffer[0];
+    __syncthreads();
+    return result;
+}
+
+// --- Kernels elemento a elemento ------------------------------------------------------------------
+
+__global__ void embed_kernel(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size,
+                             const float* pos_emb, int d, float* x) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(n) * d) {
+        const int i = static_cast<int>(idx / d);
+        const int c = static_cast<int>(idx % d);
+        const int t = tokens[i];
+        if (t >= 0 && t < vocab_size) {
+            x[idx] = tok_emb[static_cast<std::size_t>(t) * d + c] + pos_emb[static_cast<std::size_t>(first_pos + i) * d + c];
+        } else {
+            x[idx] = NAN;  // token inválido: se ve en la salida en lugar de leer fuera del arreglo
+        }
+    }
+}
+
+__global__ void gelu_kernel(float* x, std::size_t n) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const float kInvSqrt2 = 0.70710678118654752f;
+        const float v = x[idx];
+        x[idx] = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    }
+}
+
+__global__ void add_kernel(float* x, const float* y, std::size_t n) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) x[idx] += y[idx];
+}
+
+// Un hilo por (t, c). Los hilos vecinos son canales vecinos de la misma fila: leen x, history y
+// escriben y de forma coalescente. Los pesos w[c][j] son width floats por canal.
+__global__ void causal_conv1d_kernel(const float* x, const float* history, const float* w, const float* b, float* y,
+                                     int rows, int d, int width) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d) {
+        const int t = static_cast<int>(idx / d);
+        const int c = static_cast<int>(idx % d);
+        const int past = width - 1;
+        float acc = b[c];
+        for (int j = 0; j < width; ++j) {
+            const int src = t - past + j;  // negativa = antes de la fila 0: sale de la historia
+            float v = 0.0f;
+            if (src >= 0) {
+                v = x[static_cast<std::size_t>(src) * d + c];
+            } else if (history != nullptr) {
+                v = history[static_cast<std::size_t>(past + src) * d + c];
+            }
+            acc += w[static_cast<std::size_t>(c) * width + j] * v;
+        }
+        y[idx] = acc;
+    }
+}
+
+// --- LayerNorm: un bloque por fila ------------------------------------------------------------------
+// Dos pasadas como en la CPU (media y luego Σ(x − media)²): E[x²] − E[x]² perdería precisión
+// cuando la media es grande frente a la desviación. Cada hilo recorre las columnas c = tid,
+// tid + 256, ...: en cada vuelta el warp lee 32 floats seguidos (coalescente).
+// x == y está permitido: cada hilo escribe solo las columnas que él mismo leyó, y las escrituras
+// ocurren después de la última reducción (todas las lecturas de las pasadas anteriores terminaron).
+__global__ void layernorm_kernel(const float* x, const float* w, const float* b, float* y, int d, float eps) {
+    __shared__ float buffer[kBlock];
+    const std::size_t row = blockIdx.x;
+    const float* xr = x + row * d;
+    float* yr = y + row * d;
+
+    float partial = 0.0f;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) partial += xr[c];
+    const float mean = block_reduce_sum(partial, buffer) / static_cast<float>(d);
+
+    partial = 0.0f;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) {
+        const float dx = xr[c] - mean;
+        partial += dx * dx;
+    }
+    const float var = block_reduce_sum(partial, buffer) / static_cast<float>(d);
+    const float inv_std = 1.0f / sqrtf(var + eps);
+
+    for (int c = threadIdx.x; c < d; c += blockDim.x) yr[c] = (xr[c] - mean) * inv_std * w[c] + b[c];
+}
+
+// --- Lineal: un hilo por salida ------------------------------------------------------------------
+// idx = r · out + o: los hilos de un warp comparten r (leen la misma fila de x, una dirección por
+// k para todo el warp) y tienen o consecutivos (escriben y de forma coalescente). Cada uno lee su
+// propia fila de W: 32 filas distintas por k, 32 transacciones donde una bastaría.
+__global__ void linear_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
+                              int out) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * out) {
+        const std::size_t r = idx / out;
+        const std::size_t o = idx % out;
+        const float* xr = x + r * in;
+        const float* wo = W + o * in;
+        float acc = 0.0f;
+        for (int k = 0; k < in; ++k) acc += xr[k] * wo[k];
+        y[idx] = bias != nullptr ? acc + bias[o] : acc;
+    }
+}
+
+// --- Atención: un bloque por (consulta, cabeza) ---------------------------------------------------
+// blockIdx.x = i · n_heads + h. `scores` (memoria compartida dinámica) guarda una puntuación por
+// clave visible: la clave j va en scores[j − first_key].
+__global__ void attention_kernel(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
+                                 float* out, int out_stride, int n_heads, int head_dim, int first_query_pos,
+                                 int window, float scale) {
+    TINYLLM_DYNAMIC_SHARED(float, scores);
+    __shared__ float buffer[kAttentionBlock];
+
+    const int i = static_cast<int>(blockIdx.x) / n_heads;
+    const int h = static_cast<int>(blockIdx.x) % n_heads;
+    const int pos = first_query_pos + i;
+    const int first_key = window > 0 ? max(0, pos - window + 1) : 0;
+    const int n_visible = pos - first_key + 1;
+    const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * head_dim;
+
+    // Fase 1: puntuaciones. Cada hilo calcula las de las claves j = first_key + tid, + 128, ...
+    float local_max = -INFINITY;
+    for (int s = threadIdx.x; s < n_visible; s += blockDim.x) {
+        const float* kj = k + static_cast<std::size_t>(first_key + s) * kv_stride + h * head_dim;
+        float dot = 0.0f;
+        for (int e = 0; e < head_dim; ++e) dot += qi[e] * kj[e];
+        scores[s] = dot * scale;
+        local_max = fmaxf(local_max, scores[s]);
+    }
+    const float max_score = block_reduce_max(local_max, buffer);
+
+    // Fase 2: softmax restando el máximo (exp nunca desborda). Cada hilo exponencia sus propias
+    // claves, así que no hace falta barrera entre la fase 1 y esta escritura.
+    float local_sum = 0.0f;
+    for (int s = threadIdx.x; s < n_visible; s += blockDim.x) {
+        scores[s] = expf(scores[s] - max_score);
+        local_sum += scores[s];
+    }
+    const float total = block_reduce_sum(local_sum, buffer);  // su barrera publica todos los scores
+
+    // Fase 3: cada hilo calcula columnas e = tid, tid + 128, ... de la salida, recorriendo todas
+    // las claves. Hilos vecinos leen columnas vecinas de V (coalescente).
+    for (int e = threadIdx.x; e < head_dim; e += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_visible; ++s) {
+            const float p = scores[s] / total;
+            acc += p * v[static_cast<std::size_t>(first_key + s) * kv_stride + h * head_dim + e];
+        }
+        out[static_cast<std::size_t>(i) * out_stride + h * head_dim + e] = acc;
+    }
+}
+
+}  // namespace
+
+// --- Lanzadores: validan como la versión CPU y lanzan sin esperar ---------------------------------
+
+void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size, const float* pos_emb,
+           int max_positions, int d, float* x, cudaStream_t stream) {
+    require(n >= 0 && d > 0 && first_pos >= 0 && vocab_size > 0, "embed", "dimensiones inválidas");
+    require(first_pos + n <= max_positions, "embed",
+            "la posición " + std::to_string(first_pos + n - 1) + " supera el contexto " +
+                std::to_string(max_positions));
+    const std::size_t total = static_cast<std::size_t>(n) * d;
+    if (total == 0) return;  // una grilla de 0 bloques es una configuración inválida
+    TINYLLM_LAUNCH(embed_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, tokens, n, first_pos,
+                   tok_emb, vocab_size, pos_emb, d, x);
+    check_launch("embed");
+}
+
+void layernorm(const float* x, const float* w, const float* b, float* y, int rows, int d, float eps,
+               cudaStream_t stream) {
+    require(rows >= 0 && d > 0, "layernorm", "dimensiones inválidas");
+    if (rows == 0) return;
+    TINYLLM_LAUNCH(layernorm_kernel, dim3(static_cast<unsigned int>(rows)), dim3(kBlock), 0, stream, x, w, b, y, d,
+                   eps);
+    check_launch("layernorm");
+}
+
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+            cudaStream_t stream) {
+    require(rows >= 0 && in > 0 && out > 0, "linear", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * out;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(linear_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, W, bias, y, rows, in,
+                   out);
+    check_launch("linear");
+}
+
+void gelu(float* x, std::size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    TINYLLM_LAUNCH(gelu_kernel, dim3(blocks_for(n, kBlock)), dim3(kBlock), 0, stream, x, n);
+    check_launch("gelu");
+}
+
+void add(float* x, const float* y, std::size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    TINYLLM_LAUNCH(add_kernel, dim3(blocks_for(n, kBlock)), dim3(kBlock), 0, stream, x, y, n);
+    check_launch("add");
+}
+
+void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y, int rows, int d,
+                   int width, cudaStream_t stream) {
+    require(rows >= 0 && d > 0 && width > 0, "causal_conv1d", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(causal_conv1d_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, history, w, b,
+                   y, rows, d, width);
+    check_launch("causal_conv1d");
+}
+
+void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+               int out_stride, const AttentionShape& s, cudaStream_t stream) {
+    require(s.n_queries >= 0 && s.n_heads > 0 && s.head_dim > 0 && s.first_query_pos >= 0 && s.window >= 0,
+            "attention", "dimensiones inválidas");
+    require(s.first_query_pos + s.n_queries <= s.n_keys, "attention",
+            "las consultas llegan a la posición " + std::to_string(s.first_query_pos + s.n_queries - 1) +
+                " pero solo hay " + std::to_string(s.n_keys) + " claves");
+    const int width = s.n_heads * s.head_dim;
+    require(q_stride >= width && kv_stride >= width && out_stride >= width, "attention",
+            "un paso entre filas es menor que n_heads · head_dim");
+    // La consulta con más claves visibles es la última: ve todo el prefijo, o `window` claves.
+    const int max_visible = s.window > 0 ? std::min(s.window, s.n_keys) : s.n_keys;
+    require(max_visible <= kMaxAttentionKeys, "attention",
+            std::to_string(max_visible) + " claves visibles no caben en memoria compartida (máximo " +
+                std::to_string(kMaxAttentionKeys) + ")");
+    if (s.n_queries == 0) return;
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(s.head_dim));
+    const std::size_t shared_bytes = static_cast<std::size_t>(max_visible) * sizeof(float);
+    const unsigned int blocks = static_cast<unsigned int>(s.n_queries) * static_cast<unsigned int>(s.n_heads);
+    TINYLLM_LAUNCH(attention_kernel, dim3(blocks), dim3(kAttentionBlock), shared_bytes, stream, q, q_stride, k, v,
+                   kv_stride, out, out_stride, s.n_heads, s.head_dim, s.first_query_pos, s.window, scale);
+    check_launch("attention");
+}
+
+bool available() { return cuda_compat::device_available(); }
+
+}  // namespace tinyllm::engine::gpu

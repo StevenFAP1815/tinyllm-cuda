@@ -115,3 +115,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** en la celda, `-DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST` (las pruebas se listan al ejecutarlas) y las pruebas corren con `setarch x86_64 -R` (sin aleatorización, solo para ese proceso). También `-j 2` en lugar de `-j` sin límite y, si falla, la celda muestra las líneas con `error`, `FATAL`, `ThreadSanitizer` o `Killed` en lugar del final del log.
 - **Verificación:** en Colab, las pruebas multihilo de `test_ops` y `test_engine` compilan con ThreadSanitizer y pasan con 0 avisos; los mismos comandos funcionan en WSL.
 - **Aprendizaje:** una celda que muestra el final de un log puede esconder el error; mostrar las líneas relevantes ahorra una vuelta. Reproducir en otra máquina con otro compilador separa los problemas del código de los del entorno.
+
+## P-012: `ctest -j` hace fallar las pruebas del cargador de pesos
+- **Fecha · subetapa:** 14 dic 2026 · 4.1
+- **Síntoma:** con `ctest -j4`, `Weights.RejectsTruncatedFile` falla; sola, o con la suite en serie, pasa (170 de 170).
+- **Diagnóstico:** solo falla en paralelo y no siempre la misma prueba: apunta a un recurso compartido entre procesos. Todas las pruebas del fixture `Weights` usaban la misma carpeta, `<temp>/tinyllm_test_weights/weights.bin`.
+- **Causa:** CTest corre cada prueba de GoogleTest en su propio proceso; con `-j`, varias a la vez. Una prueba escribía `weights.bin` mientras otra lo sobrescribía, o su `TearDown` borraba la carpeta entera (`remove_all`) a mitad de la lectura de otra.
+- **Solución:** una carpeta por prueba, con el nombre de la suite y de la prueba (`current_test_info()`).
+- **Verificación:** la suite completa con `ctest -j8` pasa 3 veces seguidas (170 de 170).
+- **Aprendizaje:** las pruebas que tocan el sistema de archivos comparten estado aunque el código no lo parezca; cada una necesita su propio espacio. Correr la suite en paralelo de vez en cuando destapa esos acoplamientos (y además tarda menos).

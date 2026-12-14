@@ -342,3 +342,85 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **El segundo hilo da 0,7–1,3×, dentro de lo previsto**: en un solo núcleo físico los dos hilos comparten unidades de cálculo y cachés. Gana más donde quedan huecos (el decode, 1,2–1,3×, con más esperas a memoria) y nada donde el tiling ya llena el núcleo. El 0,68× de `qkv 1024 → 3072` con 256 filas (W de 12 MB) es compatible con dos hilos compitiendo por la misma caché; la medición no basta para confirmarlo.
   - El decode del modelo entrenado rinde 2,0 GFLOP/s frente a 3,7–5,2 de sus lineales aisladas: con d = 256, LayerNorm, la convolución, la atención y los logits pesan en cada token.
 - **Qué probar después:** el escalado con núcleos reales (la laptop, 4 núcleos, opcional según ADR-016) y, en la etapa 4, la misma separación entre prefill y decode en la GPU, donde la reutilización de W en memoria compartida es la optimización central.
+
+## EXP-013: kernels naive contra la CPU en la T4
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.1 · Colab, Tesla T4 (notebook `09_engine_gpu`). Resultados en `MyDrive/tinyllm/results/raw/<sello>/ops_gpu/` (`margins.csv`, `test_ops_gpu.log`).
+- **Pregunta y lo que esperaba:** ¿cuánto se apartan los kernels naive de sus gemelos CPU, y alcanza la cota por elemento de ADR-024 (8·√k·ε·magnitud)? Las diferencias vienen del orden de las sumas (reducciones en árbol) y de la FMA de nvcc. Predicción escrita antes de medir: errores absolutos de **1e-7 a 1e-5** y un cociente error/cota de **0,001 a 0,1**, porque el error real crece como √k con signos al azar y la cota ya lleva un factor 8.
+- **Qué cambié:** la operación y la forma: casos pequeños con bordes (bloques parciales, decode de 1 fila, ventana, historia de la convolución, términos que se cancelan) y las formas del modelo (lineal hasta K = 4096, LayerNorm de 2048 × 1024, atención con contexto 2048 y 16 cabezas, con y sin ventana).
+- **Cómo lo medí:** `test_ops_gpu` compilado con nvcc (`sm_75`, Release); cada prueba imprime el error máximo y el mayor cociente error/cota de su caso, y el notebook los agrupa por operación. Es una medición de exactitud, no de tiempo: una sola corrida, determinista para cada entrada.
+- **Resultado:**
+
+  | Operación | Casos | Error absoluto máximo | Error / cota máximo |
+  | --- | --- | --- | --- |
+  | `embed` | 1 | 0 | 0 (exacto) |
+  | `add` | 1 | 0 | 0 (exacto) |
+  | `gelu` | 1 | 4,77e-7 | 0,059 |
+  | `layernorm` | 6 | 8,83e-5 | 0,023 |
+  | `linear` | 8 | 5,72e-6 | 0,012 |
+  | `causal_conv1d` | 6 | 7,15e-7 | 0,068 |
+  | `attention` | 10 | 7,15e-7 | 0,0099 |
+
+  - Las 17 pruebas pasan, también las 3 de tamaño real. Las pruebas de `DeviceBuffer` (14 de `test_cuda_compat`) y del BPE en GPU (6), que lo usa desde la 4.1, pasan en la T4.
+  - compute-sanitizer sobre `test_ops_gpu` en la T4: `memcheck` (todas las pruebas, también las de tamaño real) 0 errores; `racecheck` 0 riesgos en memoria compartida; `synccheck` 0 errores de barrera; `initcheck` 0 lecturas de memoria sin inicializar (las tres últimas sobre `OpsGpu.*`).
+- **Conclusión:**
+  - **Predicción cumplida.** El peor caso usa el 6,8 % de su cota (la convolución) y la atención menos del 1 %: la cota no está justa, y aun así los 13 mutantes de ADR-024 la superan por órdenes de magnitud. La tolerancia separa redondeo de errores de significado.
+  - **compute-sanitizer limpio en las cuatro herramientas.** Coincidir con la CPU no descartaba un acceso fuera de rango con suerte ni una carrera en las reducciones en árbol; `racecheck` y `synccheck` confirman en la GPU real que las barreras de `block_reduce_*` bastan y que ningún hilo sale antes de una (ADR-019).
+  - `embed` y `add` son **idénticos bit a bit**, como se esperaba: una sola suma por elemento redondea igual en los dos lados.
+  - El mayor error absoluto, 8,8e-5 en LayerNorm, es el caso con media 1000: ahí la magnitud de los datos es 1000 veces la del resultado normalizado, y una tolerancia relativa al resultado lo habría rechazado; frente a la cota es el 2,3 %.
+  - La lineal con K = 4096 queda en el 1,2 % de su cota: la FMA y el orden k creciente (el mismo de la CPU) mantienen el error muy por debajo de √K·ε.
+- **Qué probar después:** el forward completo en la GPU contra PyTorch (4.2), donde estos errores se acumulan a lo largo de 6–12 capas, y los tiempos por kernel de GPU-naive frente a CPU-seq y CPU-mt (7.1), con los que se medirán las optimizaciones de la 4.3.
+
+## EXP-014: CPU-seq y CPU-mt en la laptop (núcleos reales)
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.1 (pendiente aprobado de la 3.5) · laptop Intel Core i5-1135G7 (4 núcleos físicos, 8 hilos lógicos, 11,8 GB), Windows 11, enchufada, plan de energía "Equilibrado", g++ 16.2 (MSYS2), Release. **Tabla aparte**: no se compara con las de Colab (ADR-016). Resultados y entorno en `results/raw/20261214-162254/engine_cpu_laptop/` (máquina local), con `scripts/bench_engine_cpu_laptop.ps1`.
+- **Pregunta y lo que esperaba:** ¿cómo escala CPU-mt con núcleos físicos reales? En Colab (1 núcleo) el segundo hilo daba 0,7–1,3× (EXP-012). Esperaba: cerca de **2× con 2 hilos y 3–3,5× con 4** en las lineales de 256 filas (cada hilo tiene su rango de salidas, sin sincronizar), menos en el decode (1 fila: poco trabajo por llamada frente al costo de despertar los hilos), y **1,0–1,3× más al pasar de 4 a 8** (hyperthreading: dos hilos comparten las unidades de cálculo de un núcleo).
+- **Qué cambié:** el número de hilos (1, 2, 4 y 8), con las mismas formas y corridas que EXP-012.
+- **Cómo lo medí:** `bench_engine_cpu` con el protocolo de ADR-009: 3 corridas de calentamiento y mediana de 10 en la lineal y en el modelo entrenado; el modelo de 154 M con 1 + 3 corridas (cada una tarda segundos).
+- **Resultado** (aceleración = CPU-seq / CPU-mt; CPU-seq ya incluye el tiling):
+
+  | Caso | CPU-seq | 2 hilos | 4 hilos | 8 hilos |
+  | --- | --- | --- | --- | --- |
+  | lineal qkv 256 → 768, 256 filas | 20,0 ms | 1,29× | 2,67× | 4,61× |
+  | lineal fc1 256 → 1024, 256 filas | 16,9 ms | 1,10× | 2,06× | 3,11× |
+  | lineal fc2 1024 → 256, 256 filas | 22,4 ms | 1,44× | 2,42× | 3,43× |
+  | lineal qkv 1024 → 3072, 256 filas | 283 ms | 1,39× | 2,53× | 5,69× |
+  | lineal fc2 4096 → 1024, 256 filas | 324 ms | 1,26× | 2,40× | 4,25× |
+  | lineal fc2 4096 → 1024, 1 fila | 3,81 ms | 1,55× | 2,87× | 3,96× |
+  | `trained`, prefill de 256 | 433 ms | 1,05× | 1,50× | 3,06× |
+  | `trained`, decode tras 128 | 3,85 ms/token | **0,81×** | 1,57× | 1,66× |
+  | `scale_1024x12_c2048`, prefill de 64 | 4,22 s | 1,66× | 2,76× | 6,24× |
+  | `scale_1024x12_c2048`, decode tras 128 | 124 ms/token | 1,75× | 2,36× | 3,74× |
+
+  - El tiling (referencia / CPU-seq) da 2,4–5,1× con 256 filas y 1,7–2,5× con 1, como en Colab.
+  - Dispersión alta en algunas filas (p25–p75 de ±10–20 %): una laptop con Windows tiene más procesos de fondo y cambios de frecuencia que Colab.
+- **Conclusión:**
+  - **Con núcleos reales, CPU-mt sí escala:** 2,4–2,9× con 4 hilos en las lineales grandes, por debajo del ideal de 4. Es la parte que Colab (1 núcleo físico) no podía mostrar.
+  - **Con 2 hilos el decode del modelo entrenado es más lento (0,81×).** Cada token hace ~31 repartos entre hilos (4 lineales y la atención por capa, más los logits) sobre muy poco trabajo (d = 256). La diferencia, ~0,9 ms por token, es del orden de 31 veces el costo de despertar un hilo con una variable de condición en Windows (decenas de µs). Con el modelo grande (d = 1024) hay trabajo de sobra y el decode escala 1,75–3,7×. En el servidor, el número de hilos debería depender del tamaño del modelo.
+  - **8 hilos rinden mucho más de lo esperado frente a 4: 1,7–2,3× en el prefill** (hasta 6,24× sobre CPU-seq con solo 4 núcleos físicos). El hyperthreading suele aportar 1,0–1,3×. La medición no basta para explicarlo. Dos hipótesis: (a) con el plan "Equilibrado", Windows estaciona núcleos (*core parking*) o coloca 4 hilos en 2 núcleos físicos, así que "4 hilos" no son 4 núcleos; (b) en las formas grandes, W (12 MB) no cabe en la caché y dos hilos por núcleo esconden la espera a memoria. La lineal `qkv 256 → 768` (W de 0,8 MB, cabe en la caché) también gana 1,73× de 4 a 8 hilos, lo que apunta más a (a) que a (b).
+- **Qué probar después:** repetir 4 y 8 hilos con el plan de energía "Alto rendimiento" (sin estacionamiento de núcleos): si (a) es la causa, 4 hilos debería acercarse a 4× y la ganancia de 8 bajar a 1,0–1,3×. Hecho en EXP-015: lo confirma para la lineal.
+
+## EXP-015: ¿el modo de energía explicaba el escalado de EXP-014?
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.1 · la misma laptop de EXP-014, enchufada, con el modo de energía de Windows 11 en **"Mejor rendimiento"** (en EXP-014 no se había cambiado; el script ahora registra este modo, que es aparte del plan de `powercfg`). Mismo binario y mismas formas. Resultados en `results/raw/20261214-164820/engine_cpu_laptop/` (máquina local).
+- **Pregunta y lo que esperaba:** si la ganancia anómala de 8 hilos frente a 4 (1,7–2,3×) venía de que Windows estacionaba núcleos, con "Mejor rendimiento" 4 hilos debería acercarse a 4× y el paso de 4 a 8 bajar a 1,0–1,3× (lo normal del hyperthreading).
+- **Qué cambié:** solo el modo de energía.
+- **Cómo lo medí:** igual que EXP-014 (`scripts/bench_engine_cpu_laptop.ps1`).
+- **Resultado** (aceleración sobre CPU-seq; entre paréntesis, la de EXP-014):
+
+  | Caso | CPU-seq | 2 hilos | 4 hilos | 8 hilos | 8 / 4 |
+  | --- | --- | --- | --- | --- | --- |
+  | lineal qkv 256 → 768, 256 filas | 12,1 ms (20,0) | 2,14× (1,29) | 4,07× (2,67) | 4,32× (4,61) | 1,06 (1,73) |
+  | lineal fc1 256 → 1024, 256 filas | 14,0 ms (16,9) | 2,02× (1,10) | 3,55× (2,06) | 3,79× (3,11) | 1,07 (1,51) |
+  | lineal qkv 1024 → 3072, 256 filas | 174 ms (283) | 1,96× (1,39) | 2,89× (2,53) | 3,91× (5,69) | 1,35 (2,25) |
+  | lineal fc2 4096 → 1024, 256 filas | 238 ms (324) | 1,88× (1,26) | 2,93× (2,40) | 3,76× (4,25) | 1,29 (1,77) |
+  | lineal fc2 4096 → 1024, 1 fila | 1,76 ms (3,81) | 1,93× (1,55) | 2,84× (2,87) | 2,83× (3,96) | 1,00 (1,39) |
+  | `trained`, prefill de 256 | 293 ms (433) | 1,15× (1,05) | 1,93× (1,50) | 3,13× (3,06) | 1,62 (2,05) |
+  | `trained`, decode tras 128 | 2,73 ms/token (3,85) | 1,10× (0,81) | 1,41× (1,57) | 1,41× (1,66) | 1,00 (1,06) |
+  | `scale_1024x12_c2048`, prefill de 64 | 2,26 s (4,22) | 1,20× (1,66) | 1,76× (2,76) | 2,44× (6,24) | 1,39 (2,26) |
+  | `scale_1024x12_c2048`, decode tras 128 | 84,9 ms/token (124) | 1,89× (1,75) | 2,55× (2,36) | 2,17× (3,74) | 0,85 (1,59) |
+
+  - La fila `fc2 256 → 1024` (no mostrada) tuvo una mediana de 4 hilos muy dispersa (p25 4,2 ms, mediana 6,8 ms); no se usa para concluir.
+- **Conclusión:**
+  - **En la lineal aislada, la hipótesis se confirma:** 2 hilos dan ~2×, 4 hilos 2,9–4,1×, y pasar de 4 a 8 aporta solo 1,0–1,35×, lo esperable del hyperthreading. La "ganancia de 8 hilos" de EXP-014 era sobre todo que 4 hilos rendían de menos con el modo por defecto.
+  - **El modo de energía cambia también CPU-seq:** 1,2–2,2× más rápido con un solo hilo. Los tiempos absolutos de la laptop solo son comparables con el mismo modo, por eso ahora el script lo registra.
+  - **El decode del modelo grande deja de mejorar con 8 hilos (0,85× frente a 4)** y queda en 33 ms/token: leer 617 MB de pesos por token a ese ritmo son ~18,5 GB/s, del orden del ancho de banda de memoria de la laptop. A partir de 4 hilos el decode está limitado por memoria, no por cálculo: más hilos solo compiten por el mismo bus.
+  - **Sin explicar:** el prefill del modelo completo escala bastante menos que su lineal aislada (2 hilos: 1,15–1,20× frente a ~2×), aunque la lineal es la mayor parte del cálculo. Con estas mediciones (tiempo total por forward) no se puede saber qué parte del forward no escala.
+- **Qué probar después:** medir el tiempo por operación dentro del forward (lineales, atención y el resto) con 1, 2 y 4 hilos, para encontrar la parte del prefill que no escala.

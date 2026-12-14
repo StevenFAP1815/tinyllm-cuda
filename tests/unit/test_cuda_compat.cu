@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "tinyllm/common/cuda_compat.h"
+#include "tinyllm/common/device_buffer.h"
 
 namespace {
 
@@ -346,4 +347,46 @@ TEST_F(CudaCompat, EventsMeasureElapsedTime) {
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
     cudaFree(dout);
+}
+
+// --- DeviceBuffer (common/device_buffer.h) ------------------------------------------------------
+
+TEST_F(CudaCompat, DeviceBufferRoundTripThroughKernel) {
+    const int n = 300;
+    std::vector<float> a(n), b(n), c(n, -1.0f);
+    std::iota(a.begin(), a.end(), 0.0f);
+    std::iota(b.begin(), b.end(), 1.0f);
+    tinyllm::DeviceBuffer<float> da(n), db(n), dc(n);
+    EXPECT_EQ(da.size(), static_cast<std::size_t>(n));
+    EXPECT_EQ(da.bytes(), n * sizeof(float));
+    da.upload(a.data(), n);
+    db.upload(b.data(), n);
+
+    TINYLLM_LAUNCH(vector_add, dim3((n + 127) / 128), dim3(128), 0, nullptr, da.get(), db.get(), dc.get(), n);
+    TINYLLM_CUDA_CHECK_LAUNCH();
+    dc.download(c.data(), n);
+    for (int i = 0; i < n; ++i) ASSERT_EQ(c[i], a[i] + b[i]) << "i=" << i;
+}
+
+// Mover transfiere la memoria: el origen queda vacío y no la libera (si la liberara, el destino
+// tendría un puntero colgante y el destructor haría un cudaFree doble).
+TEST_F(CudaCompat, DeviceBufferMoveTransfersOwnership) {
+    tinyllm::DeviceBuffer<int> src(8);
+    int* raw = src.get();
+    ASSERT_NE(raw, nullptr);
+
+    tinyllm::DeviceBuffer<int> dst(std::move(src));
+    EXPECT_EQ(dst.get(), raw);
+    EXPECT_EQ(dst.size(), 8u);
+    EXPECT_EQ(src.get(), nullptr);  // NOLINT(bugprone-use-after-move): se comprueba a propósito
+    EXPECT_EQ(src.size(), 0u);
+
+    tinyllm::DeviceBuffer<int> other(4);
+    other = std::move(dst);
+    EXPECT_EQ(other.get(), raw);
+    EXPECT_EQ(other.size(), 8u);
+
+    tinyllm::DeviceBuffer<int> empty;
+    EXPECT_EQ(empty.get(), nullptr);
+    EXPECT_EQ(empty.bytes(), 0u);
 }

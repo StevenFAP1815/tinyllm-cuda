@@ -106,3 +106,12 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Solución:** cerrar el `ifstream` antes de borrar la carpeta.
 - **Verificación:** la prueba pasa tres veces seguidas en la laptop, y la suite completa (93 pruebas) también.
 - **Aprendizaje:** un recurso abierto es estado compartido con el sistema operativo; cerrarlo antes de borrar lo que usa hace que el código no dependa de la semántica de una plataforma.
+
+## P-011: ThreadSanitizer no compila las pruebas en Colab
+- **Fecha · subetapa:** 14 dic 2026 · 3.5 (notebook 08, sección 3)
+- **Síntoma:** `cmake --build build-tsan --target test_ops test_engine` falla en Colab. La celda mostraba solo el final del log (el progreso de la compilación), sin el mensaje de error.
+- **Diagnóstico:** el mismo código, compilado y ejecutado con ThreadSanitizer en Ubuntu sobre WSL (GCC 15), compila y pasa con 0 avisos: el fallo es del entorno, no del motor. Colab usa GCC 11, cuyo ThreadSanitizer aborta al arrancar ("unexpected memory mapping") con la aleatorización de direcciones (ASLR) de los kernels recientes. Además, `gtest_discover_tests` ejecuta cada binario de prueba al compilarlo para listar sus pruebas, así que ese aborto aparece como un error de compilación.
+- **Causa:** el runtime de ThreadSanitizer de GCC 11 reserva regiones fijas de memoria sombra que chocan con la aleatorización amplia de los kernels nuevos; el descubrimiento de pruebas en tiempo de compilación lo dispara durante el build.
+- **Solución:** en la celda, `-DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST` (las pruebas se listan al ejecutarlas) y las pruebas corren con `setarch x86_64 -R` (sin aleatorización, solo para ese proceso). También `-j 2` en lugar de `-j` sin límite y, si falla, la celda muestra las líneas con `error`, `FATAL`, `ThreadSanitizer` o `Killed` en lugar del final del log.
+- **Verificación:** en Colab, las pruebas multihilo de `test_ops` y `test_engine` compilan con ThreadSanitizer y pasan con 0 avisos; los mismos comandos funcionan en WSL.
+- **Aprendizaje:** una celda que muestra el final de un log puede esconder el error; mostrar las líneas relevantes ahorra una vuelta. Reproducir en otra máquina con otro compilador separa los problemas del código de los del entorno.

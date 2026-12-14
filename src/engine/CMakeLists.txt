@@ -4,8 +4,8 @@ add_library(tinyllm_engine STATIC
   weights.cpp
   ops_cpu.cpp
   engine_cpu.cpp)
-# Operaciones en GPU (4.1): con nvcc corren en la GPU; sin nvcc, emuladas con cuda_compat.h.
-tinyllm_target_cuda_sources(tinyllm_engine ops_gpu.cu)
+# Operaciones (4.1) y motor (4.2) en GPU: con nvcc corren en la GPU; sin nvcc, emulados con cuda_compat.h.
+tinyllm_target_cuda_sources(tinyllm_engine ops_gpu.cu engine_gpu.cu)
 target_include_directories(tinyllm_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 # PUBLIC: ops_gpu.h incluye cuda_compat.h, así que quien la use necesita sus rutas.
 target_link_libraries(tinyllm_engine PUBLIC tinyllm_common tinyllm_cuda_compat)

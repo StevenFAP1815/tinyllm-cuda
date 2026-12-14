@@ -1,0 +1,58 @@
+#pragma once
+// Operaciones del transformer en GPU, versión naive (4.1, ADR-024).
+//
+// Mismas firmas y mismo significado que tinyllm::engine::cpu (ops.h), con dos diferencias:
+//   - Todos los punteros a datos son de la GPU (DeviceBuffer::get()).
+//   - Cada función lanza su kernel en `stream` y vuelve sin esperar: el resultado está listo
+//     después de sincronizar (cudaStreamSynchronize o la siguiente copia al host).
+// Así, el motor GPU de la 4.2 llama a las mismas funciones que CpuEngine, en el mismo orden.
+//
+// "Naive" quiere decir la versión correcta más directa, la base con la que se miden las
+// optimizaciones de la 4.3; el reparto de cada kernel está explicado en ops_gpu.cu.
+// Argumentos fuera de rango: std::invalid_argument (antes de lanzar). Un lanzamiento fallido:
+// std::runtime_error con el texto de CUDA.
+
+#include <cstddef>
+
+#include "tinyllm/common/cuda_compat.h"
+#include "tinyllm/engine/ops.h"  // AttentionShape
+
+namespace tinyllm::engine::gpu {
+
+using cpu::AttentionShape;
+
+// x[i] = tok_emb[tokens[i]] + pos_emb[first_pos + i]. tokens vive en la GPU, así que sus valores
+// no se validan aquí (habría que copiarlos al host): un token fuera de [0, vocab_size) produce una
+// fila de NaN en lugar de leer fuera del arreglo. El motor valida los tokens antes de subirlos.
+void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size, const float* pos_emb,
+           int max_positions, int d, float* x, cudaStream_t stream = nullptr);
+
+// y = LayerNorm(x) · w + b por filas; x e y pueden ser el mismo búfer.
+void layernorm(const float* x, const float* w, const float* b, float* y, int rows, int d, float eps,
+               cudaStream_t stream = nullptr);
+
+// y = x · Wᵀ + bias; bias puede ser nullptr; y no puede solapar a x.
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+            cudaStream_t stream = nullptr);
+
+// GELU exacta, en el sitio.
+void gelu(float* x, std::size_t n, cudaStream_t stream = nullptr);
+
+// x += y.
+void add(float* x, const float* y, std::size_t n, cudaStream_t stream = nullptr);
+
+// Convolución causal depthwise; history puede ser nullptr (ceros).
+void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y, int rows, int d,
+                   int width, cudaStream_t stream = nullptr);
+
+// Atención multicabeza causal, con ventana opcional. Las puntuaciones de cada consulta viven en
+// memoria compartida: las claves visibles por consulta (n_keys, o window si es menor) caben si son
+// a lo sumo kMaxAttentionKeys; si no, std::invalid_argument (la 4.3 quita ese límite).
+constexpr int kMaxAttentionKeys = 8192;  // 32 KB de floats, por debajo de los 48 KB por bloque
+void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+               int out_stride, const AttentionShape& shape, cudaStream_t stream = nullptr);
+
+// ¿Hay una GPU (o la emulación) para ejecutar estas funciones?
+bool available();
+
+}  // namespace tinyllm::engine::gpu

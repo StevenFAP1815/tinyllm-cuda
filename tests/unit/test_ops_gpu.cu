@@ -278,6 +278,31 @@ TEST_F(OpsGpu, AddIsExactAcrossPartialBlocks) {
     expect_within("add", to_host(dx), x, std::vector<double>(n, 0.0));
 }
 
+// Las dos copias de la caché no hacen cuentas: GPU y CPU deben coincidir bit a bit (cota 0).
+TEST_F(OpsGpu, ConvHistoryIsExactForPrefillAndDecode) {
+    const int d = 300, width = 4;  // d no múltiplo de 256: un bloque parcial
+    for (int rows : {1, 2, 3, 7}) {
+        auto history = random_vector(static_cast<std::size_t>(width - 1) * d, 40 + rows);
+        const auto x = random_vector(static_cast<std::size_t>(rows) * d, 50 + rows);
+        auto dh = to_device(history), dx = to_device(x);
+        gpu::update_conv_history(dh.get(), dx.get(), rows, d, width);
+        cpu::update_conv_history(history.data(), x.data(), rows, d, width);
+        expect_within("conv_history rows=" + std::to_string(rows), to_host(dh), history,
+                      std::vector<double>(history.size(), 0.0));
+    }
+}
+
+TEST_F(OpsGpu, StoreKvIsExactAndLeavesOtherPositionsAlone) {
+    const int rows = 5, d = 96, capacity = 12, first = 4;
+    const auto qkv = random_vector(static_cast<std::size_t>(rows) * 3 * d, 60);
+    auto k = random_vector(static_cast<std::size_t>(capacity) * d, 61), v = random_vector(k.size(), 62);
+    auto dqkv = to_device(qkv), dk = to_device(k), dv = to_device(v);
+    gpu::store_kv(dqkv.get(), rows, d, dk.get(), dv.get(), first);
+    cpu::store_kv(qkv.data(), rows, d, k.data(), v.data(), first);
+    expect_within("store_kv k", to_host(dk), k, std::vector<double>(k.size(), 0.0));
+    expect_within("store_kv v", to_host(dv), v, std::vector<double>(v.size(), 0.0));
+}
+
 TEST_F(OpsGpu, GeluMatchesCpuIncludingTails) {
     auto x = random_vector(777, 5, 3.0f);
     x[0] = 0.0f, x[1] = -8.0f, x[2] = 8.0f, x[3] = -3.0f;  // cero y colas donde 1 + erf se cancela
@@ -417,6 +442,8 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
     EXPECT_THROW(gpu::linear(d.get(), d.get(), nullptr, d.get(), 1, 0, 2), std::invalid_argument);
     EXPECT_THROW(gpu::layernorm(d.get(), d.get(), d.get(), d.get(), -1, 2, 1e-5f), std::invalid_argument);
     EXPECT_THROW(gpu::causal_conv1d(d.get(), nullptr, d.get(), d.get(), d.get(), 1, 2, 0), std::invalid_argument);
+    EXPECT_THROW(gpu::update_conv_history(d.get(), d.get(), 0, 2, 4), std::invalid_argument);
+    EXPECT_THROW(gpu::store_kv(d.get(), 1, 2, d.get(), d.get(), -1), std::invalid_argument);
     // Más consultas que claves, paso menor que el ancho, y más claves de las que caben.
     EXPECT_THROW(gpu::attention(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {3, 2, 0, 2, 4, 0}), std::invalid_argument);
     EXPECT_THROW(gpu::attention(d.get(), 4, d.get(), d.get(), 8, d.get(), 8, {1, 1, 0, 2, 4, 0}), std::invalid_argument);

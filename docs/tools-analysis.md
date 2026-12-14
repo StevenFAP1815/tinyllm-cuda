@@ -29,7 +29,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 ## Detalle
 
 ### C++17
-- **Por qué:** lo exige el curso; `std::thread`, `std::future`, `std::condition_variable` y `std::filesystem` cubren el servidor y el harness sin dependencias.
+- **Por qué:** es estándar y portable entre g++ y nvcc; `std::thread`, `std::future`, `std::condition_variable` y `std::filesystem` cubren el servidor y el harness sin dependencias.
 - **Por qué no C++20:** nvcc de Colab soporta C++17 de forma estable en código de host y dispositivo; `std::barrier` o `std::atomic_ref` no son imprescindibles.
 
 ### CUDA y la Tesla T4
@@ -38,7 +38,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 - Se compila con `-lineinfo` para que compute-sanitizer y ncu muestren líneas de código.
 
 ### CMake + CTest
-- **Por qué:** lo exige el brief (`cmake .. && make`, `-DUSE_CUDA=ON`); soporta CUDA como lenguaje nativo.
+- **Por qué:** un mismo `cmake .. && make` compila con y sin GPU (`-DUSE_CUDA=ON`), y CMake soporta CUDA como lenguaje nativo.
 - Funciones propias: `tinyllm_configure_target` (advertencias, sanitizers), `tinyllm_target_cuda_sources` (modo CUDA o emulado) y `tinyllm_add_test`.
 
 ### GoogleTest

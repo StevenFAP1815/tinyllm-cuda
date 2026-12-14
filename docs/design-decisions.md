@@ -71,13 +71,14 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-003: Tres modos de compilación: CPU, emulado y CUDA
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige que `cmake .. && make` compile sin CUDA, que `-DUSE_CUDA=ON`
-  agregue la GPU y que el código CUDA "compile y pase sus pruebas" sin GPU. No hay GPU local.
+- **Contexto:** no hay GPU local: el desarrollo diario ocurre en una laptop y la GPU solo está en
+  Colab. Para no depender de la GPU en cada cambio, `cmake .. && make` debe compilar sin CUDA,
+  `-DUSE_CUDA=ON` debe agregar la GPU, y el código CUDA debe compilar y pasar sus pruebas sin GPU.
 - **Decisión:** `USE_CUDA=OFF` (por defecto) compila los `.cu` como C++ con g++ a través de
   `cuda_compat.h` (los kernels corren emulados); `USE_CUDA=ON` los compila con nvcc para `sm_75` (T4).
   La función CMake `tinyllm_target_cuda_sources` elige el modo. Las interfaces con dos
   implementaciones (por ejemplo `device_info`) tienen un `.cpp` y un `.cu`, y CMake elige cuál.
-- **Alternativas:** `#ifdef` en cada archivo (código ilegible); compilar los kernels solo con nvcc (incumple el brief).
+- **Alternativas:** `#ifdef` en cada archivo (código ilegible); compilar los kernels solo con nvcc (sin GPU no se podrían compilar ni probar).
 - **Consecuencias:** todos los kernels se prueban en cualquier máquina; los tiempos emulados no sirven para medir.
 
 ## ADR-004: GoogleTest descargado por git con versión fijada
@@ -105,7 +106,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-006: Capas lineales con sesgo y proyección de salida atada
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief no dice si las capas lineales llevan sesgo; sí dice que la proyección de salida está atada al embedding.
+- **Contexto:** la descripción del modelo fija que la proyección de salida está atada al embedding, pero no dice si las capas lineales llevan sesgo.
 - **Decisión:** todas las lineales (Q, K, V, O y las dos del MLP) y la convolución llevan sesgo, como GPT-2.
   `logits = X · W_embᵀ` sin sesgo. Con esto el modelo entrenado tiene 5 077 504 parámetros.
 - **Alternativas:** sin sesgos (como LLaMA): 0,1 % menos parámetros, sin diferencia relevante.
@@ -126,13 +127,13 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 - **Contexto:** CPU-mt necesita paralelizar miles de bucles cortos (uno por operación) sin crear hilos cada vez.
 - **Decisión:** pool fijo; `parallel_for` divide el rango en un bloque contiguo por hilo; los
   trabajadores esperan en una variable de condición; el hilo que llama también trabaja.
-- **Alternativas:** reparto dinámico o robo de trabajo (útil con carga irregular, no es el caso del motor); OpenMP (oculta el patrón que el curso pide reconocer).
+- **Alternativas:** reparto dinámico o robo de trabajo (útil con carga irregular, no es el caso del motor); OpenMP (oculta el reparto del trabajo y la sincronización, que son justo lo que se quiere estudiar y medir).
 - **Consecuencias:** sin espera activa y con sobrecarga baja; en Colab el barrido es de 1 a 2 hilos.
 
 ## ADR-009: Protocolo de medición y formato de resultados
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige medianas de al menos 10 corridas tras calentamiento, con dispersión, eventos CUDA en GPU y `steady_clock` en CPU, y declarar el entorno de cada tabla.
+- **Contexto:** un tiempo aislado no sirve para comparar: la primera corrida paga cachés frías y la inicialización de CUDA, y el resto varía con la carga del sistema. Para que las comparaciones sean justas y reproducibles hacen falta medianas de al menos 10 corridas tras calentamiento, con dispersión, eventos CUDA en GPU (miden en el propio stream) y `steady_clock` en CPU (monótono), y el entorno declarado en cada tabla.
 - **Decisión:** 3 corridas de calentamiento y 10 medidas por defecto; se reportan mediana,
   percentiles 25/75, media, desviación estándar, mínimo y máximo. Una fila CSV por medición,
   escrita en disco de inmediato, y el entorno en un JSON aparte.
@@ -159,7 +160,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - **Un párrafo por línea:** se unen las líneas cortadas y se colapsan los espacios; se conservan mayúsculas, acentos y puntuación (¿, ¡, —, «»).
   - **División contigua 90/10** por bytes, en un límite de párrafo: validación es el final del libro.
   - Se registran tamaños y SHA-256 de `train.txt` y `val.txt` en `corpus_stats.json`.
-- **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información y no lo pide el brief).
+- **Alternativas:** conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información: nombres propios, inicio de oración).
 - **Consecuencias:** el corpus es reproducible byte a byte (la huella SHA-256 lo prueba); validación tiene un pequeño desplazamiento de distribución (final de la segunda parte), que se declara al analizar la pérdida.
 
 ## ADR-012: Se conserva el índice del libro en el corpus
@@ -178,7 +179,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-013: Reglas del BPE compartidas por CPU y GPU
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** el brief exige que el BPE entrenado en GPU aprenda exactamente las mismas fusiones que el de CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (`aaa`), que son justo los casos donde dos implementaciones razonables divergen.
+- **Contexto:** el BPE entrenado en GPU debe aprender exactamente las mismas fusiones que el de CPU: así el tokenizer es uno solo, se entrene donde se entrene, y la GPU se valida comparando contra la CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (`aaa`), que son justo los casos donde dos implementaciones razonables divergen.
 - **Decisión:** las reglas viven en `bpe_trainer.h` y las tres versiones (CPU-seq, CPU-mt, GPU) las cumplen:
   1. Vocabulario inicial de 256 bytes; el token nuevo `k` recibe el id `256 + k`.
   2. **Conteo con solapamiento:** cada posición `i` aporta 1 al par `(t[i], t[i+1])`; `aaa` aporta 2 a `(a, a)`.
@@ -230,7 +231,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 ## ADR-016: Colab como máquina de medición; la laptop solo si alcanza el tiempo
 
 - **Fecha:** 13 dic 2026 · **Estado:** Aceptado
-- **Contexto:** CPU-mt da 0,74× en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con la entrega el 19 de diciembre.
+- **Contexto:** CPU-mt da 0,74× en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con el cierre del proyecto el 19 de diciembre.
 - **Decisión:**
   - Todas las tablas del informe se miden en **Colab**, con CPU y GPU en la **misma sesión**: CPU-seq, CPU-mt (barrido de 1 a 2 hilos), GPU, Torch-CPU con los mismos hilos y Torch-GPU.
   - La laptop queda como **experimento opcional, solo si alcanza el tiempo**, en una tabla aparte con su topología (`lscpu`), para mostrar el escalado de CPU-mt con núcleos reales. No bloquea ninguna subetapa.

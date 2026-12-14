@@ -1,5 +1,6 @@
 #include "tinyllm/engine/weights.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -172,17 +173,44 @@ ModelWeights ModelWeights::load(const std::string& path) {
     }
 
     ModelWeights weights(config, std::move(storage));
+    const std::string bad = first_non_finite(weights);
+    if (!bad.empty()) fail(path, bad);
+    return weights;
+}
 
-    // Un NaN o Inf en los pesos indica una exportación corrupta: mejor fallar aquí que en los logits.
-    for (const TensorSlot& t : weights.layout().tensors()) {
-        const float* p = weights.data() + t.offset;
+ModelWeights ModelWeights::from_data(const ModelConfig& config, const std::vector<float>& data) {
+    const auto reject = [](const std::string& why) -> void {
+        throw std::runtime_error("pesos en memoria: " + why);
+    };
+    try {
+        config.validate();
+    } catch (const std::exception& e) {
+        reject(e.what());
+    }
+    const auto expected = static_cast<std::size_t>(config.num_parameters());
+    if (data.size() != expected) {
+        reject(std::to_string(data.size()) + " floats y la configuración (" + config.to_string() + ") pide " +
+               std::to_string(expected));
+    }
+    Tensor<float> storage({expected});
+    std::copy(data.begin(), data.end(), storage.data());
+    ModelWeights weights(config, std::move(storage));
+    const std::string bad = first_non_finite(weights);
+    if (!bad.empty()) reject(bad);
+    return weights;
+}
+
+// Un NaN o Inf en los pesos indica una exportación corrupta: mejor fallar al cargar que en los logits.
+std::string ModelWeights::first_non_finite(const ModelWeights& w) {
+    for (const TensorSlot& t : w.layout().tensors()) {
+        const float* p = w.data() + t.offset;
         for (std::size_t i = 0; i < t.numel; ++i) {
             if (!std::isfinite(p[i])) {
-                fail(path, "el tensor " + t.name + " tiene un valor no finito en la posición " + std::to_string(i));
+                return "el tensor " + t.name + " tiene un valor no finito en la posición " + std::to_string(i);
             }
         }
     }
-    return weights;
+    return {};
 }
 
 }  // namespace tinyllm::engine

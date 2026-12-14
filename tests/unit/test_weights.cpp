@@ -232,3 +232,29 @@ TEST_F(Weights, RejectsFileShorterThanHeader) {
 TEST_F(Weights, RejectsMissingFile) {
     EXPECT_THROW(ModelWeights::load((dir_ / "no_existe.bin").string()), std::runtime_error);
 }
+
+// ---- from_data: pesos en memoria con las mismas validaciones ---------------------------------
+
+TEST(WeightsFromData, PlacesEveryValueAtItsIndex) {
+    const ModelConfig c = tiny_config();
+    std::vector<float> data(static_cast<std::size_t>(c.num_parameters()));
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<float>(i);
+    const ModelWeights w = ModelWeights::from_data(c, data);
+    EXPECT_EQ(w.num_floats(), data.size());
+    EXPECT_EQ(w.layer(1).fc2_b[0], static_cast<float>(w.layout().layer(1).fc2_b));
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(w.data()) % 64, 0u);
+}
+
+TEST(WeightsFromData, RejectsWrongSizeAndNonFiniteValues) {
+    const ModelConfig c = tiny_config();
+    std::vector<float> data(static_cast<std::size_t>(c.num_parameters()) - 1, 0.0f);
+    EXPECT_THROW(ModelWeights::from_data(c, data), std::runtime_error);
+    data.push_back(0.0f);
+    data[WeightsLayout(c).layer(1).proj_w + 3] = std::numeric_limits<float>::quiet_NaN();
+    try {
+        ModelWeights::from_data(c, data);
+        FAIL() << "se esperaba un error";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("layers.1.proj.w"), std::string::npos) << e.what();
+    }
+}

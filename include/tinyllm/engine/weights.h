@@ -87,6 +87,11 @@ public:
     // exactamente 36 + 4 × parámetros (truncado o con bytes de sobra) o algún peso es NaN o Inf.
     static ModelWeights load(const std::string& path);
 
+    // Pesos ya en memoria (pruebas y modelos sintéticos), con las mismas validaciones que load:
+    // configuración coherente, exactamente num_parameters() floats y ningún NaN o Inf.
+    // Lanza std::runtime_error si algo no cuadra.
+    static ModelWeights from_data(const ModelConfig& config, const std::vector<float>& data);
+
     const ModelConfig& config() const { return config_; }
     const WeightsLayout& layout() const { return layout_; }
 
@@ -102,6 +107,8 @@ public:
 
 private:
     ModelWeights(ModelConfig config, Tensor<float> storage);
+    // Mensaje con el primer peso NaN o Inf, o vacío si no hay ninguno.
+    static std::string first_non_finite(const ModelWeights& w);
 
     ModelConfig config_;
     WeightsLayout layout_;

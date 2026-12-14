@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compila y ejecuta todas las pruebas.
-#   1. Siempre: build CPU (USE_CUDA=OFF), como exige la regla "se compila sin CUDA".
+#   1. Siempre: build CPU (USE_CUDA=OFF): comprueba que todo compila y pasa sin CUDA.
 #   2. Si hay nvcc: build GPU (USE_CUDA=ON) y sus pruebas.
 #
 # Uso: ./run_all_tests.sh [--cpu-only]
@@ -18,8 +18,9 @@ run_suite() {
         || { cat "${dir}.configure.log"; exit 1; }
     echo "==> [${name}] compilando"
     cmake --build "${dir}" -j "${JOBS}"
-    echo "==> [${name}] ejecutando pruebas"
-    ctest --test-dir "${dir}" --output-on-failure
+    # En paralelo: más rápido y destapa pruebas que comparten estado (archivos, carpetas; P-012).
+    echo "==> [${name}] ejecutando pruebas (${JOBS} a la vez)"
+    ctest --test-dir "${dir}" --output-on-failure -j "${JOBS}"
 }
 
 run_suite "CPU" "${ROOT}/build" -DUSE_CUDA=OFF

@@ -37,7 +37,14 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $out = Join-Path $root "results\raw\$stamp\engine_cpu_laptop"
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$cpu = Get-CimInstance Win32_Processor
+# Modo de energía de Windows 11 (Configuración → Energía), aparte del plan clásico de powercfg.
+$overlay = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes" -ErrorAction SilentlyContinue).ActiveOverlayAcPowerScheme
+$powerMode = switch ($overlay) {
+    "ded574b5-45a0-4f42-8737-46345c09c238" { "Mejor rendimiento" }
+    "961cc777-2547-4f9d-8174-7d86181b8a7a" { "Mejor eficiencia energética" }
+    { -not $_ -or $_ -eq "00000000-0000-0000-0000-000000000000" } { "Equilibrado" }
+    default { "desconocido ($overlay)" }
+}$cpu = Get-CimInstance Win32_Processor
 $os = Get-CimInstance Win32_OperatingSystem
 $gpp = (& g++ --version 2>$null | Select-Object -First 1)
 $info = @(
@@ -47,6 +54,7 @@ $info = @(
     "Sistema: $($os.Caption) $($os.Version)",
     "Energía: " + $(if ($onAc) { "enchufada" } else { "BATERÍA (no válida para el informe)" }),
     "Plan de energía: " + ((powercfg /getactivescheme) -replace '^.*\((.*)\)\s*$', '$1'),
+    "Modo de energía (Windows 11, enchufada): " + $powerMode,
     "Compilador: $gpp · build $Build ($buildType)",
     "Commit: " + (git log --oneline -n 1)
 )

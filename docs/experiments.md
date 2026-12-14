@@ -396,4 +396,31 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **Con núcleos reales, CPU-mt sí escala:** 2,4–2,9× con 4 hilos en las lineales grandes, por debajo del ideal de 4. Es la parte que Colab (1 núcleo físico) no podía mostrar.
   - **Con 2 hilos el decode del modelo entrenado es más lento (0,81×).** Cada token hace ~31 repartos entre hilos (4 lineales y la atención por capa, más los logits) sobre muy poco trabajo (d = 256). La diferencia, ~0,9 ms por token, es del orden de 31 veces el costo de despertar un hilo con una variable de condición en Windows (decenas de µs). Con el modelo grande (d = 1024) hay trabajo de sobra y el decode escala 1,75–3,7×. En el servidor, el número de hilos debería depender del tamaño del modelo.
   - **8 hilos rinden mucho más de lo esperado frente a 4: 1,7–2,3× en el prefill** (hasta 6,24× sobre CPU-seq con solo 4 núcleos físicos). El hyperthreading suele aportar 1,0–1,3×. La medición no basta para explicarlo. Dos hipótesis: (a) con el plan "Equilibrado", Windows estaciona núcleos (*core parking*) o coloca 4 hilos en 2 núcleos físicos, así que "4 hilos" no son 4 núcleos; (b) en las formas grandes, W (12 MB) no cabe en la caché y dos hilos por núcleo esconden la espera a memoria. La lineal `qkv 256 → 768` (W de 0,8 MB, cabe en la caché) también gana 1,73× de 4 a 8 hilos, lo que apunta más a (a) que a (b).
-- **Qué probar después:** repetir 4 y 8 hilos con el plan de energía "Alto rendimiento" (sin estacionamiento de núcleos): si (a) es la causa, 4 hilos debería acercarse a 4× y la ganancia de 8 bajar a 1,0–1,3×.
+- **Qué probar después:** repetir 4 y 8 hilos con el plan de energía "Alto rendimiento" (sin estacionamiento de núcleos): si (a) es la causa, 4 hilos debería acercarse a 4× y la ganancia de 8 bajar a 1,0–1,3×. Hecho en EXP-015: lo confirma para la lineal.
+
+## EXP-015: ¿el modo de energía explicaba el escalado de EXP-014?
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.1 · la misma laptop de EXP-014, enchufada, con el modo de energía de Windows 11 en **"Mejor rendimiento"** (en EXP-014 no se había cambiado; el script ahora registra este modo, que es aparte del plan de `powercfg`). Mismo binario y mismas formas. Resultados en `results/raw/20261214-164820/engine_cpu_laptop/` (máquina local).
+- **Pregunta y lo que esperaba:** si la ganancia anómala de 8 hilos frente a 4 (1,7–2,3×) venía de que Windows estacionaba núcleos, con "Mejor rendimiento" 4 hilos debería acercarse a 4× y el paso de 4 a 8 bajar a 1,0–1,3× (lo normal del hyperthreading).
+- **Qué cambié:** solo el modo de energía.
+- **Cómo lo medí:** igual que EXP-014 (`scripts/bench_engine_cpu_laptop.ps1`).
+- **Resultado** (aceleración sobre CPU-seq; entre paréntesis, la de EXP-014):
+
+  | Caso | CPU-seq | 2 hilos | 4 hilos | 8 hilos | 8 / 4 |
+  | --- | --- | --- | --- | --- | --- |
+  | lineal qkv 256 → 768, 256 filas | 12,1 ms (20,0) | 2,14× (1,29) | 4,07× (2,67) | 4,32× (4,61) | 1,06 (1,73) |
+  | lineal fc1 256 → 1024, 256 filas | 14,0 ms (16,9) | 2,02× (1,10) | 3,55× (2,06) | 3,79× (3,11) | 1,07 (1,51) |
+  | lineal qkv 1024 → 3072, 256 filas | 174 ms (283) | 1,96× (1,39) | 2,89× (2,53) | 3,91× (5,69) | 1,35 (2,25) |
+  | lineal fc2 4096 → 1024, 256 filas | 238 ms (324) | 1,88× (1,26) | 2,93× (2,40) | 3,76× (4,25) | 1,29 (1,77) |
+  | lineal fc2 4096 → 1024, 1 fila | 1,76 ms (3,81) | 1,93× (1,55) | 2,84× (2,87) | 2,83× (3,96) | 1,00 (1,39) |
+  | `trained`, prefill de 256 | 293 ms (433) | 1,15× (1,05) | 1,93× (1,50) | 3,13× (3,06) | 1,62 (2,05) |
+  | `trained`, decode tras 128 | 2,73 ms/token (3,85) | 1,10× (0,81) | 1,41× (1,57) | 1,41× (1,66) | 1,00 (1,06) |
+  | `scale_1024x12_c2048`, prefill de 64 | 2,26 s (4,22) | 1,20× (1,66) | 1,76× (2,76) | 2,44× (6,24) | 1,39 (2,26) |
+  | `scale_1024x12_c2048`, decode tras 128 | 84,9 ms/token (124) | 1,89× (1,75) | 2,55× (2,36) | 2,17× (3,74) | 0,85 (1,59) |
+
+  - La fila `fc2 256 → 1024` (no mostrada) tuvo una mediana de 4 hilos muy dispersa (p25 4,2 ms, mediana 6,8 ms); no se usa para concluir.
+- **Conclusión:**
+  - **En la lineal aislada, la hipótesis se confirma:** 2 hilos dan ~2×, 4 hilos 2,9–4,1×, y pasar de 4 a 8 aporta solo 1,0–1,35×, lo esperable del hyperthreading. La "ganancia de 8 hilos" de EXP-014 era sobre todo que 4 hilos rendían de menos con el modo por defecto.
+  - **El modo de energía cambia también CPU-seq:** 1,2–2,2× más rápido con un solo hilo. Los tiempos absolutos de la laptop solo son comparables con el mismo modo, por eso ahora el script lo registra.
+  - **El decode del modelo grande deja de mejorar con 8 hilos (0,85× frente a 4)** y queda en 33 ms/token: leer 617 MB de pesos por token a ese ritmo son ~18,5 GB/s, del orden del ancho de banda de memoria de la laptop. A partir de 4 hilos el decode está limitado por memoria, no por cálculo: más hilos solo compiten por el mismo bus.
+  - **Sin explicar:** el prefill del modelo completo escala bastante menos que su lineal aislada (2 hilos: 1,15–1,20× frente a ~2×), aunque la lineal es la mayor parte del cálculo. Con estas mediciones (tiempo total por forward) no se puede saber qué parte del forward no escala.
+- **Qué probar después:** medir el tiempo por operación dentro del forward (lineales, atención y el resto) con 1, 2 y 4 hilos, para encontrar la parte del prefill que no escala.

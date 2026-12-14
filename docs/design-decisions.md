@@ -28,6 +28,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [020](#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada) | Pesos del motor en un único búfer con disposición calculada | Aceptado | 3.1 |
 | [021](#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride) | Operaciones del motor como funciones sobre punteros con stride | Aceptado | 3.2 |
 | [022](#adr-022-caché-kv-por-secuencia-fuera-del-motor) | Caché KV por secuencia, fuera del motor | Aceptado | 3.3 |
+| [023](#adr-023-cpu-seq-con-bloques-en-registros-y-cpu-mt-por-salidas-idénticos-bit-a-bit) | CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit | Aceptado | 3.5 |
 
 ---
 
@@ -365,3 +366,21 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Memoria por secuencia, 2 × capas × contexto × d × 4 B: 3,1 MB en el modelo entrenado y 201 MB en el de 12 capas, d 1024 y contexto 2048 (un lote de 8 ocupa 1,6 GB).
   - Pruebas: el motor coincide con un forward completo sin caché (atención sobre la salida de `qkv`) y partir el prompt en cualquier punto da los mismos logits y la misma caché. Nueve mutaciones típicas (no actualizar la historia, K en otra posición, no guardar V, posición desde 0 en el decode, logits de la primera fila, empates al último, no parar en el contexto, no avanzar la caché, convolución sin historia) hacen fallar las pruebas.
   - Un `CpuEngine` no se usa desde dos hilos a la vez; el servidor tendrá un hilo dueño del motor.
+
+## ADR-023: CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** EXP-011 midió ~2 GFLOP/s en el prefill y en el decode, y el mismo costo por token en los dos. La lineal de la 3.2 calcula cada salida con un solo acumulador: cada suma espera a la anterior (~4 ciclos de latencia), y el compilador no puede reordenarlas para usar SIMD sin cambiar el resultado en float. CPU-seq y CPU-mt son filas de la tabla principal frente a la GPU, y Colab, la máquina de medición (ADR-016), tiene 1 núcleo físico con 2 hilos de hardware.
+- **Decisión:**
+  - `linear` calcula bloques de 4 filas × 4 salidas con 16 acumuladores independientes: el procesador avanza 16 cadenas de sumas a la vez y cada peso leído sirve a 4 filas. Cada acumulador suma en el mismo orden que la versión directa, que queda como `linear_reference`: el resultado es **idéntico bit a bit**. El proyecto compila en modo ISO (`CMAKE_CXX_EXTENSIONS OFF`), en el que GCC no fusiona multiplicación y suma (`-ffp-contract=off`), así que los dos caminos redondean igual.
+  - CPU-mt: con un `ThreadPool`, la lineal reparte rangos de salidas (múltiplos de 16 floats, una línea de caché) para todas las filas, y la atención reparte los pares (consulta, cabeza). Cada valor lo calcula un solo hilo en el mismo orden: el resultado no depende del número de hilos. `CpuEngine(pesos, pool)` y `tinyllm_generate --threads N`.
+  - LayerNorm, la convolución, GELU y las sumas residuales siguen en un hilo: son O(N·d) frente a O(N·d²) de las lineales.
+- **Alternativas:**
+  - Repartir filas entre hilos: en el decode hay una sola fila y los demás hilos no tendrían trabajo.
+  - Repartir un mismo producto punto entre hilos (reducción paralela): cambia el orden de las sumas, el resultado deja de ser reproducible entre números de hilos, y exige sincronizar cada salida.
+  - `-ffast-math` o acumuladores parciales a lo largo de k: el compilador vectorizaría, pero el resultado cambiaría con el compilador y las opciones; la referencia de los kernels perdería su valor.
+  - Dejar CPU-seq sin optimizar: la comparación con la GPU exageraría la ventaja de la GPU.
+- **Consecuencias:**
+  - Las pruebas exigen igualdad exacta (tiling frente a la referencia en formas con bordes; 2, 3 y 4 hilos frente a 1 en la lineal, la atención y el motor completo), no una tolerancia. Cuatro mutaciones (suma en otro orden, una salida o una fila sin calcular, un par de la atención saltado) las hacen fallar; cruzar consulta y cabeza en el reparto no, porque recorre los mismos pares en otro orden (mutante equivalente).
+  - `bench_engine_cpu` mide la referencia, CPU-seq y CPU-mt en la misma sesión, para separar el efecto del tiling del de los hilos (EXP-012).
+  - El orden de las sumas de la CPU sigue siendo el más simple (k creciente): es la referencia natural de los kernels de la etapa 4.

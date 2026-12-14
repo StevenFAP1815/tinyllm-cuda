@@ -2,3 +2,4 @@
 # Las próximas etapas agregan aquí: engine, sampling y server.
 add_subdirectory(common)
 add_subdirectory(tokenizer)
+add_subdirectory(engine)

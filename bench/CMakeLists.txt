@@ -8,3 +8,8 @@ add_executable(bench_memory bench_memory.cpp)
 tinyllm_target_cuda_sources(bench_memory bench_memory_gpu.cu)
 target_link_libraries(bench_memory PRIVATE tinyllm_bench)
 tinyllm_configure_target(bench_memory)
+
+# Motor en CPU: lineal (referencia, tiling, hilos) y prefill/decode de punta a punta (subetapa 3.5).
+add_executable(bench_engine_cpu bench_engine_cpu.cpp)
+target_link_libraries(bench_engine_cpu PRIVATE tinyllm_bench tinyllm_engine)
+tinyllm_configure_target(bench_engine_cpu)

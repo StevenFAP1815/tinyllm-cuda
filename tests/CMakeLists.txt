@@ -37,6 +37,12 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME python.cuda_barriers
     COMMAND ${Python3_EXECUTABLE} -m unittest -v test_cuda_barriers
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+  # Prueba de humo de tinyllm_generate (formato que lee el notebook 08, parada del greedy, errores).
+  add_test(NAME python.generate_cli
+    COMMAND ${Python3_EXECUTABLE} -m unittest -v test_generate_cli
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+  set_tests_properties(python.generate_cli PROPERTIES
+    ENVIRONMENT "TINYLLM_GENERATE=$<TARGET_FILE:tinyllm_generate>")
   set_tests_properties(python.prepare_corpus python.reference_integrity python.cuda_barriers
-    PROPERTIES TIMEOUT ${TINYLLM_TEST_TIMEOUT})
+    python.generate_cli PROPERTIES TIMEOUT ${TINYLLM_TEST_TIMEOUT})
 endif()

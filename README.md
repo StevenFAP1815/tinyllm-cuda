@@ -65,7 +65,7 @@ clona la rama indicada en `BRANCH`):
 | `05_bpe_gpu.ipynb` | BPE en la T4 contra CPU-seq y CPU-mt (256, 512 y 768 fusiones), compute-sanitizer | `results/raw/<sello>/bpe_gpu/` |
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
-| `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch; hoy, el cargador de pesos contra `model.pt` en las 5 exportaciones | — |
+| `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch en las 5 exportaciones: el cargador contra `model.pt`, y los logits y los 50 tokens greedy contra `reference.json` | `results/raw/<sello>/engine_cpu/` |
 
 ## Modelo de referencia
 
@@ -101,6 +101,16 @@ que no haya `NaN`/`Inf`). Para inspeccionar un archivo:
 ```bash
 ./build/apps/tinyllm_weights export/trained/weights.bin          # configuración y tabla por tensor
 ./build/apps/tinyllm_weights export/trained/weights.bin --tsv    # solo la tabla, para comparar en Python
+```
+
+Para generar con el motor en CPU:
+
+```bash
+# demo: texto -> tokenizer -> greedy -> texto
+./build/apps/tinyllm_generate --weights export/trained/weights.bin --tokenizer quijote-1024.bpe \
+    --text "En un lugar de la Mancha" --tokens 50
+# validación: un prompt de ids por línea; escribe logits, greedy y tiempos por prompt
+./build/apps/tinyllm_generate --weights export/trained/weights.bin --prompts prompts.txt --out out.txt
 ```
 
 ## Tokenizer
@@ -140,7 +150,7 @@ En CMake, `tinyllm_target_cuda_sources(objetivo archivos.cu...)` elige el modo s
 ```
 include/tinyllm/   interfaces públicas de cada módulo (common, tokenizer, engine, sampling, server)
 src/               implementación; cada módulo es una biblioteca estática
-apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode, tinyllm_weights; luego cli y servidor)
+apps/              ejecutables (tinyllm_info, tinyllm_bpe_train, tinyllm_encode, tinyllm_weights, tinyllm_generate; luego servidor)
 tests/unit/        una prueba por componente; cada kernel GPU contra su gemelo CPU
 tests/integration/ motor completo contra las salidas de referencia de PyTorch
 bench/             harness de benchmarks (mediana, dispersión, CSV)

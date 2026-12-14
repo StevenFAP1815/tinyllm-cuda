@@ -282,3 +282,28 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - Un archivo incompleto se rechaza con el motivo exacto (le falta un float), en vez de cargar pesos corridos.
   - La carga ronda los 400–500 MB/s; el modelo más grande tarda ~1,5 s. Es un costo de arranque, una vez por proceso: no afecta a la latencia por token.
 - **Qué probar después:** en la 3.4, el forward completo contra los logits y los tokens greedy de `reference.json`.
+
+## EXP-011: el motor en CPU contra PyTorch
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 3.4 · Colab, AMD EPYC 7B12 (notebook `08_engine_cpu`, sección 2; build CPU en Release, un hilo). Resultados en `MyDrive/tinyllm/results/raw/20261214-023350/engine_cpu/validation.csv`.
+- **Pregunta y lo que esperaba:** ¿el motor reproduce los logits y el greedy de PyTorch en las 5 exportaciones de EXP-009? Esperaba errores absolutos de 1e-5 a 1e-4 en los logits: PyTorch suma en otro orden (bloques de MKL/oneDNN), y tras 6–12 capas en float32 la diferencia se acumula.
+- **Qué cambié:** la exportación (entrenada y 4 de escala, una con ventana de 128) y el prompt (1, 8, 32 y 128 tokens y el contexto completo): 25 casos.
+- **Cómo lo medí:** `tinyllm_generate` hace el prefill de cada prompt de `reference.json`, escribe los logits de la última posición y sigue con el greedy (hasta 50 tokens) usando la caché KV. El notebook compara con `last_logits` y `greedy`. Criterios: error absoluto máximo ≤ 1e-3 (los logits del modelo entrenado llegan a ~14, así que equivale a ~1e-4 relativo) y greedy igual o, si difiere, con la primera diferencia en un casi empate (margen entre los dos mejores logits de PyTorch ≤ 1e-3). Los tiempos son de una sola corrida: orientativos, no siguen el protocolo de ADR-009.
+- **Resultado:** 25/25 con logits dentro de la tolerancia y **25/25 con el greedy idéntico** (ningún casi empate).
+
+  | Exportación | Peor error absoluto | Peor error relativo (al mayor \|logit\|) | Mayor \|logit\| | Greedy | Prefill del contexto completo | Decode por token |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `trained` (256) | 1,05e-5 | 9,9e-7 | 8,4–14,3 | 50/50 en 4 prompts, 1/1 en el completo | 1,06 s | 4,4–4,8 ms |
+  | `scale_512x6_c512` | 1,8e-6 | 1,3e-6 | 1,4–1,5 | idéntico | 9,06 s | 18,0–19,3 ms |
+  | `scale_512x6_c512_w128` | 1,8e-6 | 1,3e-6 | 1,4–1,5 | idéntico | 9,02 s | 18,1–19,5 ms |
+  | `scale_768x12_c1024` | 2,9e-6 | 1,8e-6 | 1,6–2,4 | idéntico | 86,2 s | 80,9–82,9 ms |
+  | `scale_1024x12_c2048` | 4,5e-6 | 2,4e-6 | 1,9–2,9 | idéntico | 324 s | 145–148 ms |
+
+  - Modelo entrenado: el texto del motor y el de PyTorch son idénticos en los 5 prompts (por ejemplo, tras «…se adelantaba a sus añ»: «os a sus señores del mundo. Y así, le dijo: — ¿Qué es lo que yo me ha dicho, señor mío…»).
+  - Prefill por token: `trained` 4,4 ms con 1 token y 4,1 ms con 256; `scale_1024x12_c2048` 140 ms con 1 token y 158 ms con 2048.
+  - Demo («En un lugar de la Mancha», 8 tokens, 60 generados): prefill 41,4 ms y decode 5,11 ms por token.
+- **Conclusión:**
+  - **El motor en CPU reproduce a PyTorch**: el peor error (1,05e-5) queda en el extremo bajo de lo esperado y unas 100 veces por debajo de la tolerancia, también con 12 capas, contexto 2048 y atención con ventana. La caché KV, la historia de la convolución y la regla de parada del greedy coinciden con la referencia. El error absoluto es mayor en el modelo entrenado porque sus logits son unas 5 veces más grandes; el relativo es parecido en todos (~1e-6).
+  - **En CPU-seq, el prefill cuesta lo mismo por token que el decode** (4,1 frente a 4,4 ms; 158 frente a 145 ms): procesar N filas a la vez no aprovecha que todas usan los mismos pesos, porque `linear` vuelve a leer W entera para cada fila. Las dos fases rinden ~2 GFLOP/s (unos 300 MFLOP por token en el modelo de 154 M, en ~145 ms). El prefill solo crece un poco por token con N largo, por la atención (cuadrática).
+  - La ventana de 128 no cambia el tiempo con 512 tokens (9,02 frente a 9,06 s): a ese tamaño la atención pesa poco frente a las lineales.
+  - Con un error de ~1e-5, la tolerancia de 1e-3 deja margen de sobra para el motor en GPU (etapa 4), que sumará en otro orden.
+- **Qué probar después:** el mismo criterio para la versión multihilo (3.5) y el motor en GPU (4.2). En la 3.5, aprovechar en el prefill que todas las filas comparten W (bloques de filas que reutilizan cada peso leído) además de repartir entre hilos; en la GPU, es lo que distingue el prefill (matriz × matriz) del decode (vector × matriz).

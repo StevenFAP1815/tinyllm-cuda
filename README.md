@@ -4,11 +4,12 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 3** (motor en CPU): tokenizer BPE completo
+> Proyecto final académico. Estado: **Etapa 4** (motor en GPU): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
-> caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos.
+> caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
+> GPU naive de cada operación, comparados con sus gemelos CPU.
 
 ## Requisitos
 
@@ -42,7 +43,8 @@ de bloque (`tests/python/test_cuda_barriers.py`).
 
 Al cambiar el motor, `python scripts/mutation/run.py --build-dir build` introduce uno a uno los
 errores típicos de `scripts/mutation/mutants.py` (varianza sin sesgo, K en otra posición, una
-salida sin calcular en el reparto entre hilos…) y comprueba que alguna prueba falla con cada uno;
+salida sin calcular en el reparto entre hilos, una reducción de bloque incompleta en un kernel…) y
+comprueba que alguna prueba falla con cada uno;
 restaura el código al terminar. Tarda unos minutos, por eso no forma parte de CTest.
 
 Opciones de CMake:
@@ -71,6 +73,7 @@ clona la rama indicada en `BRANCH`):
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
 | `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch en las 5 exportaciones: el cargador contra `model.pt`, y los logits y los 50 tokens greedy contra `reference.json` | `results/raw/<sello>/engine_cpu/` |
+| `09_engine_gpu.ipynb` | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande | `results/raw/<sello>/ops_gpu/` |
 
 ## Modelo de referencia
 

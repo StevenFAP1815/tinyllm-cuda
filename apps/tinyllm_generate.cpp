@@ -2,6 +2,7 @@
 //
 //   tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens 50]
 //   tinyllm_generate --weights W.bin --tokenizer T.bpe --text "En un lugar" [--tokens 50]
+//   --threads N reparte las lineales y la atención entre N hilos (CPU-mt); el resultado no cambia.
 //
 // Modo validación (--prompts): un prompt por línea, ids separados por espacios. Para cada uno
 // escribe en --out cuatro líneas:
@@ -36,12 +37,13 @@ namespace {
 struct Args {
     std::string weights, prompts, out, tokenizer, text;
     int tokens = 50;
+    int threads = 1;  // 1 = CPU-seq; más = CPU-mt (mismo resultado, ADR-023)
 };
 
 [[noreturn]] void usage(const char* why) {
     std::fprintf(stderr,
-                 "error: %s\nuso: tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens N]\n"
-                 "     tinyllm_generate --weights W.bin --tokenizer T.bpe --text \"...\" [--tokens N]\n",
+                 "error: %s\nuso: tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens N] [--threads N]\n"
+                 "     tinyllm_generate --weights W.bin --tokenizer T.bpe --text \"...\" [--tokens N] [--threads N]\n",
                  why);
     std::exit(2);
 }
@@ -64,6 +66,13 @@ Args parse(int argc, char** argv) {
                 usage("--tokens debe ser un entero");
             }
             if (a.tokens < 0) usage("--tokens debe ser >= 0");
+        } else if (k == "--threads") {
+            try {
+                a.threads = std::stoi(v);
+            } catch (const std::exception&) {
+                usage("--threads debe ser un entero");
+            }
+            if (a.threads < 1) usage("--threads debe ser >= 1");
         } else usage(("opción desconocida: " + k).c_str());
     }
     if (a.weights.empty()) usage("--weights es obligatorio");
@@ -155,7 +164,8 @@ int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
     try {
         const ModelWeights weights = ModelWeights::load(a.weights);
-        CpuEngine engine(weights);
+        ThreadPool pool(static_cast<std::size_t>(a.threads));
+        CpuEngine engine(weights, a.threads > 1 ? &pool : nullptr);
         return a.prompts.empty() ? run_demo(a, engine) : run_validation(a, engine);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

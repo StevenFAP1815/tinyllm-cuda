@@ -11,6 +11,7 @@
 
 #include "tinyllm/common/model_config.h"
 #include "tinyllm/common/tensor.h"
+#include "tinyllm/common/thread_pool.h"
 #include "tinyllm/engine/weights.h"
 
 namespace tinyllm::engine {
@@ -55,8 +56,10 @@ int argmax(const float* values, int n);
 
 class CpuEngine {
 public:
-    // Guarda una referencia a los pesos: deben vivir más que el motor.
-    explicit CpuEngine(const ModelWeights& weights);
+    // Guarda una referencia a los pesos (y al pool, si lo hay): deben vivir más que el motor.
+    // Con pool, las lineales y la atención se reparten entre sus hilos (CPU-mt); el resultado es
+    // idéntico bit a bit al de CPU-seq (ADR-023).
+    explicit CpuEngine(const ModelWeights& weights, ThreadPool* pool = nullptr);
 
     const ModelConfig& config() const { return config_; }
 
@@ -84,6 +87,7 @@ private:
     void check_cache(const KvCache& cache) const;
 
     const ModelWeights& weights_;
+    ThreadPool* pool_;
     ModelConfig config_;
     // Búferes de trabajo, de max_seq_len filas: x (flujo residual), normed (salida de LN),
     // tmp (salida de conv, proj y fc2), qkv [N, 3d], attn [N, d], hidden [N, 4d].

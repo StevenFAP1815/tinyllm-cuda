@@ -1,5 +1,7 @@
 #include "tinyllm/engine/ops.h"
 
+#include "tinyllm/common/thread_pool.h"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -51,8 +53,74 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
     }
 }
 
-void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out) {
+namespace {
+
+// Bloque de R filas × O salidas con R·O acumuladores independientes (register tiling).
+// Cada acumulador suma x[r][k] · W[o][k] para k = 0, 1, ..., in − 1 en ese orden y después el
+// sesgo, igual que linear_reference: el resultado es idéntico bit a bit. Lo que cambia es que el
+// procesador avanza R·O cadenas de sumas a la vez en lugar de esperar a cada suma (~4 ciclos), y
+// cada peso leído se usa en R filas.
+template <int R, int O>
+void linear_tile(const float* x, const float* W, const float* bias, float* y, int r, int o, int in, int out) {
+    float acc[R][O] = {};
+    const float* xr[R];
+    const float* wo[O];
+    for (int i = 0; i < R; ++i) xr[i] = x + static_cast<std::size_t>(r + i) * in;
+    for (int j = 0; j < O; ++j) wo[j] = W + static_cast<std::size_t>(o + j) * in;
+    for (int k = 0; k < in; ++k) {
+        float xv[R];
+        for (int i = 0; i < R; ++i) xv[i] = xr[i][k];
+        for (int j = 0; j < O; ++j) {
+            const float w = wo[j][k];
+            for (int i = 0; i < R; ++i) acc[i][j] += xv[i] * w;
+        }
+    }
+    for (int i = 0; i < R; ++i) {
+        float* yr = y + static_cast<std::size_t>(r + i) * out;
+        for (int j = 0; j < O; ++j) yr[o + j] = bias ? acc[i][j] + bias[o + j] : acc[i][j];
+    }
+}
+
+constexpr int kTileRows = 4, kTileOuts = 4;
+
+template <int R>
+void linear_row_block(const float* x, const float* W, const float* bias, float* y, int r, int in, int out, int o0,
+                      int o1) {
+    int o = o0;
+    for (; o + kTileOuts <= o1; o += kTileOuts) linear_tile<R, kTileOuts>(x, W, bias, y, r, o, in, out);
+    for (; o < o1; ++o) linear_tile<R, 1>(x, W, bias, y, r, o, in, out);
+}
+
+// Todas las filas, salidas [o0, o1): bloques de 4 filas y luego las que sobran de a una.
+void linear_outputs(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out, int o0,
+                    int o1) {
+    int r = 0;
+    for (; r + kTileRows <= rows; r += kTileRows) linear_row_block<kTileRows>(x, W, bias, y, r, in, out, o0, o1);
+    for (; r < rows; ++r) linear_row_block<1>(x, W, bias, y, r, in, out, o0, o1);
+}
+
+}  // namespace
+
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out, ThreadPool* pool) {
     require(rows >= 0 && in > 0 && out > 0, "linear", "dimensiones inválidas");
+    if (!pool || pool->num_threads() == 1) {
+        linear_outputs(x, W, bias, y, rows, in, out, 0, out);
+        return;
+    }
+    // Cada hilo calcula un rango de salidas para todas las filas: sirve también al decode (una
+    // fila) y cada salida la suma un solo hilo en el mismo orden, así que el resultado no depende
+    // del número de hilos. Rangos en múltiplos de 16 floats (64 B): dos hilos no escriben en la
+    // misma línea de caché de y salvo en los bordes de fila.
+    constexpr int kChunk = 16;
+    const int blocks = (out + kChunk - 1) / kChunk;
+    pool->parallel_for(0, static_cast<std::size_t>(blocks), [&](std::size_t b0, std::size_t b1) {
+        linear_outputs(x, W, bias, y, rows, in, out, static_cast<int>(b0) * kChunk,
+                       std::min(out, static_cast<int>(b1) * kChunk));
+    });
+}
+
+void linear_reference(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out) {
+    require(rows >= 0 && in > 0 && out > 0, "linear_reference", "dimensiones inválidas");
     for (int r = 0; r < rows; ++r) {
         const float* xr = x + static_cast<std::size_t>(r) * in;
         float* yr = y + static_cast<std::size_t>(r) * out;
@@ -98,8 +166,41 @@ void causal_conv1d(const float* x, const float* history, const float* w, const f
     }
 }
 
+namespace {
+
+// Una consulta i y una cabeza h. scores: búfer de al menos n_keys floats, propio del hilo.
+void attend_one(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+                int out_stride, const AttentionShape& s, float scale, int i, int h, float* scores) {
+    const int pos = s.first_query_pos + i;
+    const int first_key = s.window > 0 ? std::max(0, pos - s.window + 1) : 0;
+    const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * s.head_dim;
+    float max_score = -INFINITY;
+    for (int j = first_key; j <= pos; ++j) {
+        const float* kj = k + static_cast<std::size_t>(j) * kv_stride + h * s.head_dim;
+        float dot = 0.0f;
+        for (int e = 0; e < s.head_dim; ++e) dot += qi[e] * kj[e];
+        scores[j] = dot * scale;
+        max_score = std::max(max_score, scores[j]);
+    }
+    // Softmax restando el máximo: exp() nunca desborda y el resultado no cambia.
+    float total = 0.0f;
+    for (int j = first_key; j <= pos; ++j) {
+        scores[j] = std::exp(scores[j] - max_score);
+        total += scores[j];
+    }
+    float* oi = out + static_cast<std::size_t>(i) * out_stride + h * s.head_dim;
+    std::fill(oi, oi + s.head_dim, 0.0f);
+    for (int j = first_key; j <= pos; ++j) {
+        const float p = scores[j] / total;
+        const float* vj = v + static_cast<std::size_t>(j) * kv_stride + h * s.head_dim;
+        for (int e = 0; e < s.head_dim; ++e) oi[e] += p * vj[e];
+    }
+}
+
+}  // namespace
+
 void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
-               float* out, int out_stride, const AttentionShape& s) {
+               float* out, int out_stride, const AttentionShape& s, ThreadPool* pool) {
     require(s.n_queries >= 0 && s.n_heads > 0 && s.head_dim > 0 && s.first_query_pos >= 0 && s.window >= 0,
             "attention", "dimensiones inválidas");
     require(s.first_query_pos + s.n_queries <= s.n_keys, "attention",
@@ -110,35 +211,20 @@ void attention(const float* q, int q_stride, const float* k, const float* v, int
             "un paso entre filas es menor que n_heads · head_dim");
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(s.head_dim));
-    std::vector<float> scores(static_cast<std::size_t>(std::max(s.n_keys, 1)));
-    // Fila por fila: la matriz completa de puntuaciones (N × N por cabeza) no se guarda nunca.
-    for (int i = 0; i < s.n_queries; ++i) {
-        const int pos = s.first_query_pos + i;
-        const int first_key = s.window > 0 ? std::max(0, pos - s.window + 1) : 0;
-        for (int h = 0; h < s.n_heads; ++h) {
-            const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * s.head_dim;
-            float max_score = -INFINITY;
-            for (int j = first_key; j <= pos; ++j) {
-                const float* kj = k + static_cast<std::size_t>(j) * kv_stride + h * s.head_dim;
-                float dot = 0.0f;
-                for (int e = 0; e < s.head_dim; ++e) dot += qi[e] * kj[e];
-                scores[j] = dot * scale;
-                max_score = std::max(max_score, scores[j]);
-            }
-            // Softmax restando el máximo: exp() nunca desborda y el resultado no cambia.
-            float total = 0.0f;
-            for (int j = first_key; j <= pos; ++j) {
-                scores[j] = std::exp(scores[j] - max_score);
-                total += scores[j];
-            }
-            float* oi = out + static_cast<std::size_t>(i) * out_stride + h * s.head_dim;
-            std::fill(oi, oi + s.head_dim, 0.0f);
-            for (int j = first_key; j <= pos; ++j) {
-                const float p = scores[j] / total;
-                const float* vj = v + static_cast<std::size_t>(j) * kv_stride + h * s.head_dim;
-                for (int e = 0; e < s.head_dim; ++e) oi[e] += p * vj[e];
-            }
+    // Consulta por consulta: la matriz completa de puntuaciones (N × N por cabeza) no se guarda.
+    // Cada par (consulta, cabeza) es independiente y lo calcula un solo hilo, siempre igual.
+    const auto run = [&](std::size_t p0, std::size_t p1) {
+        std::vector<float> scores(static_cast<std::size_t>(std::max(s.n_keys, 1)));
+        for (std::size_t p = p0; p < p1; ++p) {
+            attend_one(q, q_stride, k, v, kv_stride, out, out_stride, s, scale, static_cast<int>(p) / s.n_heads,
+                       static_cast<int>(p) % s.n_heads, scores.data());
         }
+    };
+    const std::size_t pairs = static_cast<std::size_t>(s.n_queries) * s.n_heads;
+    if (!pool || pool->num_threads() == 1) {
+        run(0, pairs);
+    } else {
+        pool->parallel_for(0, pairs, run);
     }
 }
 

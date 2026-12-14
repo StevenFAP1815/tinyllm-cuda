@@ -124,6 +124,15 @@ Para generar con el motor en CPU:
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
 ```
 
+En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo
+benchmark con 1, 2, 4 y 8 hilos y el entorno de la máquina (CPU, energía, plan de energía,
+compilador y commit) en `results/raw/<sello>/engine_cpu_laptop/`. Se niega a medir con batería:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\bench_engine_cpu_laptop.ps1 `
+    -Trained <ruta>\trained\weights.bin -Large <ruta>\scale_1024x12_c2048\weights.bin
+```
+
 ## Tokenizer
 
 ```bash

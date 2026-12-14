@@ -21,7 +21,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | PyTorch | la de Colab | modelo de referencia, entrenamiento, comparación | `reference/`, `06_train.ipynb` | 2.1a |
 | Matplotlib | la de Colab | curvas de pérdida y gráficas del informe | notebooks | 2.1a |
 | Hugging Face `tokenizers` | la de pip | punto de comparación del BPE | benchmarks del tokenizer | 7.1 |
-| compute-sanitizer | CUDA 12 | errores de memoria (`memcheck`) y carreras en memoria compartida (`racecheck`) en kernels reales | pruebas GPU en Colab (BPE desde la 1.5) | 1.5 |
+| compute-sanitizer | CUDA 12 | errores de memoria (`memcheck`) y carreras en memoria compartida (`racecheck`) en kernels reales | pruebas GPU en Colab (BPE desde la 1.5; kernels del motor desde la 4.1, también con `synccheck`, barreras en código divergente, e `initcheck`, lecturas sin inicializar) | 1.5 |
 | Nsight Systems (nsys) | CUDA 12 | línea de tiempo y rangos NVTX | perfilado | 4.4 / 7.3 |
 | Nsight Compute (ncu) | CUDA 12 | métricas por kernel y roofline | perfilado (si Colab lo permite) | 7.3 |
 | Git + GitHub | — | control de versiones, PRs por subetapa | todo | 0.1 |

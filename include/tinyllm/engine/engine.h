@@ -74,6 +74,10 @@ public:
     // (como máximo max_seq_len − prompt + 1 tokens).
     std::vector<int> generate_greedy(const std::vector<int>& prompt, int n_new);
 
+    // Sigue el greedy sobre una caché ya procesada: logits son los de su última posición (los que
+    // devolvió prefill o decode_step). Misma regla de parada que generate_greedy.
+    std::vector<int> continue_greedy(KvCache& cache, const float* logits, int n_new);
+
 private:
     // n tokens nuevos en las posiciones cache.pos() .. + n − 1; deja los logits de la última.
     const float* forward(const int* tokens, int n, KvCache& cache);

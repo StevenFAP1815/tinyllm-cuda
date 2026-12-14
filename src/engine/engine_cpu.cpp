@@ -82,6 +82,11 @@ const float* CpuEngine::decode_step(int token, KvCache& cache) {
 std::vector<int> CpuEngine::generate_greedy(const std::vector<int>& prompt, int n_new) {
     KvCache cache(config_);
     const float* logits = prefill(prompt.data(), static_cast<int>(prompt.size()), cache);
+    return continue_greedy(cache, logits, n_new);
+}
+
+std::vector<int> CpuEngine::continue_greedy(KvCache& cache, const float* logits, int n_new) {
+    check_cache(cache);
     std::vector<int> out;
     for (int i = 0; i < n_new; ++i) {
         const int token = argmax(logits, config_.vocab_size);

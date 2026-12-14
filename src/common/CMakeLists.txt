@@ -1,7 +1,12 @@
-# tinyllm_cuda_compat: solo cabecera. Con nvcc enlaza el runtime de CUDA; sin nvcc,
-# cuda_compat.h emula CUDA en CPU con hilos de sistema.
+# tinyllm_cuda_compat: solo cabecera. Con nvcc enlaza el runtime de CUDA; sin nvcc, la cabecera
+# provista (external/course/ec2/common/cuda_compat.h) emula CUDA en CPU con hilos de sistema y
+# include/tinyllm/common/cuda_compat.h agrega lo que le falta (ADR-019). external/course se agrega
+# como ruta para incluirla como "ec2/common/cuda_compat.h": con el nombre solo, la inclusión
+# encontraría primero la cabecera propia, que se llama igual.
 add_library(tinyllm_cuda_compat INTERFACE)
-target_include_directories(tinyllm_cuda_compat INTERFACE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(tinyllm_cuda_compat INTERFACE
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/external/course)
 target_link_libraries(tinyllm_cuda_compat INTERFACE Threads::Threads)
 if(USE_CUDA)
   target_link_libraries(tinyllm_cuda_compat INTERFACE CUDA::cudart)

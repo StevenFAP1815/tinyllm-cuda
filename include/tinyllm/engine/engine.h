@@ -56,6 +56,8 @@ int argmax(const float* values, int n);
 
 class CpuEngine {
 public:
+    using Cache = KvCache;  // GpuEngine::Cache es GpuKvCache: el código genérico usa Engine::Cache
+
     // Guarda una referencia a los pesos (y al pool, si lo hay): deben vivir más que el motor.
     // Con pool, las lineales y la atención se reparten entre sus hilos (CPU-mt); el resultado es
     // idéntico bit a bit al de CPU-seq (ADR-023).

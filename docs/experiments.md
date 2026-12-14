@@ -307,3 +307,38 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - La ventana de 128 no cambia el tiempo con 512 tokens (9,02 frente a 9,06 s): a ese tamaño la atención pesa poco frente a las lineales.
   - Con un error de ~1e-5, la tolerancia de 1e-3 deja margen de sobra para el motor en GPU (etapa 4), que sumará en otro orden.
 - **Qué probar después:** el mismo criterio para la versión multihilo (3.5) y el motor en GPU (4.2). En la 3.5, aprovechar en el prefill que todas las filas comparten W (bloques de filas que reutilizan cada peso leído) además de repartir entre hilos; en la GPU, es lo que distingue el prefill (matriz × matriz) del decode (vector × matriz).
+
+## EXP-012: CPU-seq con tiling y CPU-mt
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 3.5 · Colab, CPU de 1 núcleo físico con 2 hilos de hardware (ADR-016; modelo y topología en `engine_cpu.env.json`). Resultados en `MyDrive/tinyllm/results/raw/20261214-034330/engine_cpu_bench/`.
+- **Pregunta y lo que esperaba:** ¿cuánto acelera la lineal con bloques de 4×4 en registros, y cuánto un segundo hilo? EXP-011 dio ~2 GFLOP/s, el límite de una sola cadena de sumas (~4 ciclos por suma). Predicción escrita antes de medir: **2–4× por el tiling** (más con 256 filas, que reutilizan cada peso) y **1,0–1,3× con 2 hilos**, porque en un solo núcleo el segundo hilo solo aprovecha los huecos que el tiling ya llena.
+- **Qué cambié:** la variante de la lineal (`linear_reference`, CPU-seq con tiling, CPU-mt con 2 hilos), la forma (las lineales del modelo entrenado y del de 154 M, con 1 fila como en el decode y 256 como en el prefill) y, de punta a punta, el modelo.
+- **Cómo lo medí:** `bench_engine_cpu` en una sola sesión: 3 corridas de calentamiento y mediana de 10 en la lineal y en el modelo entrenado (prefill de 256 tokens; decode de 32 pasos tras 128). El modelo de 154 M, con 1 + 3 corridas porque cada una tarda segundos (prefill de 64 tokens; decode de 8 pasos tras 128). GFLOP/s cuenta solo las multiplicaciones de las lineales.
+- **Resultado:**
+
+  | Lineal (in → out) | Filas | Referencia | CPU-seq | CPU-mt | Tiling × | 2 hilos × | GFLOP/s CPU-seq |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | qkv 256 → 768 | 1 | 0,279 ms | 0,106 ms | 0,093 ms | 2,63 | 1,14 | 3,7 |
+  | qkv 256 → 768 | 256 | 75,0 ms | 28,8 ms | 26,3 ms | 2,60 | 1,09 | 3,5 |
+  | fc1 256 → 1024 | 1 | 0,375 ms | 0,127 ms | 0,132 ms | 2,97 | 0,96 | 4,1 |
+  | fc1 256 → 1024 | 256 | 98,5 ms | 22,7 ms | 22,5 ms | 4,34 | 1,01 | 5,9 |
+  | fc2 1024 → 256 | 1 | 0,389 ms | 0,100 ms | 0,102 ms | 3,88 | 0,99 | 5,2 |
+  | fc2 1024 → 256 | 256 | 99,3 ms | 22,7 ms | 21,8 ms | 4,38 | 1,04 | 5,9 |
+  | qkv 1024 → 3072 | 1 | 4,75 ms | 1,38 ms | 1,08 ms | 3,45 | 1,27 | 4,6 |
+  | qkv 1024 → 3072 | 256 | 1250 ms | 311 ms | 456 ms | 4,01 | 0,68 | 5,2 |
+  | fc2 4096 → 1024 | 1 | 6,55 ms | 2,36 ms | 2,36 ms | 2,78 | 1,00 | 3,6 |
+  | fc2 4096 → 1024 | 256 | 1690 ms | 400 ms | 366 ms | 4,23 | 1,09 | 5,4 |
+
+  | De punta a punta | CPU-seq | CPU-mt | 2 hilos × | GFLOP/s CPU-seq |
+  | --- | --- | --- | --- | --- |
+  | `trained`, prefill de 256 | 520 ms (2,0 ms/token) | 494 ms | 1,05 | 4,7 |
+  | `trained`, decode tras 128 | 5,11 ms/token | 4,32 ms/token | 1,18 | 2,0 |
+  | `scale_1024x12_c2048`, prefill de 64 | 4,32 s (67,5 ms/token) | 3,40 s | 1,27 | 4,5 |
+  | `scale_1024x12_c2048`, decode tras 128 | 85,4 ms/token | 64,5 ms/token | 1,32 | 3,6 |
+
+  - ThreadSanitizer sobre las pruebas multihilo de la lineal, la atención y el motor: 0 avisos (P-011 explica cómo se ejecuta en Colab).
+- **Conclusión:**
+  - **El tiling cumple la predicción: 2,6–4,4×**, de ~1,3–1,5 a 3,5–5,9 GFLOP/s, sin cambiar un solo bit. Rinde más con 256 filas (4,0–4,4× en las formas grandes) porque, además de romper la cadena de sumas, cada peso leído sirve a 4 filas.
+  - **El prefill ya es más barato por token que el decode**: 2,0 frente a 5,1 ms en el modelo entrenado. En EXP-011 costaban lo mismo; ahora el prefill aprovecha que todas las filas comparten W, y el decode (1 fila) no puede. Es, en la CPU, la diferencia entre matriz × matriz y vector × matriz.
+  - **El segundo hilo da 0,7–1,3×, dentro de lo previsto**: en un solo núcleo físico los dos hilos comparten unidades de cálculo y cachés. Gana más donde quedan huecos (el decode, 1,2–1,3×, con más esperas a memoria) y nada donde el tiling ya llena el núcleo. El 0,68× de `qkv 1024 → 3072` con 256 filas (W de 12 MB) es compatible con dos hilos compitiendo por la misma caché; la medición no basta para confirmarlo.
+  - El decode del modelo entrenado rinde 2,0 GFLOP/s frente a 3,7–5,2 de sus lineales aisladas: con d = 256, LayerNorm, la convolución, la atención y los logits pesan en cada token.
+- **Qué probar después:** el escalado con núcleos reales (la laptop, 4 núcleos, opcional según ADR-016) y, en la etapa 4, la misma separación entre prefill y decode en la GPU, donde la reutilización de W en memoria compartida es la optimización central.

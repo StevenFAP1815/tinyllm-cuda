@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "tinyllm/common/compare.h"
+#include "tinyllm/common/thread_pool.h"
 #include "tinyllm/engine/ops.h"
 
 namespace {
@@ -385,6 +386,64 @@ TEST(OpsAttention, RejectsQueriesBeyondTheKeys) {
                  std::invalid_argument);
     EXPECT_THROW(ops::attention(buf.data(), 2, buf.data(), buf.data(), 4, out.data(), 4, {1, 1, 0, 1, 4, 0}),
                  std::invalid_argument);
+}
+
+// ---- Tiling y multihilo: mismos bits que la versión directa (ADR-023) ------------------------
+
+TEST(OpsLinear, TiledMatchesReferenceBitForBit) {
+    // Formas que no son múltiplo del bloque (4 filas × 4 salidas) para cubrir los bordes.
+    for (int rows : {1, 3, 4, 5, 9})
+        for (int out : {1, 3, 4, 17, 33})
+            for (int in : {1, 5, 64}) {
+                const auto x = random_vector(static_cast<std::size_t>(rows) * in, 40);
+                const auto W = random_vector(static_cast<std::size_t>(out) * in, 41);
+                const auto b = random_vector(out, 42);
+                for (const float* bias : {b.data(), static_cast<const float*>(nullptr)}) {
+                    std::vector<float> got(static_cast<std::size_t>(rows) * out), want(got.size());
+                    ops::linear(x.data(), W.data(), bias, got.data(), rows, in, out);
+                    ops::linear_reference(x.data(), W.data(), bias, want.data(), rows, in, out);
+                    EXPECT_EQ(got, want) << rows << "x" << in << " -> " << out << (bias ? "" : " sin sesgo");
+                }
+            }
+}
+
+TEST(OpsLinear, ThreadsGiveBitIdenticalResults) {
+    struct Case { int rows, in, out; };
+    for (int threads : {2, 3, 4}) {
+        tinyllm::ThreadPool pool(threads);
+        // Decode (1 fila), prefill, salidas menos que hilos y salidas que no son múltiplo de 16.
+        for (const Case c : {Case{1, 256, 768}, Case{7, 64, 1000}, Case{5, 32, 3}, Case{2, 16, 33}}) {
+            const auto x = random_vector(static_cast<std::size_t>(c.rows) * c.in, 43);
+            const auto W = random_vector(static_cast<std::size_t>(c.out) * c.in, 44);
+            const auto b = random_vector(c.out, 45);
+            std::vector<float> seq(static_cast<std::size_t>(c.rows) * c.out), mt(seq.size());
+            ops::linear(x.data(), W.data(), b.data(), seq.data(), c.rows, c.in, c.out);
+            ops::linear(x.data(), W.data(), b.data(), mt.data(), c.rows, c.in, c.out, &pool);
+            EXPECT_EQ(seq, mt) << threads << " hilos, " << c.rows << "x" << c.in << " -> " << c.out;
+        }
+    }
+}
+
+TEST(OpsAttention, ThreadsGiveBitIdenticalResults) {
+    const int n = 13, heads = 4, hd = 16, d = heads * hd;
+    const auto qkv = random_vector(static_cast<std::size_t>(n) * 3 * d, 46);
+    for (int threads : {2, 3, 4}) {
+        tinyllm::ThreadPool pool(threads);
+        for (int window : {0, 3}) {
+            std::vector<float> seq(static_cast<std::size_t>(n) * d), mt(seq.size());
+            const ops::AttentionShape s{n, n, 0, heads, hd, window};
+            ops::attention(qkv.data(), 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, seq.data(), d, s);
+            ops::attention(qkv.data(), 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, mt.data(), d, s, &pool);
+            EXPECT_EQ(seq, mt) << threads << " hilos, ventana " << window;
+            // Una sola consulta (decode): solo hay `heads` pares para repartir.
+            std::vector<float> one_seq(d), one_mt(d);
+            const ops::AttentionShape last{1, n, n - 1, heads, hd, window};
+            const float* q = qkv.data() + static_cast<std::size_t>(n - 1) * 3 * d;
+            ops::attention(q, 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, one_seq.data(), d, last);
+            ops::attention(q, 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, one_mt.data(), d, last, &pool);
+            EXPECT_EQ(one_seq, one_mt) << threads << " hilos, decode";
+        }
+    }
 }
 
 }  // namespace

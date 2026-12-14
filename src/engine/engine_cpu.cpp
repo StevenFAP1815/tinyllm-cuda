@@ -44,8 +44,9 @@ int argmax(const float* values, int n) {
 
 // ---- CpuEngine ------------------------------------------------------------------------------
 
-CpuEngine::CpuEngine(const ModelWeights& weights)
+CpuEngine::CpuEngine(const ModelWeights& weights, ThreadPool* pool)
     : weights_(weights),
+      pool_(pool),
       config_(weights.config()),
       x_({rows_of(config_.max_seq_len, config_.d_model)}),
       normed_({rows_of(config_.max_seq_len, config_.d_model)}),
@@ -126,22 +127,22 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
 
         // h = h + Attn(LN2(h)): K y V nuevos a la caché, la atención lee todo el prefijo.
         ops::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
-        ops::linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d);
+        ops::linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d, pool_);
         for (int i = 0; i < n; ++i) {
             const float* row = qkv + rows_of(i, 3 * d);
             std::memcpy(cache.k(l) + rows_of(pos + i, d), row + d, sizeof(float) * d);
             std::memcpy(cache.v(l) + rows_of(pos + i, d), row + 2 * d, sizeof(float) * d);
         }
         ops::attention(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d,
-                       {n, pos + n, pos, c.n_heads, c.head_dim, c.window});
-        ops::linear(attn, w.proj_w, w.proj_b, tmp, n, d, d);
+                       {n, pos + n, pos, c.n_heads, c.head_dim, c.window}, pool_);
+        ops::linear(attn, w.proj_w, w.proj_b, tmp, n, d, d, pool_);
         ops::add(x, tmp, nd);
 
         // x = h + MLP(LN3(h))
         ops::layernorm(x, w.ln3_w, w.ln3_b, normed, n, d, c.layernorm_eps);
-        ops::linear(normed, w.fc1_w, w.fc1_b, hidden, n, d, c.d_ff());
+        ops::linear(normed, w.fc1_w, w.fc1_b, hidden, n, d, c.d_ff(), pool_);
         ops::gelu(hidden, rows_of(n, c.d_ff()));
-        ops::linear(hidden, w.fc2_w, w.fc2_b, tmp, n, c.d_ff(), d);
+        ops::linear(hidden, w.fc2_w, w.fc2_b, tmp, n, c.d_ff(), d, pool_);
         ops::add(x, tmp, nd);
     }
     cache.advance(n);
@@ -149,7 +150,7 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
     // Solo la última posición necesita logits: LN final y la lineal atada al embedding.
     const float* last = x + rows_of(n - 1, d);
     ops::layernorm(last, weights_.ln_f_w(), weights_.ln_f_b(), normed, 1, d, c.layernorm_eps);
-    ops::linear(normed, weights_.tok_emb(), nullptr, logits_.data(), 1, d, c.vocab_size);
+    ops::linear(normed, weights_.tok_emb(), nullptr, logits_.data(), 1, d, c.vocab_size, pool_);
     return logits_.data();
 }
 

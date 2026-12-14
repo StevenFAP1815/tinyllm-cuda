@@ -14,6 +14,10 @@
 
 #include <cstddef>
 
+namespace tinyllm {
+class ThreadPool;
+}
+
 namespace tinyllm::engine::cpu {
 
 // x[i] = tok_emb[tokens[i]] + pos_emb[first_pos + i], para i en [0, n). x: [n, d].
@@ -25,7 +29,15 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
 
 // y = x · Wᵀ + bias. x: [rows, in], W: [out, in], bias: [out] o nullptr, y: [rows, out].
 // y no puede solapar a x. Los logits son linear(x, tok_emb, nullptr, ..., d, vocab_size).
-void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out);
+// Bloques de 4 filas × 4 salidas en registros (ADR-023). Con pool, los hilos se reparten las
+// salidas. En los dos casos cada salida suma en el mismo orden que linear_reference: el resultado
+// es idéntico bit a bit, con cualquier número de hilos.
+void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+            ThreadPool* pool = nullptr);
+
+// La versión directa (un producto punto por salida), para las pruebas y para medir el efecto del
+// tiling.
+void linear_reference(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out);
 
 // GELU exacta sobre n valores, en el sitio.
 void gelu(float* x, std::size_t n);
@@ -45,6 +57,7 @@ void causal_conv1d(const float* x, const float* history, const float* w, const f
 // (cabeza h = columnas h·head_dim .. +head_dim) y cada uno tiene su paso entre filas (stride),
 // para leer directamente la salida de qkv (paso 3·d) o una caché (paso d).
 // Requiere first_query_pos + n_queries <= n_keys. out no puede solapar q, k ni v.
+// Con pool, los hilos se reparten los pares (consulta, cabeza); el resultado no cambia.
 struct AttentionShape {
     int n_queries;
     int n_keys;
@@ -54,6 +67,6 @@ struct AttentionShape {
     int window;  // 0 = causal completa
 };
 void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
-               float* out, int out_stride, const AttentionShape& shape);
+               float* out, int out_stride, const AttentionShape& shape, ThreadPool* pool = nullptr);
 
 }  // namespace tinyllm::engine::cpu

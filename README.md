@@ -8,7 +8,7 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
-> caché KV (prefill, decode y greedy).
+> caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos.
 
 ## Requisitos
 
@@ -39,6 +39,11 @@ cmake --build build-cuda -j
 Una vez por copia del repositorio, `git config core.hooksPath .githooks` activa un hook de
 pre-commit: si el commit toca algún `.cu`, comprueba que ningún kernel retorne antes de una barrera
 de bloque (`tests/python/test_cuda_barriers.py`).
+
+Al cambiar el motor, `python scripts/mutation/run.py --build-dir build` introduce uno a uno los
+errores típicos de `scripts/mutation/mutants.py` (varianza sin sesgo, K en otra posición, una
+salida sin calcular en el reparto entre hilos…) y comprueba que alguna prueba falla con cada uno;
+restaura el código al terminar. Tarda unos minutos, por eso no forma parte de CTest.
 
 Opciones de CMake:
 
@@ -111,6 +116,9 @@ Para generar con el motor en CPU:
     --text "En un lugar de la Mancha" --tokens 50
 # validación: un prompt de ids por línea; escribe logits, greedy y tiempos por prompt
 ./build/apps/tinyllm_generate --weights export/trained/weights.bin --prompts prompts.txt --out out.txt
+# --threads N reparte las lineales y la atención entre N hilos; el resultado es el mismo bit a bit
+# medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
+./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
 ```
 
 ## Tokenizer

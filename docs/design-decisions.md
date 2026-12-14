@@ -31,6 +31,8 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [023](#adr-023-cpu-seq-con-bloques-en-registros-y-cpu-mt-por-salidas-idénticos-bit-a-bit) | CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit | Aceptado | 3.5 |
 | [024](#adr-024-kernels-naive-y-tolerancia-gpu-frente-a-cpu-por-elemento) | Kernels naive y tolerancia GPU frente a CPU por elemento | Aceptado | 4.1 |
 | [025](#adr-025-motor-gpu-con-interfaz-espejo-de-la-cpu) | Motor GPU con interfaz espejo de la CPU | Aceptado | 4.2 |
+| [026](#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive) | Versiones de la lineal según las filas, conservando la naive | Aceptado | 4.3a |
+| [027](#adr-027-cómo-se-perfila-un-kernel-ncu-con-región-marcada) | Cómo se perfila un kernel: ncu con región marcada | Aceptado | 4.3a |
 
 ---
 
@@ -429,3 +431,37 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Mutantes nuevos (`scripts/mutation`, objetivo `engine_gpu` y los de los dos kernels): historia actualizada antes de la convolución, K y V en la posición 0, pesos de la capa 0 en todas, residual olvidado, historia sin borrar al reiniciar, logits de la primera fila. Con ellos, los cuatro objetivos del motor suman 43 mutantes, y las pruebas detectan los 43.
   - La caché K/V no se borra al reiniciar: solo se leen posiciones ya escritas. La historia de la convolución sí se pone en cero, porque el primer token la lee.
   - Un token fuera del vocabulario se rechaza en el host antes de subirlo (ADR-024).
+
+## ADR-026: Versiones de la lineal según las filas, conservando la naive
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** EXP-016 midió que la lineal es casi todo el tiempo del motor GPU, con dos problemas distintos. Con 1 fila (el decode) hay solo `out` hilos y cada uno recorre su producto punto en serie: ~190 ns por elemento de la entrada, la latencia de memoria sin ocultar. Con 256 filas (el prefill) hay hilos de sobra, pero la lectura de W no es coalescente y se queda en 53–61 GFLOP/s. Un solo kernel no resuelve bien los dos. Además, para medir cada optimización hace falta la versión anterior en la misma sesión de Colab, porque los tiempos de sesiones distintas no se comparan.
+- **Decisión:**
+  - Varias versiones de la lineal en `ops_gpu.h`, todas con la firma de `cpu::linear`: `linear_naive` (la de la 4.1, un hilo por salida) y `linear_warp` (4.3a: un warp por salida; los 32 carriles se reparten k de 32 en 32, leen W y x de forma coalescente y suman con 5 pasos de `__shfl_down_sync`). `gpu::linear` elige la versión según la forma; en la 4.3a usa el warp por salida en todas las filas, y el umbral con los mosaicos de la 4.3b sale del barrido de filas de `bench_engine_gpu`.
+  - `GpuEngine` recibe `GpuKernels::naive | optimized` (por defecto optimizado): el modo naive usa `linear_naive`, así `bench_engine_gpu` mide el motor de la 4.2 y el optimizado en la misma sesión.
+  - Cada versión se prueba contra `cpu::linear` con la cota de ADR-024 (solo cambia el orden de las sumas) y `test_engine_gpu` prueba el motor en los dos modos.
+- **Alternativas:**
+  - Reemplazar el kernel naive: más simple, pero la tabla GPU-naive frente a GPU-optimizado quedaría con números de sesiones distintas.
+  - Un bloque por salida con reducción en memoria compartida: también da paralelismo al decode, pero con 256 hilos por salida el bucle de cada hilo es de 1–16 pasos (in de 256 a 4096) y la reducción con barreras pesa más que el trabajo. Un warp no necesita barreras de bloque.
+  - Varias salidas por warp, o lecturas de 16 bytes (`float4`): más rendimiento posible, pero más casos de borde (in no múltiplo de 4, alineación). Quedan como un paso medible si el warp por salida no alcanza el piso del ancho de banda.
+- **Consecuencias:**
+  - 3 versiones en cada prueba de la lineal (naive, warp y la que elige `gpu::linear`), con un caso nuevo de in = 5 (la mayoría de los carriles no suma nada). Mutantes del warp: falta el último paso del shuffle, carriles que saltan de a 16, cualquier carril escribe, el último bloque calcula salidas de más (este último escribe fuera del búfer: en la emulación la prueba se cae, y en la T4 lo detecta memcheck). Los objetivos GPU suman 25 mutantes, y las pruebas detectan los 25.
+  - Ya no hay igualdad bit a bit con la CPU en la lineal (la naive sumaba en el mismo orden): el peor caso en la emulación usa el 3,8 % de la cota.
+  - En la emulación el warp por salida lanza 32 veces más hilos del sistema: `test_engine_gpu` pasa de ~60 a ~225 s, dentro del límite de 600 s por prueba. En la GPU no hay tal costo.
+  - El modo naive del motor no se distingue del optimizado en las pruebas de corrección (los dos dan lo mismo); lo que los separa es la medición.
+
+## ADR-027: Cómo se perfila un kernel: ncu con región marcada
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** los eventos CUDA (ADR-009) dan el tiempo de una fase entera, no por qué tarda ni qué kernel pesa. EXP-016 dejó dos hipótesis (latencia sin ocultar en el decode, lectura no coalescente en el prefill) que solo los contadores de hardware confirman, y no se sabe cuánto pesan la atención, LayerNorm y el costo de lanzar.
+- **Decisión:**
+  - **Contadores de la lineal:** ncu sobre `bench_engine_gpu --warmup 0 --runs 1` filtrando los kernels `linear`: una ejecución por forma, filas y versión, con métricas elegidas (duración, ciclos activos de los SM, ocupación lograda, sectores por pedido, bytes útiles por sector, bytes y % del pico de la DRAM, aciertos de L2, esperas por memoria por instrucción).
+  - **Tiempo por kernel:** `bench_engine_gpu --profile prefill|decode` hace una corrida de calentamiento y una sola corrida de la fase entre `cudaProfilerStart` y `cudaProfilerStop`; `ncu --profile-from-start off` mide solo esa región, con una sola métrica (la duración), así cada kernel se ejecuta una vez. Se suma por tipo de kernel y se compara con el tiempo del bench: la diferencia es lo que no es kernel.
+  - Siempre `--clock-control none`: por defecto ncu fija los relojes en su frecuencia base, y sus duraciones no serían comparables con el bench.
+  - Las tablas de tiempos del informe siguen saliendo del bench (eventos CUDA, mediana); ncu explica, no mide.
+- **Alternativas:**
+  - nsys con rangos NVTX: da la línea de tiempo completa, incluidos los huecos entre kernels, pero no los contadores. Llega en la 4.4 junto con NVTX.
+  - Eventos CUDA alrededor de cada kernel dentro del motor: mide en la misma corrida, pero agrega una sincronización por kernel y cambia lo que se mide.
+- **Consecuencias:**
+  - El notebook 09 (sección 6) guarda los CSV crudos de ncu en `results/raw/<sello>/ncu/`.
+  - Los nombres de algunas métricas cambian entre versiones de ncu: la celda quita la que no existe, lo informa y sigue.

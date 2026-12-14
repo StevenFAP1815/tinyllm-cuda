@@ -10,7 +10,7 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
 > caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
 > GPU naive de cada operación, comparados con sus gemelos CPU, y el motor completo en GPU con la
-> misma interfaz que el de CPU.
+> misma interfaz que el de CPU; en curso, sus optimizaciones (lineal con un warp por salida).
 
 ## Requisitos
 
@@ -124,8 +124,10 @@ Para generar con el motor en CPU o en GPU:
 # --device gpu usa el motor en GPU (build con -DUSE_CUDA=ON); misma salida, logits dentro de 1e-3
 # medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
-# lo mismo en GPU (eventos CUDA): la línea base GPU-naive
+# lo mismo en GPU (eventos CUDA): kernels naive frente a optimizados, lineal de 1 a 256 filas
 ./build-cuda/bench/bench_engine_gpu --out results/engine --weights export/trained/weights.bin --name trained
+# una sola corrida del decode entre cudaProfilerStart/Stop, para ncu --profile-from-start off
+./build-cuda/bench/bench_engine_gpu --out /tmp/p --profile decode --weights export/trained/weights.bin
 ```
 
 En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo

@@ -1,6 +1,6 @@
 #pragma once
 // Cronómetro de pared con std::chrono::steady_clock (monótono: no salta si cambia la hora
-// del sistema). Es el reloj que exige el brief para los tiempos de CPU.
+// del sistema). Por eso es el reloj de todos los tiempos de CPU.
 // Los tiempos de GPU se toman con eventos CUDA, no con esto.
 
 #include <chrono>

@@ -13,7 +13,7 @@ namespace tinyllm::bench {
 
 struct MeasureConfig {
     int warmup = 3;  // corridas descartadas: caches, páginas y frecuencia de CPU se estabilizan
-    int runs = 10;   // mínimo que pide el brief
+    int runs = 10;   // con menos, la mediana y los percentiles 25/75 son poco estables
 };
 
 // Devuelve los tiempos individuales en milisegundos (sin las corridas de calentamiento).

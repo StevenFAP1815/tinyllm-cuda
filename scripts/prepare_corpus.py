@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 
 GUTENBERG_URL = "https://www.gutenberg.org/cache/epub/2000/pg2000.txt"
-MIN_CORPUS_BYTES = 1_000_000  # el brief exige al menos 1 MB
+MIN_CORPUS_BYTES = 1_000_000  # piso de tamaño: con 1,9 MB el modelo ya sobreajusta (EXP-007)
 
 _START_RE = re.compile(r"^\*\*\*\s*START OF (THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.MULTILINE)
 _END_RE = re.compile(r"^\*\*\*\s*END OF (THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.MULTILINE)

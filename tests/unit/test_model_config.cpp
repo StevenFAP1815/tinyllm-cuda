@@ -6,7 +6,7 @@
 
 using tinyllm::ModelConfig;
 
-TEST(ModelConfig, TrainedConfigMatchesBrief) {
+TEST(ModelConfig, TrainedConfigMatchesReferenceModel) {
     const ModelConfig c = ModelConfig::trained();
     EXPECT_NO_THROW(c.validate());
     EXPECT_EQ(c.vocab_size, 1024);
@@ -25,7 +25,7 @@ TEST(ModelConfig, TrainedParameterCountIsAboutFiveMillion) {
 }
 
 TEST(ModelConfig, LargestScaleConfigIsAbout150M) {
-    // El brief: d_model 1024, 12 capas, contexto 2048 -> "unos 150 M de parámetros, 0,6 GB en FP32".
+    // d_model 1024, 12 capas, contexto 2048: unos 150 M de parámetros, 0,6 GB en FP32.
     const ModelConfig c = ModelConfig::scale(1024, 12, 2048);
     EXPECT_EQ(c.n_heads, 16);
     const double params = static_cast<double>(c.num_parameters());

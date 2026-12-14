@@ -1,5 +1,5 @@
 #pragma once
-// Estadísticas de una serie de mediciones. El brief pide la mediana de al menos 10 corridas
+// Estadísticas de una serie de mediciones. Se informa la mediana de al menos 10 corridas
 // tras un calentamiento, con su dispersión: aquí la dispersión se informa como percentiles 25/75
 // (robustos a valores atípicos, típicos en tiempos) además de la desviación estándar.
 

@@ -1,6 +1,6 @@
 // tinyllm_info: imprime cómo se compiló el proyecto y qué GPU ve.
 // Es lo primero que se ejecuta en Colab para verificar el entorno, y su salida
-// acompaña a cada tabla del informe (sección 7 del brief: "informa el entorno").
+// acompaña a cada tabla del informe: un tiempo sin la máquina que lo midió no se puede reproducir.
 
 #include <cstdio>
 

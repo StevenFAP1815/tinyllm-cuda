@@ -13,3 +13,9 @@ tinyllm_configure_target(bench_memory)
 add_executable(bench_engine_cpu bench_engine_cpu.cpp)
 target_link_libraries(bench_engine_cpu PRIVATE tinyllm_bench tinyllm_engine)
 tinyllm_configure_target(bench_engine_cpu)
+
+# Motor en GPU naive (4.2): lineal aislada y prefill/decode de punta a punta, con eventos CUDA.
+add_executable(bench_engine_gpu)
+tinyllm_target_cuda_sources(bench_engine_gpu bench_engine_gpu.cu)
+target_link_libraries(bench_engine_gpu PRIVATE tinyllm_bench tinyllm_engine)
+tinyllm_configure_target(bench_engine_gpu)

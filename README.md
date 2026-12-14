@@ -40,6 +40,11 @@ Una vez por copia del repositorio, `git config core.hooksPath .githooks` activa 
 pre-commit: si el commit toca algún `.cu`, comprueba que ningún kernel retorne antes de una barrera
 de bloque (`tests/python/test_cuda_barriers.py`).
 
+Al cambiar el motor, `python scripts/mutation/run.py --build-dir build` introduce uno a uno los
+errores típicos de `scripts/mutation/mutants.py` (varianza sin sesgo, K en otra posición, una
+salida sin calcular en el reparto entre hilos…) y comprueba que alguna prueba falla con cada uno;
+restaura el código al terminar. Tarda unos minutos, por eso no forma parte de CTest.
+
 Opciones de CMake:
 
 | Opción | Valor por defecto | Efecto |

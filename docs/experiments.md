@@ -174,7 +174,7 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
 - **Pregunta y lo que esperaba:** ¿cómo entrena la configuración de partida sobre los ids del tokenizer propio? Antes de entrenar estimé la exposición a los datos: 3000 pasos × 32 × 256 = 24,6 M tokens, unas **39 épocas** sobre los 629 855 tokens de train, con 5,08 M de parámetros (8 por token de entrenamiento). Esperaba **sobreajuste**: la pérdida de validación tocaría fondo mucho antes del final y después subiría. Por eso el notebook copia el checkpoint de cada evaluación.
 - **Qué cambié:** nada; valores por defecto de `train.py` (d_model 256, 6 capas, 4 cabezas, contexto 256, convolución de ancho 4, sin ventana, lote 32, AdamW con lr 1e-3 → 1e-4 coseno tras 100 pasos de calentamiento, *weight decay* 0,1, semilla 1337, FP32).
 - **Cómo lo medí:** `notebooks/06_train.ipynb`; `train.py` evalúa cada 250 pasos con 20 lotes de validación, siempre los mismos (generador con semilla fija). Pérdida de entropía cruzada en nats por token; perplejidad = e^pérdida.
-- **Resultado:** 438 s en total (0,15 s por paso).
+- **Resultado:** 438 s en total (0,15 s por paso). Curvas en `results/figures/losses-steps-3000.png`.
 
   | Paso | Épocas | Train | Val | Perplejidad val |
   | --- | --- | --- | --- | --- |

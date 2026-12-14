@@ -9,7 +9,8 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
 > caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
-> GPU naive de cada operación, comparados con sus gemelos CPU.
+> GPU naive de cada operación, comparados con sus gemelos CPU, y el motor completo en GPU con la
+> misma interfaz que el de CPU.
 
 ## Requisitos
 
@@ -73,7 +74,7 @@ clona la rama indicada en `BRANCH`):
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
 | `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch en las 5 exportaciones: el cargador contra `model.pt`, y los logits y los 50 tokens greedy contra `reference.json` | `results/raw/<sello>/engine_cpu/` |
-| `09_engine_gpu.ipynb` | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande | `results/raw/<sello>/ops_gpu/` |
+| `09_engine_gpu.ipynb` | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande; compute-sanitizer; el motor GPU contra la CPU y contra PyTorch (5 exportaciones); línea base GPU-naive | `results/raw/<sello>/{ops_gpu,engine_gpu,engine_gpu_bench}/` |
 
 ## Modelo de referencia
 
@@ -111,7 +112,7 @@ que no haya `NaN`/`Inf`). Para inspeccionar un archivo:
 ./build/apps/tinyllm_weights export/trained/weights.bin --tsv    # solo la tabla, para comparar en Python
 ```
 
-Para generar con el motor en CPU:
+Para generar con el motor en CPU o en GPU:
 
 ```bash
 # demo: texto -> tokenizer -> greedy -> texto
@@ -120,8 +121,11 @@ Para generar con el motor en CPU:
 # validación: un prompt de ids por línea; escribe logits, greedy y tiempos por prompt
 ./build/apps/tinyllm_generate --weights export/trained/weights.bin --prompts prompts.txt --out out.txt
 # --threads N reparte las lineales y la atención entre N hilos; el resultado es el mismo bit a bit
+# --device gpu usa el motor en GPU (build con -DUSE_CUDA=ON); misma salida, logits dentro de 1e-3
 # medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
+# lo mismo en GPU (eventos CUDA): la línea base GPU-naive
+./build-cuda/bench/bench_engine_gpu --out results/engine --weights export/trained/weights.bin --name trained
 ```
 
 En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo

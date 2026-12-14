@@ -30,6 +30,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [022](#adr-022-caché-kv-por-secuencia-fuera-del-motor) | Caché KV por secuencia, fuera del motor | Aceptado | 3.3 |
 | [023](#adr-023-cpu-seq-con-bloques-en-registros-y-cpu-mt-por-salidas-idénticos-bit-a-bit) | CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit | Aceptado | 3.5 |
 | [024](#adr-024-kernels-naive-y-tolerancia-gpu-frente-a-cpu-por-elemento) | Kernels naive y tolerancia GPU frente a CPU por elemento | Aceptado | 4.1 |
+| [025](#adr-025-motor-gpu-con-interfaz-espejo-de-la-cpu) | Motor GPU con interfaz espejo de la CPU | Aceptado | 4.2 |
 
 ---
 
@@ -406,3 +407,25 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - `DeviceBuffer` pasa a `include/tinyllm/common/device_buffer.h` (se puede mover, con `upload`/`download`): lo usan el BPE en GPU, las pruebas y el motor GPU.
   - Límite de la atención naive: 8192 claves visibles por consulta (std::invalid_argument por encima); el modelo más grande usa 2048. La atención fusionada de la 4.3 no guarda todas las puntuaciones.
   - Un token fuera del vocabulario no se valida en la GPU (habría que copiar los tokens al host): `embed` escribe una fila de NaN en lugar de leer fuera del arreglo, y el motor valida los tokens antes de subirlos.
+
+## ADR-025: Motor GPU con interfaz espejo de la CPU
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** con los kernels de ADR-024 hay que armar el forward completo en la GPU: pesos y caché KV en la memoria del dispositivo, prefill y decode, y una forma de validarlo contra PyTorch y medirlo. Quedaban dos pasos del forward de la CPU fuera de `ops.h` (copiar las últimas filas a la historia de la convolución y escribir K y V en la caché), escritos con `memcpy` dentro de `CpuEngine`; en la GPU tienen que ser kernels, y sin gemelo CPU no se pueden probar por separado.
+- **Decisión:**
+  - `GpuEngine` y `GpuKvCache` (`engine_gpu.h`, `engine_gpu.cu`) con la misma interfaz que `CpuEngine` y `KvCache`: `prefill`, `decode_step`, `generate_greedy`, `continue_greedy` y un alias `Engine::Cache`. Código genérico como `tinyllm_generate` es una plantilla sobre el motor y no duplica nada (`--device cpu|gpu`).
+  - El forward es el de la CPU línea por línea, con `gpu::` en lugar de `cpu::`. `update_conv_history` y `store_kv` pasan a ser operaciones de `ops.h` con su kernel (un hilo por columna de la historia, que recorre las filas hacia adelante y no pisa nada que vaya a leer; un hilo por elemento de K y V).
+  - Pesos subidos una vez en el constructor, en un solo búfer con el mismo layout que `weights.bin` (`WeightsLayout`). La cabecera pública no incluye CUDA: los búferes viven en una estructura privada (patrón pimpl), así que `tinyllm_generate` y las pruebas compilan igual sin `nvcc`.
+  - Todo en el stream por defecto, sin sincronizar entre kernels. Los logits de la última fila se copian al host (4 KB con V = 1024): la copia es la única espera y devuelve el error de cualquier kernel anterior. El argmax se hace en el host; `device_logits()` deja los logits en la GPU para el muestreo de la etapa 5.
+  - Validación en dos niveles: `test_engine_gpu` contra `CpuEngine` en modelos diminutos (mismo token en cada paso, *teacher forcing*, para comparar logits sin depender de un casi empate), y el notebook 09 contra PyTorch con las 5 exportaciones y el criterio de la CPU (1e-3 absoluto; margen top-2 si el greedy difiere).
+  - `bench_engine_gpu`: la lineal naive aislada y el prefill y el decode de punta a punta, con eventos CUDA y las formas de `bench_engine_cpu`. Es la línea base GPU-naive de la 4.3.
+- **Alternativas:**
+  - Una clase base abstracta `Engine` con métodos virtuales: hace falta cuando se elige el motor en tiempo de ejecución desde muchos lugares; aquí basta una plantilla y un `if` en `main`, y el servidor de la etapa 6 usará un solo motor.
+  - Argmax en la GPU (reducción) para no copiar los logits: ahorra 4 KB por token, pero la etapa 5 trae el muestreo en GPU, que reemplaza ese paso. Hoy la copia también es el punto de sincronización y de error.
+  - Streams propios y CUDA Graphs para reducir el costo de lanzar unos 80 kernels por token: son optimizaciones (4.3), y primero hay que medir cuánto pesa ese costo.
+  - Mantener la copia a la historia y a la caché con `cudaMemcpy2D`: no existe en la emulación, y un kernel con gemelo CPU se prueba igual que los demás.
+- **Consecuencias:**
+  - `test_ops`: +3 pruebas de los dos gemelos CPU; `test_ops_gpu`: +2 (igualdad exacta, son copias); `test_engine_gpu`: 6 (prefill de 1, 5 y 12 tokens y decode hasta llenar el contexto, ventana deslizante, bloques parciales con d = 48, parada del greedy, reinicio de la caché, entradas inválidas). En la emulación, el peor error contra la CPU es 6e-7.
+  - Mutantes nuevos (`scripts/mutation`, objetivo `engine_gpu` y los de los dos kernels): historia actualizada antes de la convolución, K y V en la posición 0, pesos de la capa 0 en todas, residual olvidado, historia sin borrar al reiniciar, logits de la primera fila. Con ellos, los cuatro objetivos del motor suman 43 mutantes, y las pruebas detectan los 43.
+  - La caché K/V no se borra al reiniciar: solo se leen posiciones ya escritas. La historia de la convolución sí se pone en cero, porque el primer token la lee.
+  - Un token fuera del vocabulario se rechaza en el host antes de subirlo (ADR-024).

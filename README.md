@@ -74,7 +74,7 @@ clona la rama indicada en `BRANCH`):
 | `06_train.ipynb` | entrena el modelo con `reference/train.py` sobre los ids del tokenizer; curvas de pérdida y muestra greedy | `runs/<RUN>/` |
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
 | `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch en las 5 exportaciones: el cargador contra `model.pt`, y los logits y los 50 tokens greedy contra `reference.json` | `results/raw/<sello>/engine_cpu/` |
-| `09_engine_gpu.ipynb` | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande; compute-sanitizer; el motor GPU contra la CPU y contra PyTorch (5 exportaciones); línea base GPU-naive | `results/raw/<sello>/{ops_gpu,engine_gpu,engine_gpu_bench}/` |
+| `09_engine_gpu.ipynb` (se genera con `scripts/notebooks/make_nb09.py`) | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande; compute-sanitizer; el motor GPU contra la CPU y contra PyTorch (5 exportaciones); kernels naive frente a optimizados; ncu (contadores de la lineal y tiempo por kernel) | `results/raw/<sello>/{ops_gpu,engine_gpu,engine_gpu_bench,ncu}/` |
 
 ## Modelo de referencia
 
@@ -130,6 +130,19 @@ Para generar con el motor en CPU o en GPU:
 ./build-cuda/bench/bench_engine_gpu --out /tmp/p --profile decode --weights export/trained/weights.bin
 ```
 
+Motor GPU en la T4, kernels naive (4.2) frente a optimizados (4.3), mediana de 10 corridas con
+eventos CUDA ([EXP-016 y EXP-018](docs/experiments.md)). La CPU-seq es de otra sesión de Colab
+([EXP-012](docs/experiments.md)), solo como referencia:
+
+| Caso | CPU-seq | GPU-naive | GPU optimizado |
+| --- | --- | --- | --- |
+| `trained`, prefill de 256 tokens | 520 ms | 43,8 ms | 9,82 ms |
+| `trained`, decode tras 128 tokens | 5,11 ms/token | 2,63 ms/token | 0,676 ms/token |
+| `scale_1024x12_c2048`, prefill de 64 tokens | 4,32 s | 339 ms | 138 ms |
+| `scale_1024x12_c2048`, decode tras 128 tokens | 85,4 ms/token | 17,6 ms/token | 3,84 ms/token |
+
+Optimizado hoy: la lineal con un warp por salida ([ADR-026](docs/design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive)).
+
 En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo
 benchmark con 1, 2, 4 y 8 hilos y el entorno de la máquina (CPU, energía, plan de energía,
 compilador y commit) en `results/raw/<sello>/engine_cpu_laptop/`. Se niega a medir con batería:
@@ -183,7 +196,7 @@ bench/             harness de benchmarks (mediana, dispersión, CSV)
 reference/         modelo, entrenamiento, exportación y medición en PyTorch (referencia, sin modificar)
 server_example/    servidor de ejemplo con modelo de juguete (referencia, sin modificar)
 external/          cabecera de emulación de CUDA provista (referencia, sin modificar)
-scripts/           corpus, gráficas y utilidades
+scripts/           corpus, mediciones, generadores de notebooks (notebooks/) y mutación (mutation/)
 notebooks/         notebooks de Colab (sin salidas guardadas)
 results/           CSV crudos y figuras del informe
 docs/              architecture.md, design-decisions.md (ADR), tools-analysis.md, registros e informe

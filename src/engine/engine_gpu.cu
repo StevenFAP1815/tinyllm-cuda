@@ -68,8 +68,9 @@ struct GpuEngine::Buffers {
     DeviceBuffer<float> x, normed, tmp, qkv, attn, hidden, logits;
 };
 
-GpuEngine::GpuEngine(const ModelWeights& weights)
-    : config_(weights.config()), layout_(weights.layout()), host_logits_(static_cast<std::size_t>(config_.vocab_size)) {
+GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
+    : config_(weights.config()), kernels_(kernels), layout_(weights.layout()),
+      host_logits_(static_cast<std::size_t>(config_.vocab_size)) {
     if (!gpu::available()) throw std::runtime_error("GpuEngine: no hay GPU disponible");
     const int N = config_.max_seq_len, d = config_.d_model;
     buffers_ = std::make_unique<Buffers>();
@@ -148,6 +149,12 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     const float* W = b.weights.get();
     float *x = b.x.get(), *normed = b.normed.get(), *tmp = b.tmp.get();
     float *qkv = b.qkv.get(), *attn = b.attn.get(), *hidden = b.hidden.get();
+    // La única operación con versión optimizada por ahora es la lineal (4.3a).
+    const bool naive = kernels_ == GpuKernels::naive;
+    auto linear = [naive](const float* in_x, const float* w_, const float* bias, float* y, int rows, int in, int out) {
+        if (naive) gpu::linear_naive(in_x, w_, bias, y, rows, in, out);
+        else gpu::linear(in_x, w_, bias, y, rows, in, out);
+    };
 
     gpu::embed(b.tokens.get(), n, pos, W + layout_.tok_emb(), c.vocab_size, W + layout_.pos_emb(), c.max_seq_len, d, x);
 
@@ -161,24 +168,24 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
         gpu::add(x, tmp, nd);
 
         gpu::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
-        gpu::linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d);
+        linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d);
         gpu::store_kv(qkv, n, d, cache.k(l), cache.v(l), pos);
         gpu::attention(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d,
                        {n, pos + n, pos, c.n_heads, c.head_dim, c.window});
-        gpu::linear(attn, w.proj_w, w.proj_b, tmp, n, d, d);
+        linear(attn, w.proj_w, w.proj_b, tmp, n, d, d);
         gpu::add(x, tmp, nd);
 
         gpu::layernorm(x, w.ln3_w, w.ln3_b, normed, n, d, c.layernorm_eps);
-        gpu::linear(normed, w.fc1_w, w.fc1_b, hidden, n, d, c.d_ff());
+        linear(normed, w.fc1_w, w.fc1_b, hidden, n, d, c.d_ff());
         gpu::gelu(hidden, rows_of(n, c.d_ff()));
-        gpu::linear(hidden, w.fc2_w, w.fc2_b, tmp, n, c.d_ff(), d);
+        linear(hidden, w.fc2_w, w.fc2_b, tmp, n, c.d_ff(), d);
         gpu::add(x, tmp, nd);
     }
     cache.advance(n);
 
     const float* last = x + rows_of(n - 1, d);
     gpu::layernorm(last, W + layout_.ln_f_w(), W + layout_.ln_f_b(), normed, 1, d, c.layernorm_eps);
-    gpu::linear(normed, W + layout_.tok_emb(), nullptr, b.logits.get(), 1, d, c.vocab_size);
+    linear(normed, W + layout_.tok_emb(), nullptr, b.logits.get(), 1, d, c.vocab_size);
     b.logits.download(host_logits_.data(), host_logits_.size());  // espera a toda la cadena
     return host_logits_.data();
 }

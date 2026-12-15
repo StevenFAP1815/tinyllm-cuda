@@ -50,18 +50,24 @@ private:
     int pos_ = 0;
 };
 
+// Qué kernels usa el motor (ADR-026). `naive` son los de la 4.1, conservados para medir las
+// optimizaciones contra ellos en la misma sesión; los dos dan el mismo resultado salvo el orden
+// de las sumas.
+enum class GpuKernels { naive, optimized };
+
 class GpuEngine {
 public:
     using Cache = GpuKvCache;
 
     // Copia los pesos a la GPU una vez (no guarda referencia a `weights`) y reserva los búferes
     // de trabajo para el contexto máximo. std::runtime_error si no hay GPU o no hay memoria.
-    explicit GpuEngine(const ModelWeights& weights);
+    explicit GpuEngine(const ModelWeights& weights, GpuKernels kernels = GpuKernels::optimized);
     ~GpuEngine();
     GpuEngine(const GpuEngine&) = delete;
     GpuEngine& operator=(const GpuEngine&) = delete;
 
     const ModelConfig& config() const { return config_; }
+    GpuKernels kernels() const { return kernels_; }
     std::size_t weight_bytes() const;
 
     // Mismo contrato que CpuEngine. Los logits devueltos son una copia en el host, válida hasta
@@ -79,6 +85,7 @@ private:
     void check_cache(const GpuKvCache& cache) const;
 
     ModelConfig config_;
+    GpuKernels kernels_;
     WeightsLayout layout_;
     std::unique_ptr<Buffers> buffers_;
     std::vector<float> host_logits_;

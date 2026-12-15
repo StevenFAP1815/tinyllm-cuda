@@ -30,6 +30,7 @@ using tinyllm::ModelConfig;
 using tinyllm::engine::argmax;
 using tinyllm::engine::CpuEngine;
 using tinyllm::engine::GpuEngine;
+using tinyllm::engine::GpuKernels;
 using tinyllm::engine::GpuKvCache;
 using tinyllm::engine::KvCache;
 using tinyllm::engine::ModelWeights;
@@ -80,10 +81,12 @@ protected:
 
 // Prefill de cada largo (1 token, intermedio y el contexto completo) y luego decode hasta llenar
 // la caché, comparando los logits de cada paso. Imprime el peor error (lo lee el notebook 09).
-void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& what) {
+// `kernels`: los optimizados (por defecto) o los naive de la 4.1 (ADR-026).
+void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& what,
+                       GpuKernels kernels = GpuKernels::optimized) {
     const ModelWeights w = random_model(c);
     CpuEngine cpu(w);
-    GpuEngine gpu(w);
+    GpuEngine gpu(w, kernels);
     KvCache cpu_cache(c);
     GpuKvCache gpu_cache(c);
     const auto prompt = random_tokens(prompt_len, c.vocab_size);
@@ -108,6 +111,8 @@ void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& 
 
 TEST_F(EngineGpu, PrefillAndDecodeMatchCpu) {
     for (int n : {1, 5, 12}) check_against_cpu(tiny_config(), n, "causal");
+    // Los kernels naive también se siguen probando: son la línea base de cada medición.
+    for (int n : {1, 5}) check_against_cpu(tiny_config(), n, "causal, naive", GpuKernels::naive);
 }
 
 TEST_F(EngineGpu, SlidingWindowMatchesCpu) {

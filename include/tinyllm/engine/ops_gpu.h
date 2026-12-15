@@ -1,5 +1,5 @@
 #pragma once
-// Operaciones del transformer en GPU, versión naive (4.1, ADR-024).
+// Operaciones del transformer en GPU (4.1, ADR-024; optimizaciones de la 4.3, ADR-026).
 //
 // Mismas firmas y mismo significado que tinyllm::engine::cpu (ops.h), con dos diferencias:
 //   - Todos los punteros a datos son de la GPU (DeviceBuffer::get()).
@@ -8,7 +8,8 @@
 // Así, el motor GPU de la 4.2 llama a las mismas funciones que CpuEngine, en el mismo orden.
 //
 // "Naive" quiere decir la versión correcta más directa, la base con la que se miden las
-// optimizaciones de la 4.3; el reparto de cada kernel está explicado en ops_gpu.cu.
+// optimizaciones de la 4.3; el reparto de cada kernel está explicado en ops_gpu.cu. La lineal
+// tiene varias versiones (las naive se conservan para medir contra ellas, ADR-026).
 // Argumentos fuera de rango: std::invalid_argument (antes de lanzar). Un lanzamiento fallido:
 // std::runtime_error con el texto de CUDA.
 
@@ -31,9 +32,17 @@ void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vo
 void layernorm(const float* x, const float* w, const float* b, float* y, int rows, int d, float eps,
                cudaStream_t stream = nullptr);
 
-// y = x · Wᵀ + bias; bias puede ser nullptr; y no puede solapar a x.
+// y = x · Wᵀ + bias; bias puede ser nullptr; y no puede solapar a x. Elige la versión según la
+// forma (ADR-026); las dos de abajo son las versiones concretas, con el mismo resultado salvo el
+// orden de las sumas.
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream = nullptr);
+// Naive (4.1): un hilo por salida; lee W sin coalescencia.
+void linear_naive(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                  cudaStream_t stream = nullptr);
+// Un warp por salida (4.3a): lectura coalescente y suma del warp con shuffles.
+void linear_warp(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                 cudaStream_t stream = nullptr);
 
 // GELU exacta, en el sitio.
 void gelu(float* x, std::size_t n, cudaStream_t stream = nullptr);

@@ -95,7 +95,15 @@ protected:
 
 // ---- Casos por operación (los usan las pruebas pequeñas y las de tamaño real) ---------------------
 
-void check_linear(int rows, int in, int out, bool with_bias, unsigned seed) {
+// Las versiones de la lineal (ADR-026): cada prueba de la lineal corre con todas, contra la misma CPU.
+using LinearFn = void (*)(const float*, const float*, const float*, float*, int, int, int, cudaStream_t);
+struct LinearVersion {
+    const char* name;
+    LinearFn fn;
+};
+const LinearVersion kLinearVersions[] = {{"naive", gpu::linear_naive}, {"warp", gpu::linear_warp}, {"linear", gpu::linear}};
+
+void check_linear(const LinearVersion& version, int rows, int in, int out, bool with_bias, unsigned seed) {
     const auto x = random_vector(static_cast<std::size_t>(rows) * in, seed);
     const auto W = random_vector(static_cast<std::size_t>(out) * in, seed + 1, 0.05f);
     const auto b = random_vector(out, seed + 2, 0.1f);
@@ -106,7 +114,7 @@ void check_linear(int rows, int in, int out, bool with_bias, unsigned seed) {
 
     auto dx = to_device(x), dW = to_device(W), db = to_device(b);
     DeviceBuffer<float> dy(expected.size());
-    gpu::linear(dx.get(), dW.get(), with_bias ? db.get() : nullptr, dy.get(), rows, in, out);
+    version.fn(dx.get(), dW.get(), with_bias ? db.get() : nullptr, dy.get(), rows, in, out, nullptr);
 
     std::vector<double> bounds(expected.size());
     for (int r = 0; r < rows; ++r)
@@ -117,8 +125,13 @@ void check_linear(int rows, int in, int out, bool with_bias, unsigned seed) {
                                  W[static_cast<std::size_t>(o) * in + k]);
             bounds[static_cast<std::size_t>(r) * out + o] = rounding_bound(in + 1, mag);
         }
-    expect_within("linear " + std::to_string(rows) + "x" + std::to_string(in) + "->" + std::to_string(out),
+    expect_within(std::string("linear ") + version.name + " " + std::to_string(rows) + "x" + std::to_string(in) +
+                      "->" + std::to_string(out),
                   to_host(dy), expected, bounds);
+}
+
+void check_linear(int rows, int in, int out, bool with_bias, unsigned seed) {
+    for (const LinearVersion& v : kLinearVersions) check_linear(v, rows, in, out, with_bias, seed);
 }
 
 void check_layernorm(int rows, int d, unsigned seed, float offset = 0.0f) {
@@ -319,7 +332,7 @@ TEST_F(OpsGpu, EmptyInputsLaunchNothing) {
     DeviceBuffer<float> d(4);
     EXPECT_NO_THROW(gpu::add(d.get(), d.get(), 0));
     EXPECT_NO_THROW(gpu::gelu(d.get(), 0));
-    EXPECT_NO_THROW(gpu::linear(d.get(), d.get(), nullptr, d.get(), 0, 2, 2));
+    for (const LinearVersion& v : kLinearVersions) EXPECT_NO_THROW(v.fn(d.get(), d.get(), nullptr, d.get(), 0, 2, 2, nullptr));
     EXPECT_NO_THROW(gpu::layernorm(d.get(), d.get(), d.get(), d.get(), 0, 2, 1e-5f));
     EXPECT_NO_THROW(gpu::causal_conv1d(d.get(), nullptr, d.get(), d.get(), d.get(), 0, 2, 4));
 }
@@ -353,6 +366,7 @@ TEST_F(OpsGpu, LinearMatchesCpu) {
     check_linear(5, 64, 70, true, 20);   // salidas que no llenan el último bloque
     check_linear(1, 96, 300, true, 21);  // decode: una fila
     check_linear(3, 33, 17, false, 22);  // sin sesgo (los logits)
+    check_linear(2, 5, 9, true, 26);     // in < 32: la mayoría de los carriles del warp no suma nada
 }
 
 // Términos que se cancelan: la mitad de cada producto punto anula a la otra salvo un ruido
@@ -372,16 +386,17 @@ TEST_F(OpsGpu, LinearWithCancellingTerms) {
     std::vector<float> expected(out);
     cpu::linear(x.data(), W.data(), nullptr, expected.data(), 1, in, out);
     auto dx = to_device(x), dW = to_device(W);
-    DeviceBuffer<float> dy(out);
-    gpu::linear(dx.get(), dW.get(), nullptr, dy.get(), 1, in, out);
-
     std::vector<double> bounds(out);
     for (int o = 0; o < out; ++o) {
         double mag = 0;
         for (int k = 0; k < in; ++k) mag += std::fabs(static_cast<double>(x[k]) * W[static_cast<std::size_t>(o) * in + k]);
         bounds[o] = rounding_bound(in, mag);
     }
-    expect_within("linear con cancelación", to_host(dy), expected, bounds);
+    for (const LinearVersion& v : kLinearVersions) {
+        DeviceBuffer<float> dy(out);
+        v.fn(dx.get(), dW.get(), nullptr, dy.get(), 1, in, out, nullptr);
+        expect_within(std::string("linear ") + v.name + " con cancelación", to_host(dy), expected, bounds);
+    }
 }
 
 // ---- causal_conv1d --------------------------------------------------------------------------------------
@@ -439,7 +454,8 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
     DeviceBuffer<float> d(16);
     DeviceBuffer<int> t(2);
     EXPECT_THROW(gpu::embed(t.get(), 2, 5, d.get(), 4, d.get(), 6, 2, d.get()), std::invalid_argument);
-    EXPECT_THROW(gpu::linear(d.get(), d.get(), nullptr, d.get(), 1, 0, 2), std::invalid_argument);
+    for (const LinearVersion& v : kLinearVersions)
+        EXPECT_THROW(v.fn(d.get(), d.get(), nullptr, d.get(), 1, 0, 2, nullptr), std::invalid_argument);
     EXPECT_THROW(gpu::layernorm(d.get(), d.get(), d.get(), d.get(), -1, 2, 1e-5f), std::invalid_argument);
     EXPECT_THROW(gpu::causal_conv1d(d.get(), nullptr, d.get(), d.get(), d.get(), 1, 2, 0), std::invalid_argument);
     EXPECT_THROW(gpu::update_conv_history(d.get(), d.get(), 0, 2, 4), std::invalid_argument);

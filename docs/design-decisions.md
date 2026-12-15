@@ -33,6 +33,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 | [025](#adr-025-motor-gpu-con-interfaz-espejo-de-la-cpu) | Motor GPU con interfaz espejo de la CPU | Aceptado | 4.2 |
 | [026](#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive) | Versiones de la lineal según las filas, conservando la naive | Aceptado | 4.3a |
 | [027](#adr-027-cómo-se-perfila-un-kernel-ncu-con-región-marcada) | Cómo se perfila un kernel: ncu con región marcada | Aceptado | 4.3a |
+| [028](#adr-028-lineal-con-mosaicos-en-memoria-compartida-para-el-prefill) | Lineal con mosaicos en memoria compartida para el prefill | Aceptado | 4.3b |
 
 ---
 
@@ -465,3 +466,22 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 - **Consecuencias:**
   - El notebook 09 (sección 6) guarda los CSV crudos de ncu en `results/raw/<sello>/ncu/`.
   - Los nombres de algunas métricas cambian entre versiones de ncu: la celda quita la que no existe, lo informa y sigue.
+
+## ADR-028: Lineal con mosaicos en memoria compartida para el prefill
+
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Contexto:** con el warp por salida (ADR-026), el decode quedó limitado por el ancho de banda (W a ~240 GB/s, EXP-018), pero el prefill no: con 256 filas y d = 1024 el warp por salida lee W 295 veces desde la DRAM, con 1,7 % de aciertos en L2, y rinde 135 GFLOP/s (EXP-017). W (12,6 MB) no cabe en L2 (4 MB): cuando la siguiente fila de x la necesita, ya salió de la caché. La lineal es el 66–98 % de los kernels del prefill.
+- **Decisión:**
+  - Dos versiones más de la lineal, con la firma de las otras: `linear_tiled` (un bloque de 1024 hilos por mosaico de 32 × 32 de la salida, trozos de k de 32, una salida por hilo) y `linear_tiled4x4` (un bloque de 256 hilos por mosaico de 64 × 64, trozos de k de 16, 4 × 4 salidas por hilo con sus valores de x y W en registros). Los trozos de x y de W se copian a memoria compartida con lecturas coalescentes; cada valor copiado sirve a todo un lado del mosaico, así W se lee rows / 64 veces en lugar de rows.
+  - Las matrices compartidas llevan una columna de relleno (33 o 65 floats por fila), para que las lecturas de un warp caigan en bancos distintos.
+  - Cada salida suma k en orden creciente, como `cpu::linear`. Los bordes se cargan como ceros y todos los hilos recorren los mismos trozos de k, así nadie sale antes de una barrera.
+  - `gpu::linear` usa `linear_tiled4x4` desde `kTiledMinRows` filas y el warp por salida por debajo. El umbral (16, provisional) se fija con el barrido de filas de `bench_engine_gpu` en la T4.
+  - Las cuatro versiones se conservan y se miden en la misma sesión, como en ADR-026.
+- **Alternativas:**
+  - Solo la versión de 64 × 64 con bloqueo en registros: menos código, pero sin el paso intermedio no se ve cuánto aporta la memoria compartida y cuánto el bloqueo en registros.
+  - Mosaicos más grandes (128 × 128, 8 × 8 por hilo, lecturas `float4`): más rendimiento en matrices grandes, pero el prefill del 154 M (64 filas) tendría aún menos bloques para 40 SM, y `float4` exige `in` múltiplo de 4 y punteros alineados. Queda como paso medible si EXP-019 lo justifica.
+  - cuBLAS: fuera de alcance; el motor no usa bibliotecas de álgebra lineal, para que cada kernel tenga su gemelo CPU y su prueba.
+- **Consecuencias:**
+  - En la emulación los mosaicos dan el resultado de la CPU bit a bit (mismo orden de suma, sin FMA). En la T4 la diferencia es solo la FMA, dentro de la cota de ADR-024.
+  - Prueba nueva con formas que no son múltiplos de ningún mosaico, otra justo en el umbral y una del motor con un prompt de `kTiledMinRows` + 4 tokens, que pasa por los mosaicos en el prefill y vuelve al warp en el decode.
+  - Mutantes de los mosaicos: W con la fila de x, x sin la guarda de k, k que avanza dos trozos, filas de x equivocadas en los registros, trozo de W desde la fila del mosaico, sesgo de la primera salida. Falta una barrera no se incluye como mutante: en la emulación el error depende del orden de los hilos y no siempre aparece; lo cubren racecheck y synccheck en la T4. Cambiar el umbral tampoco: las dos versiones dan el mismo resultado (mutante equivalente).

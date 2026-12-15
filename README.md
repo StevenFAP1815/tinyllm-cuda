@@ -124,7 +124,7 @@ Para generar con el motor en CPU o en GPU:
 # --device gpu usa el motor en GPU (build con -DUSE_CUDA=ON); misma salida, logits dentro de 1e-3
 # medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
-# lo mismo en GPU (eventos CUDA): kernels naive frente a optimizados, lineal de 1 a 256 filas
+# lo mismo en GPU (eventos CUDA): kernels naive frente a optimizados, 4 versiones de la lineal de 1 a 256 filas
 ./build-cuda/bench/bench_engine_gpu --out results/engine --weights export/trained/weights.bin --name trained
 # una sola corrida del decode entre cudaProfilerStart/Stop, para ncu --profile-from-start off
 ./build-cuda/bench/bench_engine_gpu --out /tmp/p --profile decode --weights export/trained/weights.bin
@@ -141,7 +141,7 @@ eventos CUDA ([EXP-016 y EXP-018](docs/experiments.md)). La CPU-seq es de otra s
 | `scale_1024x12_c2048`, prefill de 64 tokens | 4,32 s | 339 ms | 138 ms |
 | `scale_1024x12_c2048`, decode tras 128 tokens | 85,4 ms/token | 17,6 ms/token | 3,84 ms/token |
 
-Optimizado hoy: la lineal con un warp por salida ([ADR-026](docs/design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive)).
+Optimizado hoy: la lineal con un warp por salida ([ADR-026](docs/design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive)); en curso, mosaicos en memoria compartida para el prefill ([ADR-028](docs/design-decisions.md#adr-028-lineal-con-mosaicos-en-memoria-compartida-para-el-prefill)).
 
 En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo
 benchmark con 1, 2, 4 y 8 hilos y el entorno de la máquina (CPU, energía, plan de energía,

@@ -31,8 +31,8 @@ Comprueba en la T4 las operaciones del motor en GPU. Crece con la etapa 4:
 | 2 | 4.1 | `compute-sanitizer` sobre las mismas pruebas: accesos fuera de rango, carreras en memoria compartida, barreras y lecturas sin inicializar |
 | 3 | 4.2 | el motor completo (`GpuEngine`) contra `CpuEngine` en modelos diminutos, y `compute-sanitizer` sobre él |
 | 4 | 4.2 | el motor GPU contra PyTorch con las 5 exportaciones: logits y 50 tokens greedy |
-| 5 | 4.2, 4.3a | `bench_engine_gpu`: kernels naive frente a optimizados (lineal de 1 a 256 filas, prefill y decode) |
-| 6 | 4.3a | ncu: contadores de la lineal (coalescencia, ocupación, DRAM) y tiempo por kernel del prefill y el decode |
+| 5 | 4.2, 4.3a, 4.3b | `bench_engine_gpu`: kernels naive frente a optimizados (4 versiones de la lineal de 1 a 256 filas, prefill y decode) |
+| 6 | 4.3a, 4.3b | ncu: contadores de la lineal (coalescencia, DRAM, conflictos de banco, uso de las unidades FMA) y tiempo por kernel del prefill y el decode |
 
 **Autocontenido.** Necesita un entorno con GPU (Entorno de ejecución → T4). Compila con
 `-DUSE_CUDA=ON` y solo los objetivos que usa.
@@ -301,27 +301,31 @@ code("""
 """)
 
 md("""
-## 5. Medición: kernels naive frente a optimizados (4.2, 4.3a)
+## 5. Medición: kernels naive frente a optimizados (4.2, 4.3a, 4.3b)
 
-`bench_engine_gpu` mide con eventos CUDA (mediana de 10 corridas tras 3 de calentamiento), las dos
-versiones en la misma sesión:
+`bench_engine_gpu` mide con eventos CUDA (mediana de 10 corridas tras 3 de calentamiento), todas
+las versiones en la misma sesión:
 
-- **la lineal aislada**, naive (un hilo por salida, 4.1) y warp por salida (4.3a), con las formas
-  de `bench_engine_cpu` y de 1 a 256 filas: solo el kernel;
+- **la lineal aislada** con las formas de `bench_engine_cpu` y de 1 a 256 filas, solo el kernel:
+  naive (un hilo por salida, 4.1), warp por salida (4.3a), mosaicos de 32 × 32 (`tiled`) y
+  mosaicos de 64 × 64 con 4 × 4 salidas por hilo (`tiled4x4`, 4.3b);
 - **prefill y decode de punta a punta** con el motor naive (`GPU-naive`) y el optimizado
   (`GPU-opt`): el modelo entrenado (prefill de 256; decode de 32 pasos tras 128 tokens) y el de
   154 M (prefill de 64; decode de 8 pasos tras 128), las formas de EXP-012, EXP-014 y EXP-016.
 
-**Predicción del warp por salida (escrita antes de medir, ADR-026).** EXP-016 mostró que, con una
-fila, la lineal naive tarda ~190 ns por elemento de la entrada: cada hilo hace su producto punto en
-serie y con `out` hilos no hay quien oculte la latencia. El warp por salida lanza 32 veces más
-hilos, acorta la cadena 32 veces y lee W de forma coalescente.
-- *fc2 de d = 256, 1 fila:* de 193 µs a **6–15 µs**.
-- *Decode del entrenado:* de 2,63 a **0,6–0,9 ms/token**; ahí mandarán los demás kernels y el costo
-  de lanzarlos.
-- *Decode del 154 M:* de 17,8 a **3,5–6 ms/token** (el piso: leer ~0,6 GB a 230 GB/s, 2,6 ms).
-- *Con 256 filas:* también más rápido que el naive (lee W coalescente), pero lejos del pico: cada
-  warp relee su fila de W para cada fila de x. Los mosaicos de la 4.3b atacan eso.
+**Predicción de los mosaicos (escrita antes de medir, ADR-028).** EXP-017 mostró que, con 256
+filas y d = 1024, el warp por salida lee W 295 veces desde la DRAM (W no cabe en L2) y rinde
+135 GFLOP/s. Un mosaico de 64 filas lee W 256 / 64 = 4 veces, y cada valor en memoria compartida
+sirve a 32 o 64 salidas.
+- *qkv de d = 1024, 256 filas:* de 12,0 ms (warp) a **3–5 ms** con `tiled` y **0,8–1,6 ms** con
+  `tiled4x4` (1–2 TFLOP/s, 12–25 % del pico de 8,1).
+- *Desde cuántas filas ganan los mosaicos al warp:* **8–16**; con 1 fila, un mosaico de 64 filas
+  desperdicia 63 de cada 64 cálculos.
+- *Prefill del entrenado (256 tokens):* de 9,82 a **5–7 ms**; la atención (~4 ms) pasa a mandar.
+- *Prefill del 154 M (64 tokens):* de 138 a **12–25 ms**. Riesgo: un solo mosaico de filas, y la
+  fc2 de d = 1024 lanza solo 16 bloques para 40 SM.
+- *Decode:* sin cambios (1 fila: sigue el warp por salida).
+
 """)
 
 code("""
@@ -339,8 +343,10 @@ b = pd.read_csv(f"{BENCH_DIR}/engine_gpu.csv")
 b["caso"] = b["config"].str.replace(r";runs=\\d+", "", regex=True)
 
 lin = b[b.benchmark == "linear"].pivot_table(index="caso", columns="impl", values="median_ms", sort=False)
-lin["warp ×"] = lin["GPU-naive"] / lin["GPU-warp"]
-print("Lineal aislada (ms; warp × = naive / warp):")
+versions = [c for c in ["GPU-naive", "GPU-warp", "GPU-tiled", "GPU-tiled4x4"] if c in lin]
+lin["mejor"] = lin[versions].idxmin(axis=1).str.replace("GPU-", "")
+lin["mejor / warp ×"] = lin["GPU-warp"] / lin[versions].min(axis=1)
+print("Lineal aislada (ms; mejor / warp × = cuántas veces más rápida que el warp por salida es la mejor):")
 print(lin.to_string(float_format=lambda v: f"{v:.4g}"))
 
 e2e = b[b.benchmark != "linear"].pivot_table(index=["benchmark", "caso"], columns="impl", values="median_ms", sort=False)
@@ -353,9 +359,9 @@ print("\\nresultados en", BENCH_DIR)
 """)
 
 md("""
-**Aceleración del warp por salida según las filas.** Una línea por forma: por encima de 1, el warp
-por salida gana. Dice hasta cuántas filas conviene, que es lo que la 4.3b necesita para decidir
-cuándo usar los mosaicos.
+**Mosaicos frente al warp por salida, según las filas.** Una línea por forma: por encima de 1,
+`tiled4x4` gana al warp por salida. Donde las líneas cruzan el 1 está el umbral de `gpu::linear`
+(`kTiledMinRows`, hoy 16 de forma provisional).
 """)
 
 code("""
@@ -363,22 +369,24 @@ import matplotlib.pyplot as plt
 lin2 = b[b.benchmark == "linear"].copy()
 lin2["forma"] = lin2["config"].str.split(";").str[0]
 pv = lin2.pivot_table(index=["forma", "size"], columns="impl", values="median_ms").reset_index()
-pv["x"] = pv["GPU-naive"] / pv["GPU-warp"]
+pv["x"] = pv["GPU-warp"] / pv["GPU-tiled4x4"]
 fig, ax = plt.subplots(figsize=(7, 4))
 for forma, g in pv.groupby("forma", sort=False):
     ax.plot(g["size"], g["x"], marker="o", label=forma)
 ax.set_xscale("log", base=2); ax.set_yscale("log"); ax.axhline(1, color="gray", lw=1, ls="--")
-ax.set_xlabel("filas"); ax.set_ylabel("naive / warp (×)"); ax.legend(); ax.grid(alpha=.3)
-fig.tight_layout(); fig.savefig(f"{BENCH_DIR}/linear_warp_speedup.png", dpi=150); plt.show()
+ax.set_xlabel("filas"); ax.set_ylabel("warp / tiled4x4 (×)"); ax.legend(); ax.grid(alpha=.3)
+fig.tight_layout(); fig.savefig(f"{BENCH_DIR}/linear_tiled_vs_warp.png", dpi=150); plt.show()
+cross = pv[pv["x"] > 1].groupby("forma", sort=False)["size"].min()
+print("menos filas con las que tiled4x4 gana al warp, por forma:"); print(cross.to_string())
 """)
 
 md("""
-## 6. ncu: qué limita a cada kernel (4.3a)
+## 6. ncu: qué limita a cada kernel (4.3a, 4.3b)
 
 Los tiempos dicen cuánto; **ncu** (Nsight Compute) dice por qué: lee los contadores de hardware de
 cada kernel. Dos preguntas:
 
-**6.1 La lineal por dentro**, naive y warp por salida, con 1 y 256 filas (una ejecución de cada una).
+**6.1 La lineal por dentro**, las 4 versiones con 1 y 256 filas (una ejecución de cada una).
 Métricas:
 
 | Métrica | Qué dice |
@@ -390,14 +398,18 @@ Métricas:
 | `smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct` | bytes usados de cada sector traído |
 | `dram__bytes_read.sum`, `dram__throughput…pct` | bytes leídos de la DRAM y su % del pico |
 | `lts__t_sector_hit_rate.pct` | aciertos en la caché L2 |
-| `smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio` | warps esperando memoria por cada instrucción emitida |
+| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` | lecturas de memoria compartida repetidas por conflictos de banco |
+| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | % del tiempo en que las unidades FMA trabajan (cerca del pico = limitado por cálculo) |
 
-**Hipótesis (EXP-016, escritas antes de medir).**
-- *Naive, 1 fila:* SM activos muy poco tiempo (fc2 de d = 256 usa 1 SM de 40), muchos warps
-  esperando memoria por instrucción, DRAM por debajo del 5 % de su pico.
-- *Naive, 256 filas:* ~32 sectores por pedido en W y ~12,5 % de bytes útiles por sector; mucha
-  lectura servida por L1/L2 y poca DRAM.
-- *Warp por salida:* ~4 sectores por pedido y ~100 % de bytes útiles; con 1 fila, más SM activos.
+GFLOP/s se calcula con la duración: 2 · filas · in · out operaciones.
+
+**Hipótesis de la 4.3b (escritas antes de medir).** Naive y warp ya se midieron en EXP-017.
+- *tiled4x4, qkv de d = 1024, 256 filas:* DRAM de 3,7 GB (warp) a **~50–100 MB**, y las unidades FMA
+  pasan de casi nada a **más del 30 %** del tiempo.
+- *tiled frente a tiled4x4:* tiled hace 2 lecturas de memoria compartida por FMA y tiled4x4 media
+  (8 por 16): tiled4x4 más rápida con FMA más ocupadas.
+- *Conflictos de banco:* cerca de 0 en las dos, por el relleno de las matrices compartidas.
+- *Con 1 fila:* los mosaicos pierden contra el warp (calculan 63 filas vacías de cada 64).
 
 ncu repite cada kernel varias veces para leer todos los contadores, así que sus duraciones no son
 las del bench; `--clock-control none` deja los relojes como en el bench (por defecto ncu los fija
@@ -414,7 +426,8 @@ METRICS = ["gpu__time_duration.sum", "sm__cycles_active.avg", "sm__cycles_elapse
            "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum", "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
            "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
            "dram__bytes_read.sum", "dram__throughput.avg.pct_of_peak_sustained_elapsed",
-           "lts__t_sector_hit_rate.pct", "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio"]
+           "lts__t_sector_hit_rate.pct", "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+           "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active"]
 
 def run_ncu(metrics, args, extra=()):
     # Si una métrica no existe en esta versión de ncu, se informa, se quita y se reintenta.
@@ -435,8 +448,9 @@ def run_ncu(metrics, args, extra=()):
     return pd.read_csv(io.StringIO("\\n".join(lines[start:])))
 
 # Una corrida por (forma, filas, versión), en el orden en que bench_engine_gpu las lanza.
-SHAPES = ["qkv d256", "fc1 d256", "fc2 d256", "qkv d1024", "fc2 d1024"]
-ROWS, VERSIONS = [1, 256], ["naive", "warp"]
+SHAPES = {"qkv d256": (256, 768), "fc1 d256": (256, 1024), "fc2 d256": (1024, 256),
+          "qkv d1024": (1024, 3072), "fc2 d1024": (4096, 1024)}   # (in, out)
+ROWS, VERSIONS = [1, 256], ["naive", "warp", "tiled", "tiled4x4"]
 raw = run_ncu(METRICS, ["--out", "/tmp/ncu_lin", "--warmup", "0", "--runs", "1", "--rows", "1,256"],
               extra=["--kernel-name", "regex:linear"])
 raw.to_csv(f"{NCU_DIR}/linear_raw.csv", index=False)
@@ -456,7 +470,10 @@ t["B útiles/sector %"] = col("smsp__sass_average_data_bytes_per_sector_mem_glob
 t["DRAM MB"] = col("dram__bytes_read.sum") / 1e6
 t["DRAM % pico"] = col("dram__throughput.avg.pct_of_peak_sustained_elapsed")
 t["L2 aciertos %"] = col("lts__t_sector_hit_rate.pct")
-t["espera memoria"] = col("smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio")
+t["conflictos de banco"] = col("l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum")
+t["FMA % activo"] = col("sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active")
+flops = [2.0 * r * SHAPES[s][0] * SHAPES[s][1] for s, r, v in t.index]
+t["GFLOP/s"] = [f / (us * 1e3) for f, us in zip(flops, t["µs"])]
 t.to_csv(f"{NCU_DIR}/linear_metrics.csv")
 pd.set_option("display.width", 250)
 print(t.to_string(float_format=lambda v: f"{v:.3g}"))

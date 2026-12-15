@@ -137,6 +137,15 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
   | 154 M, prefill | 112 % / 102 % | 152 % / 144 % |
   | 154 M, decode | 232 % / 118 % | 232 % / 128 % |
 
-- **Segunda hipótesis, en prueba: el reloj de la GPU.** Con `--clock-control none` ncu deja que la T4 regule su frecuencia, y entre kernel y kernel se detiene a leer contadores: la GPU baja el reloj en esa pausa y el siguiente kernel arranca más lento. En el bench los kernels van seguidos y el reloj se mantiene alto. Encaja con dos cosas medidas: el exceso es mayor en las fases de muchos kernels cortos (el decode) y la misma fase varía entre corridas (el prefill naive del entrenado, 129 % y luego 100 %). El notebook 09 mide ahora el reloj de cada kernel (`gpc__cycles_elapsed.avg.per_second`): si queda muy por debajo de los 1590 MHz de la T4 en el decode, la hipótesis se confirma.
-- **Mientras tanto:** de la sección 6.2 valen las proporciones entre kernels de una misma corrida, no los milisegundos; los tiempos del informe salen del bench (ADR-027).
+- **Segunda hipótesis, casi confirmada: el reloj de la GPU.** Con `--clock-control none` ncu deja que la T4 regule su frecuencia, y entre kernel y kernel se detiene a leer contadores: la GPU baja el reloj en esa pausa y el siguiente kernel arranca más lento. En el bench los kernels van seguidos y el reloj se mantiene alto. Encaja con dos cosas medidas: el exceso es mayor en las fases de muchos kernels cortos (el decode) y la misma fase varía entre corridas (el prefill naive del entrenado, 129 % y luego 100 %). El notebook 09 mide ahora el reloj de cada kernel (`gpc__cycles_elapsed.avg.per_second`). Resultado (sello `20261215-011203`): el reloj mediano bajo ncu es de ~800 MHz en el decode (mínimo 610) y de 924–1080 MHz en los prefill del entrenado, contra los 1590 MHz de la T4. Si se escala cada suma de kernels a 1590 MHz (tiempo × reloj medido / 1590):
+
+  | Fase (naive / optimizado) | Suma bruta / bench | Escalada a 1590 MHz |
+  | --- | --- | --- |
+  | `trained`, prefill | 145 % / 167 % | 98 % / 97 % |
+  | `trained`, decode | 191 % / 155 % | 96 % / 78 % |
+  | 154 M, prefill | 121 % / 147 % | **119 %** / 86 % |
+  | 154 M, decode | 183 % / 118 % | 93 % / 60 % |
+
+  7 de 8 fases quedan por debajo del 100 %. La que no, el prefill naive del 154 M, corre a 1557 MHz de mediana: sus kernels son largos y mantienen el reloj alto, pero están limitados por la memoria, que tiene su propio reloj y no se midió. Escalar por el reloj de los SM también exagera la corrección en los kernels que esperan memoria (el 60 % del decode del 154 M, donde la lineal lee W a ~240 GB/s).
+- **Solución (4.4):** los tiempos por kernel no se toman de ncu, que se detiene entre kernels, sino de una línea de tiempo de nsys, que no se detiene; ncu queda para los contadores de un kernel aislado. Se verifica en la 4.4 con la misma comprobación (la suma de kernels por debajo del bench). Mientras tanto, de la sección 6.2 valen las proporciones entre kernels de una misma corrida, y los tiempos del informe salen del bench (ADR-027).
 - **Aprendizaje:** una hipótesis que explica un síntoma no está confirmada hasta que un cambio que la ataca hace desaparecer el síntoma. Aquí el cambio (no vaciar la caché) no lo hizo, y la comprobación automática que se agregó por este mismo problema fue la que lo mostró.

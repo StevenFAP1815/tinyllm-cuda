@@ -339,6 +339,7 @@ proc = subprocess.run(cmd, capture_output=True, text=True)
 open(f"{BENCH_DIR}/stdout.txt", "w").write(proc.stdout) if os.path.isdir(BENCH_DIR) else None
 if proc.returncode != 0:   # mostrar el error del programa, no solo el código de salida
     raise RuntimeError(f"bench_engine_gpu falló (código {proc.returncode}):\\n{proc.stderr}")
+print(next((l for l in proc.stdout.splitlines() if l.startswith("caché L2")), "caché L2: (no informada)"))
 b = pd.read_csv(f"{BENCH_DIR}/engine_gpu.csv")
 b["caso"] = b["config"].str.replace(r";runs=\\d+", "", regex=True)
 
@@ -361,7 +362,7 @@ print("\\nresultados en", BENCH_DIR)
 md("""
 **Mosaicos frente al warp por salida, según las filas.** Una línea por forma: por encima de 1,
 `tiled4x4` gana al warp por salida. Donde las líneas cruzan el 1 está el umbral de `gpu::linear`
-(`kTiledMinRows`, hoy 16 de forma provisional).
+(`linear_uses_tiles`: 16 filas si W no cabe en la L2 y 128 si cabe, ADR-028).
 """)
 
 code("""
@@ -500,23 +501,45 @@ CASES = [("trained", "trained", ["--prefill", "256", "--decode-from", "128", "--
          ("154M", "scale_1024x12_c2048", ["--prefill", "64", "--decode-from", "128", "--decode", "8"], ["prefill", "decode"]),
          ("154M largo", "scale_1024x12_c2048", ["--prefill", "1024"], ["prefill"])]
 STEPS = {"trained": 32, "154M": 8}   # pasos de decode de cada caso
-rows = []
+CLOCK = "gpc__cycles_elapsed.avg.per_second"   # reloj durante cada kernel (P-013)
+
+def to_mhz(value, unit):
+    unit = str(unit).lower()
+    scale = {"ghz": 1e3, "cycle/nsecond": 1e3, "mhz": 1.0, "cycle/usecond": 1.0, "khz": 1e-3,
+             "hz": 1e-6, "cycle/second": 1e-6}
+    return value * scale.get(unit, float("nan"))
+
+rows, clocks = [], []
 for label, export, opts, phases in CASES:
     for phase in phases:
         for kernels in ["naive", "optimized"]:
             args = ["--out", "/tmp/ncu_prof", "--profile", phase, "--kernels", kernels,
                     "--weights", f"{EXPORT_DIR}/{export}/weights.bin", "--name", label, *opts]
             t0 = time.perf_counter()
-            raw = run_ncu(["gpu__time_duration.sum"], args, extra=["--profile-from-start", "off", "--cache-control", "none"])
+            raw = run_ncu(["gpu__time_duration.sum", CLOCK], args,
+                          extra=["--profile-from-start", "off", "--cache-control", "none"])
             raw.to_csv(f"{NCU_DIR}/kernels_{label.replace(' ', '_')}_{phase}_{kernels}.csv", index=False)
+            value = pd.to_numeric(raw["Metric Value"].astype(str).str.replace(",", ""), errors="coerce")
+            clk = raw[raw["Metric Name"] == CLOCK]
+            if len(clk):
+                mhz = [to_mhz(v, u) for v, u in zip(value[clk.index], clk["Metric Unit"])]
+                clocks.append({"caso": label, "fase": phase, "kernels": kernels,
+                               "reloj mediano MHz": pd.Series(mhz).median(), "reloj mínimo MHz": min(mhz)})
+            raw = raw[raw["Metric Name"] == "gpu__time_duration.sum"]
+            value = value[raw.index]
             name = raw["Kernel Name"].str.replace(r"\\(.*", "", regex=True).str.split("::").str[-1]
-            dur = pd.to_numeric(raw["Metric Value"].astype(str).str.replace(",", ""), errors="coerce") / 1e6
+            dur = value / 1e6
             for k, ms in dur.groupby(name).sum().items():
                 rows.append({"caso": label, "fase": phase, "kernels": kernels, "kernel": k, "ms": ms,
                              "lanzamientos": int((name == k).sum())})
             print(f"{label} {phase} {kernels}: {len(raw)} kernels · {time.perf_counter() - t0:.0f} s")
 per_kernel = pd.DataFrame(rows)
 summary = []
+if clocks:   # P-013: reloj de la GPU mientras ncu mide (la T4 llega a 1590 MHz)
+    clock_table = pd.DataFrame(clocks)
+    clock_table.to_csv(f"{NCU_DIR}/ncu_clocks.csv", index=False)
+    print("\\nReloj durante los kernels medidos por ncu (P-013):")
+    print(clock_table.to_string(index=False, float_format=lambda v: f"{v:.0f}"))
 per_kernel.to_csv(f"{NCU_DIR}/per_kernel.csv", index=False)
 for (label, phase), g in per_kernel.groupby(["caso", "fase"], sort=False):
     pv = g.pivot_table(index="kernel", columns="kernels", values="ms", aggfunc="sum").fillna(0)
@@ -527,7 +550,8 @@ for (label, phase), g in per_kernel.groupby(["caso", "fase"], sort=False):
     print(pv.to_string(float_format=lambda v: f"{v:.3g}"))
     print("total:", {k: round(pv[k].sum(), 3) for k in ["naive", "optimized"]})
     summary.append(f"== {label}, {phase}\\n" + pv.to_string(float_format=lambda v: f"{v:.3g}"))
-open(f"{NCU_DIR}/per_kernel_summary.txt", "w").write("\\n\\n".join(summary))
+with open(f"{NCU_DIR}/per_kernel_summary.txt", "w") as f:   # con `with`: sin imprimir el número de caracteres
+    f.write("\\n\\n".join(summary))
 """)
 
 md("""

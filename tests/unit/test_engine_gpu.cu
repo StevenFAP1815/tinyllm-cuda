@@ -130,6 +130,14 @@ TEST_F(EngineGpu, LargerShapeWithPartialBlocksMatchesCpu) {
     check_against_cpu(c, 4, "d 48, 3 capas");
 }
 
+TEST_F(EngineGpu, LongPromptUsesTheTiledLinear) {
+    // Un prompt con kTiledMinRows filas o más pasa la lineal del prefill a los mosaicos (ADR-028);
+    // el decode que sigue vuelve al warp por salida.
+    ModelConfig c = tiny_config();
+    c.max_seq_len = tinyllm::engine::gpu::kTiledMinRows + 12;
+    check_against_cpu(c, tinyllm::engine::gpu::kTiledMinRows + 4, "prompt largo (mosaicos)");
+}
+
 TEST_F(EngineGpu, GreedyStopsWhenTheContextIsFull) {
     const ModelConfig c = tiny_config();
     const ModelWeights w = random_model(c);

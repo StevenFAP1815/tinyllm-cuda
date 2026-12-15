@@ -101,7 +101,9 @@ struct LinearVersion {
     const char* name;
     LinearFn fn;
 };
-const LinearVersion kLinearVersions[] = {{"naive", gpu::linear_naive}, {"warp", gpu::linear_warp}, {"linear", gpu::linear}};
+const LinearVersion kLinearVersions[] = {{"naive", gpu::linear_naive},   {"warp", gpu::linear_warp},
+                                         {"tiled", gpu::linear_tiled},   {"tiled4x4", gpu::linear_tiled4x4},
+                                         {"linear", gpu::linear}};
 
 void check_linear(const LinearVersion& version, int rows, int in, int out, bool with_bias, unsigned seed) {
     const auto x = random_vector(static_cast<std::size_t>(rows) * in, seed);
@@ -367,6 +369,14 @@ TEST_F(OpsGpu, LinearMatchesCpu) {
     check_linear(1, 96, 300, true, 21);  // decode: una fila
     check_linear(3, 33, 17, false, 22);  // sin sesgo (los logits)
     check_linear(2, 5, 9, true, 26);     // in < 32: la mayoría de los carriles del warp no suma nada
+}
+
+// Mosaicos (4.3b): formas que no son múltiplos de ningún mosaico, en las filas, las salidas y k.
+TEST_F(OpsGpu, LinearTilesWithPartialEdges) {
+    check_linear(70, 37, 45, true, 27);   // 70 filas: 2 mosaicos de 64 y 3 de 32; k: 3 trozos de 16, 2 de 32
+    check_linear(65, 80, 130, false, 28); // una fila de más sobre un mosaico de 64; 130 salidas
+    check_linear(gpu::kTiledMinRows, 3, 64, true, 29);  // justo en el umbral; in menor que un trozo de k
+    check_linear(gpu::kTiledMinRows - 1, 40, 33, true, 30);  // justo debajo: linear usa el warp
 }
 
 // Términos que se cancelan: la mitad de cada producto punto anula a la otra salvo un ruido

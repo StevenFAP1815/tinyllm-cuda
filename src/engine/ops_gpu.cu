@@ -1,4 +1,4 @@
-// Operaciones del transformer en GPU: versiones naive (4.1, ADR-024) y optimizadas (4.3, ADR-026).
+// Operaciones del transformer en GPU: versiones naive (4.1, ADR-024) y optimizadas (4.3, ADR-026, ADR-028).
 //
 // Cada kernel es el gemelo de una función de ops_cpu.cpp. El reparto del trabajo:
 //
@@ -19,6 +19,10 @@
 //                                     x de forma coalescente y lanza 32 veces más hilos, que es lo
 //                                     que le falta al decode (EXP-016: con 1 fila, la versión
 //                                     naive deja la latencia de memoria sin ocultar).
+//   linear (mosaicos, 4.3b)           un bloque por mosaico de la salida, con trozos de x y de W
+//                                     en memoria compartida: cada valor leído sirve a muchas
+//                                     salidas. Es lo que le falta al prefill (EXP-017: con muchas
+//                                     filas el warp por salida relee W desde la DRAM).
 //   attention                         un bloque por par (consulta, cabeza), con las tres fases de
 //                                     la CPU: puntuaciones (los hilos se reparten las claves),
 //                                     softmax (reducciones del máximo y de la suma) y suma
@@ -228,6 +232,111 @@ __global__ void linear_warp_kernel(const float* x, const float* W, const float* 
     if (valid && lane == 0) y[warp] = bias != nullptr ? acc + bias[o] : acc;
 }
 
+// --- Lineal con mosaicos en memoria compartida (4.3b, ADR-028) -----------------------------------
+// Con muchas filas, el warp por salida relee la fila de W una vez por cada fila de x: con d = 1024
+// y 256 filas lee W 295 veces desde la DRAM (EXP-017), porque W no cabe en L2. Un bloque calcula
+// en cambio un mosaico de la salida (BM filas × BN salidas): copia a memoria compartida un trozo
+// de x (BM × BK) y uno de W (BN × BK), y cada valor copiado sirve a BN (o BM) salidas del mosaico.
+// W se lee rows / BM veces en lugar de rows veces.
+//
+// Cada salida suma k en orden creciente (0, 1, …, in − 1), como cpu::linear: la única diferencia
+// con la CPU es la FMA. Los bordes (filas, salidas o k fuera de rango) se cargan como ceros, y
+// todos los hilos recorren los mismos trozos de k y llegan a cada barrera (regla 4 de
+// cuda_compat.h). Los mosaicos se numeran con un índice lineal (blockIdx.x) para no depender de
+// grillas 2D.
+
+// Versión 1: mosaico de 32 × 32, k de a 32, 1024 hilos y una salida por hilo. El hilo (ty, tx)
+// calcula y[fila ty][salida tx] del mosaico.
+constexpr int kTile = 32;
+__global__ void linear_tiled_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
+                                    int out) {
+    // +1 de relleno: sin él, ws[tx][kk] con tx = 0..31 caería 32 veces en el mismo banco (la fila
+    // mide 32 floats = 32 bancos) y las 32 lecturas del warp irían en serie. Con filas de 33, la
+    // dirección tx·33 + kk cae en el banco (tx + kk) mod 32: uno distinto por carril.
+    __shared__ float xs[kTile][kTile + 1];
+    __shared__ float ws[kTile][kTile + 1];
+
+    const int tiles_n = (out + kTile - 1) / kTile;
+    const int row0 = static_cast<int>(blockIdx.x) / tiles_n * kTile;
+    const int col0 = static_cast<int>(blockIdx.x) % tiles_n * kTile;
+    const int tx = static_cast<int>(threadIdx.x) % kTile;
+    const int ty = static_cast<int>(threadIdx.x) / kTile;
+    const int r = row0 + ty;
+    const int o = col0 + tx;
+
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < in; k0 += kTile) {
+        // Carga coalescente: los 32 carriles de un warp (mismo ty, tx consecutivos) leen 32 floats
+        // seguidos de una fila de x y de una fila de W.
+        const int k = k0 + tx;
+        const int wr = col0 + ty;  // la fila ty del trozo de W es la salida col0 + ty
+        xs[ty][tx] = (r < rows && k < in) ? x[static_cast<std::size_t>(r) * in + k] : 0.0f;
+        ws[ty][tx] = (wr < out && k < in) ? W[static_cast<std::size_t>(wr) * in + k] : 0.0f;
+        __syncthreads();  // el trozo completo antes de usarlo
+        // xs[ty][kk] es la misma dirección para todo el warp (se difunde en una lectura).
+        for (int kk = 0; kk < kTile; ++kk) acc += xs[ty][kk] * ws[tx][kk];
+        __syncthreads();  // nadie sobrescribe el trozo mientras otro hilo todavía lo lee
+    }
+    if (r < rows && o < out) y[static_cast<std::size_t>(r) * out + o] = bias != nullptr ? acc + bias[o] : acc;
+}
+
+// Versión 2: mosaico de 64 × 64, k de a 16, 256 hilos y 4 × 4 salidas por hilo (bloqueo en
+// registros). El hilo (ty, tx), con tx = t mod 16 y ty = t / 16, calcula las filas ty + 16·i y las
+// salidas tx + 16·j (i, j = 0..3). En cada kk carga 4 valores de x y 4 de W en registros y hace
+// 16 FMA con ellos: 8 lecturas de memoria compartida por 16 FMA, contra 2 por 1 en la versión 1.
+constexpr int kTile4 = 64;
+constexpr int kTileK4 = 16;
+constexpr int kThreads4 = 256;
+__global__ void linear_tiled4x4_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
+                                       int out) {
+    // Guardados traspuestos ([k][fila]) para que el bucle interno lea filas contiguas, con una
+    // columna de relleno: la carga escribe xs[k][m] con k = 0..15 y dos m vecinos por warp, y con
+    // filas de 65 esas 32 escrituras caen en bancos (k + m) mod 32, a lo sumo 2 por banco.
+    __shared__ float xs[kTileK4][kTile4 + 1];
+    __shared__ float ws[kTileK4][kTile4 + 1];
+
+    const int tiles_n = (out + kTile4 - 1) / kTile4;
+    const int row0 = static_cast<int>(blockIdx.x) / tiles_n * kTile4;
+    const int col0 = static_cast<int>(blockIdx.x) % tiles_n * kTile4;
+    const int t = static_cast<int>(threadIdx.x);
+    const int tx = t % 16;
+    const int ty = t / 16;
+
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < in; k0 += kTileK4) {
+        // Cada trozo tiene 64 × 16 = 1024 floats: 4 por hilo. El elemento e va a la fila e / 16 y
+        // a k = e mod 16, así 16 carriles seguidos leen 16 floats seguidos (64 B) de una fila.
+        for (int l = 0; l < 4; ++l) {
+            const int e = t + kThreads4 * l;
+            const int m = e / kTileK4;
+            const int kk = e % kTileK4;
+            const int k = k0 + kk;
+            const int xr = row0 + m;
+            const int wr = col0 + m;
+            xs[kk][m] = (xr < rows && k < in) ? x[static_cast<std::size_t>(xr) * in + k] : 0.0f;
+            ws[kk][m] = (wr < out && k < in) ? W[static_cast<std::size_t>(wr) * in + k] : 0.0f;
+        }
+        __syncthreads();
+        for (int kk = 0; kk < kTileK4; ++kk) {
+            float a[4], b[4];
+            for (int i = 0; i < 4; ++i) a[i] = xs[kk][ty + 16 * i];
+            for (int j = 0; j < 4; ++j) b[j] = ws[kk][tx + 16 * j];
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+    // Escritura: 16 carriles seguidos escriben 16 salidas seguidas de una fila.
+    for (int i = 0; i < 4; ++i) {
+        const int r = row0 + ty + 16 * i;
+        for (int j = 0; j < 4; ++j) {
+            const int o = col0 + tx + 16 * j;
+            if (r < rows && o < out)
+                y[static_cast<std::size_t>(r) * out + o] = bias != nullptr ? acc[i][j] + bias[o] : acc[i][j];
+        }
+    }
+}
+
 // --- Caché: historia de la convolución y K/V ---------------------------------------------------
 // Historia: un hilo por columna c recorre las filas r = 0 .. past − 1 en orden, como el bucle de
 // la CPU. La fila r se lee de la posición rows + r > r de [history; x], así que un hilo nunca lee
@@ -350,10 +459,37 @@ void linear_warp(const float* x, const float* W, const float* bias, float* y, in
     check_launch("linear_warp");
 }
 
+unsigned int tiles_for(int rows, int out, int tile) {
+    return static_cast<unsigned int>((rows + tile - 1) / tile) * static_cast<unsigned int>((out + tile - 1) / tile);
+}
+
+void linear_tiled(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                  cudaStream_t stream) {
+    require(rows >= 0 && in > 0 && out > 0, "linear_tiled", "dimensiones inválidas");
+    if (rows == 0) return;
+    TINYLLM_LAUNCH(linear_tiled_kernel, dim3(tiles_for(rows, out, kTile)), dim3(kTile * kTile), 0, stream, x, W,
+                   bias, y, rows, in, out);
+    check_launch("linear_tiled");
+}
+
+void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                     cudaStream_t stream) {
+    require(rows >= 0 && in > 0 && out > 0, "linear_tiled4x4", "dimensiones inválidas");
+    if (rows == 0) return;
+    TINYLLM_LAUNCH(linear_tiled4x4_kernel, dim3(tiles_for(rows, out, kTile4)), dim3(kThreads4), 0, stream, x, W,
+                   bias, y, rows, in, out);
+    check_launch("linear_tiled4x4");
+}
+
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream) {
-    // 4.3a: el warp por salida en todas las filas (EXP-018 compara las dos versiones de 1 a 256 filas).
-    linear_warp(x, W, bias, y, rows, in, out, stream);
+    // Pocas filas (el decode): el warp por salida, que lee W a ~240 GB/s (EXP-018). Muchas (el
+    // prefill): los mosaicos, que leen W rows / 64 veces en lugar de rows. El umbral sale del
+    // barrido de filas de bench_engine_gpu (ADR-028).
+    if (rows >= kTiledMinRows)
+        linear_tiled4x4(x, W, bias, y, rows, in, out, stream);
+    else
+        linear_warp(x, W, bias, y, rows, in, out, stream);
 }
 
 void gelu(float* x, std::size_t n, cudaStream_t stream) {

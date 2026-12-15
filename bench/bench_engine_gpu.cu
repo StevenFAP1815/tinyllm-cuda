@@ -333,6 +333,9 @@ int main(int argc, char** argv) {
         }
         bench::CsvWriter csv(a.out + "/engine_gpu.csv");
         bench::write_environment(a.out + "/engine_gpu.env.json");
+        // gpu::linear elige su versión con este dato (ADR-028): se informa para poder revisarlo.
+        std::printf("caché L2: %.1f MB (mosaicos desde %d filas si W no cabe, desde %d si cabe)\n",
+                    gpu::l2_cache_bytes() / 1048576.0, gpu::kTiledMinRowsLargeW, gpu::kTiledMinRowsSmallW);
         if (!a.skip_linear) bench_linear(a, csv);
         for (const ModelRun& m : a.models) {
             const ModelWeights w = ModelWeights::load(m.weights);

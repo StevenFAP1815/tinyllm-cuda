@@ -101,7 +101,9 @@ struct LinearVersion {
     const char* name;
     LinearFn fn;
 };
-const LinearVersion kLinearVersions[] = {{"naive", gpu::linear_naive}, {"warp", gpu::linear_warp}, {"linear", gpu::linear}};
+const LinearVersion kLinearVersions[] = {{"naive", gpu::linear_naive},   {"warp", gpu::linear_warp},
+                                         {"tiled", gpu::linear_tiled},   {"tiled4x4", gpu::linear_tiled4x4},
+                                         {"linear", gpu::linear}};
 
 void check_linear(const LinearVersion& version, int rows, int in, int out, bool with_bias, unsigned seed) {
     const auto x = random_vector(static_cast<std::size_t>(rows) * in, seed);
@@ -367,6 +369,31 @@ TEST_F(OpsGpu, LinearMatchesCpu) {
     check_linear(1, 96, 300, true, 21);  // decode: una fila
     check_linear(3, 33, 17, false, 22);  // sin sesgo (los logits)
     check_linear(2, 5, 9, true, 26);     // in < 32: la mayoría de los carriles del warp no suma nada
+}
+
+// Mosaicos (4.3b): formas que no son múltiplos de ningún mosaico, en las filas, las salidas y k.
+TEST_F(OpsGpu, LinearTilesWithPartialEdges) {
+    check_linear(70, 37, 45, true, 27);   // 70 filas: 2 mosaicos de 64 y 3 de 32; k: 3 trozos de 16, 2 de 32
+    check_linear(65, 80, 130, false, 28); // una fila de más sobre un mosaico de 64; 130 salidas
+    check_linear(gpu::kTiledMinRowsSmallW, 3, 64, true, 29);      // justo en el umbral; in < un trozo de k
+    check_linear(gpu::kTiledMinRowsSmallW - 1, 40, 33, true, 30); // justo debajo: linear usa el warp
+}
+
+// La regla de linear (ADR-028): el umbral de filas depende de si W cabe en la caché L2.
+TEST_F(OpsGpu, LinearChoosesTilesByRowsAndWeightSize) {
+    const std::size_t half_l2_floats = gpu::l2_cache_bytes() / 2 / sizeof(float);
+    const int in = 1024;
+    const int out_fits = static_cast<int>(half_l2_floats / in);  // W = la mitad de la L2: cabe
+    const int out_large = out_fits + 1;                          // una fila de W más: ya no cabe
+    EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW - 1, in, out_fits));
+    EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW, in, out_fits));
+    EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW - 1, in, out_large));
+    EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW, in, out_large));
+    EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));  // el decode nunca usa mosaicos
+    // La proyección de salida de d = 1024 (W de 4 MB, toda la L2 de la T4) no cabe: con 64 filas
+    // usaba el warp y el prefill del 154 M empeoraba de 16,9 a 20,0 ms (EXP-019).
+    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
+    EXPECT_GT(gpu::l2_cache_bytes(), 0u);
 }
 
 // Términos que se cancelan: la mitad de cada producto punto anula a la otra salvo un ruido

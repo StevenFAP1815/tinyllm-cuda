@@ -126,10 +126,26 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Aprendizaje:** las pruebas que tocan el sistema de archivos comparten estado aunque el código no lo parezca; cada una necesita su propio espacio. Correr la suite en paralelo de vez en cuando destapa esos acoplamientos (y además tarda menos).
 
 ## P-013: la suma de los tiempos por kernel de ncu supera el tiempo del bench
-- **Fecha · subetapa:** 14 dic 2026 · 4.3a
-- **Síntoma:** en el notebook 09 (sección 6.2), la suma de las duraciones de los kernels de un paso de decode del modelo entrenado con kernels optimizados es ~1,23 ms, y el bench mide 0,68 ms para el paso entero, kernels y copias incluidos. Una parte no puede durar más que el todo.
-- **Diagnóstico:** el exceso no es parejo: es mayor en los kernels pequeños y en los que leen datos recién escritos por otro kernel (la caché K/V, la salida de la capa anterior). Eso apunta a la caché, no al reloj, porque `--clock-control none` ya dejaba los relojes como en el bench.
-- **Causa:** por defecto ncu vacía las cachés antes de medir cada kernel (`--cache-control all`), para que cada medición empiece igual. En el motor, la mayoría de los kernels lee lo que el anterior acaba de dejar en L2; con la caché vacía, todo viene de la DRAM. Medido así, un kernel tarda lo que tardaría solo, no lo que tarda dentro de la cadena.
-- **Solución:** para los tiempos por kernel, `ncu --cache-control none` (los contadores de la sección 6.1 siguen con la caché vacía, que es lo que se quiere al estudiar un kernel aislado). El notebook 09 ya lo pasa; la próxima corrida (4.3b) da los tiempos corregidos.
-- **Verificación:** el notebook 09 compara ahora, en cada fase, la suma de los kernels con el tiempo del bench y avisa si la supera. Con los datos de esta corrida, la suma supera al bench en las 8 fases comparables: del 102 % (prefill del 154 M, kernels largos) al 242 % (decode naive del entrenado, kernels cortos). En la corrida de la 4.3b, con `--cache-control none`, la suma debe quedar por debajo del 100 % en todas.
-- **Aprendizaje:** una herramienta de perfilado cambia lo que mide. Antes de sumar o comparar sus números, hay que comprobar que la suma cuadra con una medición independiente (aquí, los eventos CUDA del bench). Mientras tanto, de la sección 6.2 valen las proporciones entre kernels de la misma corrida, y con cautela: la caché vacía infla más a los kernels que leen la caché K/V, como la atención.
+- **Fecha · subetapa:** 14 dic 2026 · 4.3a (abierto; sigue en la 4.3b)
+- **Síntoma:** en el notebook 09 (sección 6.2), la suma de las duraciones de los kernels de un paso de decode del modelo entrenado con kernels optimizados es ~1,2 ms, y el bench mide 0,68 ms para el paso entero, kernels y copias incluidos. Una parte no puede durar más que el todo. La comprobación automática del notebook (la suma de cada fase frente al bench) da del 100 % al 242 % según la fase.
+- **Primera hipótesis, refutada: la caché.** Por defecto ncu vacía las cachés antes de medir cada kernel (`--cache-control all`), y en el motor cada kernel lee lo que el anterior dejó en L2. En la 4.3b se repitió con `--cache-control none` y no cambió nada de forma consistente:
+
+  | Fase (naive / optimizado) | Caché vaciada (4.3a) | `--cache-control none` (4.3b) |
+  | --- | --- | --- |
+  | `trained`, prefill | 129 % / 137 % | 100 % / 172 % |
+  | `trained`, decode | 242 % / 182 % | 241 % / 175 % |
+  | 154 M, prefill | 112 % / 102 % | 152 % / 144 % |
+  | 154 M, decode | 232 % / 118 % | 232 % / 128 % |
+
+- **Segunda hipótesis, casi confirmada: el reloj de la GPU.** Con `--clock-control none` ncu deja que la T4 regule su frecuencia, y entre kernel y kernel se detiene a leer contadores: la GPU baja el reloj en esa pausa y el siguiente kernel arranca más lento. En el bench los kernels van seguidos y el reloj se mantiene alto. Encaja con dos cosas medidas: el exceso es mayor en las fases de muchos kernels cortos (el decode) y la misma fase varía entre corridas (el prefill naive del entrenado, 129 % y luego 100 %). El notebook 09 mide ahora el reloj de cada kernel (`gpc__cycles_elapsed.avg.per_second`). Resultado (sello `20261215-011203`): el reloj mediano bajo ncu es de ~800 MHz en el decode (mínimo 610) y de 924–1080 MHz en los prefill del entrenado, contra los 1590 MHz de la T4. Si se escala cada suma de kernels a 1590 MHz (tiempo × reloj medido / 1590):
+
+  | Fase (naive / optimizado) | Suma bruta / bench | Escalada a 1590 MHz |
+  | --- | --- | --- |
+  | `trained`, prefill | 145 % / 167 % | 98 % / 97 % |
+  | `trained`, decode | 191 % / 155 % | 96 % / 78 % |
+  | 154 M, prefill | 121 % / 147 % | **119 %** / 86 % |
+  | 154 M, decode | 183 % / 118 % | 93 % / 60 % |
+
+  7 de 8 fases quedan por debajo del 100 %. La que no, el prefill naive del 154 M, corre a 1557 MHz de mediana: sus kernels son largos y mantienen el reloj alto, pero están limitados por la memoria, que tiene su propio reloj y no se midió. Escalar por el reloj de los SM también exagera la corrección en los kernels que esperan memoria (el 60 % del decode del 154 M, donde la lineal lee W a ~240 GB/s).
+- **Solución (4.4):** los tiempos por kernel no se toman de ncu, que se detiene entre kernels, sino de una línea de tiempo de nsys, que no se detiene; ncu queda para los contadores de un kernel aislado. Se verifica en la 4.4 con la misma comprobación (la suma de kernels por debajo del bench). Mientras tanto, de la sección 6.2 valen las proporciones entre kernels de una misma corrida, y los tiempos del informe salen del bench (ADR-027).
+- **Aprendizaje:** una hipótesis que explica un síntoma no está confirmada hasta que un cambio que la ataca hace desaparecer el síntoma. Aquí el cambio (no vaciar la caché) no lo hizo, y la comprobación automática que se agregó por este mismo problema fue la que lo mostró.

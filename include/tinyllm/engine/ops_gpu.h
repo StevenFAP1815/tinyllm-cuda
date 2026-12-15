@@ -1,5 +1,5 @@
 #pragma once
-// Operaciones del transformer en GPU (4.1, ADR-024; optimizaciones de la 4.3, ADR-026).
+// Operaciones del transformer en GPU (4.1, ADR-024; optimizaciones de la 4.3, ADR-026 y ADR-028).
 //
 // Mismas firmas y mismo significado que tinyllm::engine::cpu (ops.h), con dos diferencias:
 //   - Todos los punteros a datos son de la GPU (DeviceBuffer::get()).
@@ -33,8 +33,9 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
                cudaStream_t stream = nullptr);
 
 // y = x · Wᵀ + bias; bias puede ser nullptr; y no puede solapar a x. Elige la versión según la
-// forma (ADR-026); las dos de abajo son las versiones concretas, con el mismo resultado salvo el
-// orden de las sumas.
+// forma (linear_uses_tiles): el warp por salida con pocas filas y los mosaicos de 64 × 64 con
+// muchas (ADR-026, ADR-028). Las de abajo son las versiones concretas, con el mismo resultado salvo el
+// orden de las sumas y la FMA.
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream = nullptr);
 // Naive (4.1): un hilo por salida; lee W sin coalescencia.
@@ -43,6 +44,21 @@ void linear_naive(const float* x, const float* W, const float* bias, float* y, i
 // Un warp por salida (4.3a): lectura coalescente y suma del warp con shuffles.
 void linear_warp(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
                  cudaStream_t stream = nullptr);
+// Mosaicos de 32 × 32 en memoria compartida, una salida por hilo (4.3b).
+void linear_tiled(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                  cudaStream_t stream = nullptr);
+// Mosaicos de 64 × 64, 4 × 4 salidas por hilo con bloqueo en registros (4.3b).
+void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
+                     cudaStream_t stream = nullptr);
+// ¿linear() usa los mosaicos con esta forma? Desde kTiledMinRowsSmallW filas si W (in · out floats)
+// ocupa como mucho la mitad de la caché L2, y desde kTiledMinRowsLargeW si ocupa más. Umbrales del
+// barrido de EXP-019.
+constexpr int kTiledMinRowsLargeW = 16;
+constexpr int kTiledMinRowsSmallW = 128;
+bool linear_uses_tiles(int rows, int in, int out);
+// Tamaño de la caché L2 de la GPU actual (en la emulación, o si CUDA no lo informa: el de la T4).
+constexpr std::size_t kT4L2CacheBytes = 4u << 20;  // 4 MB
+std::size_t l2_cache_bytes();
 
 // GELU exacta, en el sitio.
 void gelu(float* x, std::size_t n, cudaStream_t stream = nullptr);

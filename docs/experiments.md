@@ -570,3 +570,50 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **Umbral:** el warp por salida gana a la naive con cualquier número de filas, así que `gpu::linear` lo usa siempre. Cuándo pasar a los mosaicos lo decide la 4.3b con el mismo barrido.
   - **Frente a la CPU** (sesiones distintas, solo orientativo): el decode del entrenado pasó de 1,9× a 7,6× la CPU-seq, y el del 154 M de 4,8× a 22×.
 - **Qué probar después:** 4.3b, mosaicos en memoria compartida para el prefill (la lineal es el 66–98 % de sus kernels), y 4.3c, la atención del decode.
+
+## EXP-019: La lineal con mosaicos en memoria compartida
+- **Fecha · subetapa · máquina:** 14 dic 2026 · 4.3b · Colab, Tesla T4, ncu 2025.3.1. Resultados en `MyDrive/tinyllm/results/raw/20261215-002819/`.
+- **Pregunta y lo que esperaba:** ¿cuánto aceleran los mosaicos (ADR-028) el prefill, y desde cuántas filas ganan al warp por salida? Predicciones escritas antes de medir (notebook 09, sección 5):
+  1. qkv de d = 1024 con 256 filas: de 12,0 ms a 3–5 ms con `tiled` y 0,8–1,6 ms con `tiled4x4` (1–2 TFLOP/s);
+  2. DRAM leída en ese caso: de 3,7 GB a 50–100 MB, y las unidades FMA activas más del 30 % del tiempo;
+  3. conflictos de banco cerca de 0, por el relleno;
+  4. los mosaicos ganan al warp desde 8–16 filas;
+  5. prefill del entrenado de 9,82 a 5–7 ms, y del 154 M de 138 a 12–25 ms; el decode, igual.
+- **Qué cambié:** la versión de la lineal (naive, warp, `tiled`, `tiled4x4`) y de 1 a 256 filas; el motor naive frente al optimizado.
+- **Cómo lo medí:** `bench_engine_gpu` (eventos CUDA, mediana de 10 tras 3 de calentamiento) y ncu (ADR-027). Corrección: las 5 versiones de la lineal contra la CPU (65 casos), el motor en los dos modos contra la CPU, PyTorch con las 5 exportaciones y compute-sanitizer.
+- **Resultado:**
+
+  | Lineal, 256 filas | warp | `tiled` | `tiled4x4` | TFLOP/s `tiled4x4` | DRAM warp → `tiled4x4` | FMA activo `tiled` / `tiled4x4` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | qkv 256 → 768 | 0,448 ms | 0,171 | **0,082** | 1,2 | 2,7 → 2,1 MB | 12 % / 32 % |
+  | fc1 256 → 1024 | 0,377 | 0,225 | **0,080** | 1,7 | 3,5 → 2,6 MB | 12 % / 35 % |
+  | fc2 1024 → 256 | 0,221 | 0,199 | **0,121** | 1,1 | 3,4 → 4,1 MB | 11 % / 33 % |
+  | qkv 1024 → 3072 | 11,96 | 2,43 | **0,674** | 2,4 | 3710 → 85 MB | 11 % / 38 % |
+  | fc2 4096 → 1024 | 15,94 | 3,26 | **1,057** | 2,0 | 4980 → 74 MB | 11 % / 36 % |
+
+  | Forma | W | ¿Cabe en L2? | `tiled4x4` gana al warp desde |
+  | --- | --- | --- | --- |
+  | qkv d = 1024 | 12,6 MB | no | 8 filas |
+  | fc2 d = 1024 | 16,8 MB | no | 16 |
+  | fc1 d = 256 | 1,0 MB | sí | 32 |
+  | qkv d = 256 | 0,75 MB | sí | 64 |
+  | fc2 d = 256 | 1,0 MB | sí | 256 |
+
+  | De punta a punta | GPU-naive | GPU-opt (4.3a) | GPU-opt (4.3b) | naive / opt |
+  | --- | --- | --- | --- | --- |
+  | `trained`, prefill de 256 | 43,7 ms | 9,82 ms | **4,15 ms** | 10,5× |
+  | `trained`, decode tras 128 | 2,62 ms/token | 0,676 | 0,676 | 3,9× |
+  | 154 M, prefill de 64 | 332 ms | 138 ms | **16,9 ms** | 19,6× |
+  | 154 M, decode tras 128 | 17,5 ms/token | 3,84 | 3,62 | 4,8× |
+
+  La columna 4.3a es de otra sesión (EXP-018), solo como referencia. Corrección: la lineal usa como mucho el 10,8 % de su cota (el peor es del warp, como en la emulación); el motor contra la CPU, peor 7,2e-7 (prompt largo con mosaicos: 3,6e-7); PyTorch 25/25 (peor 8,1e-6); compute-sanitizer sin errores, y racecheck sin conflictos: las barreras de los mosaicos están bien puestas.
+
+  Tiempo por kernel tras la 4.3b (proporciones; los milisegundos de ncu no son confiables, P-013): en el prefill del entrenado, atención 53 % y lineal 41 %; en el del 154 M de 64 tokens, lineal 89 %; en el del 154 M de 1024 tokens, **atención 67 %** y lineal 31 %; el decode no cambia (atención 56 % en el entrenado).
+- **Conclusión:**
+  - **Predicciones 1, 2, 3 y 5 se cumplen, varias con margen:** `tiled4x4` llega a 2,4 TFLOP/s (29 % del pico), la DRAM baja de 3,7 GB a 85 MB, con d = 1024 las unidades FMA pasan del 3–4 % (warp) al 36–38 %, y no hay conflictos de banco en ninguna versión. `tiled` se queda en 11 % de FMA: hace 2 lecturas de memoria compartida por FMA, y ese es su límite; el bloqueo en registros de `tiled4x4` (8 lecturas por 16 FMA) lo triplica.
+  - **Predicción 4 falla:** el umbral no es un número. Los mosaicos ganan pronto cuando W no cabe en L2 (el warp relee W de la DRAM) y tarde cuando cabe (el warp lee de L2). De ahí la regla de ADR-028: 16 filas si W no cabe en L2, 128 si cabe.
+  - **Por qué los mosaicos pierden con pocas filas:** tardan casi lo mismo con 1 que con 32 filas, porque lanzan un bloque por mosaico de salida: fc2 de d = 256 lanza 4 bloques para 40 SM (ncu: SM activos el 9,9 % del tiempo, ocupación del 25 %), y cada bloque recorre sus 64 trozos de k uno tras otro sin otros warps que oculten la espera. Es la latencia sin ocultar de EXP-016, ahora dentro de los mosaicos. `tiled` gana en fc2 de d = 1024 con 8–32 filas porque lanza el doble de bloques.
+  - **Lo que queda:** en el prefill largo la atención es ya el 67 %, y en el decode, el 56 %: la 4.3c (atención) tiene motivo medido.
+- **Corrida de verificación de la regla (sello `20261215-005532`):** con el límite en la L2 entera, el prefill del 154 M empeoró de 16,9 a 20,0 ms; `linear_warp_kernel` pasó de 0,02 a 3,69 ms en esa fase. La causa: la proyección de salida de d = 1024 tiene W de exactamente 4 MB, la regla la contó como "cabe" y con 64 filas eligió el warp. Se corrigió a "cabe si ocupa como mucho la mitad de la L2" (ADR-028) y se agregó la forma `o d1024` al barrido. El resto de la corrida repite lo medido (prefill del entrenado 4,16 ms, decode 0,675 y 3,61 ms/token).
+- **Corrida final (sello `20261215-011203`, código del PR):** con el límite en la mitad de la L2, el prefill del 154 M vuelve a 16,9 ms (`linear_warp_kernel` 0,02 ms en esa fase); prefill del entrenado 4,16 ms; decode 0,673 y 3,62 ms/token. La forma de 4 MB (`o d1024`) medida aislada: el warp lee W con 96 % de aciertos en L2 (con 256 filas), y `tiled4x4` gana desde 64 filas (2,3 TFLOP/s con 256). Dentro del motor, en cambio, esa W en el warp costó un 18 % del prefill: el bench aislado tiene la L2 para él solo, el motor la comparte. Por eso la regla se queda en la mitad de la L2 (ADR-028).
+- **Qué probar después:** 4.3c, la atención; *split-K* para los mosaicos con pocos bloques (ADR-028, alternativas); la hipótesis del reloj de P-013.

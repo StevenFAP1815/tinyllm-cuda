@@ -1,7 +1,7 @@
-// Mide el motor en GPU: kernels naive (4.1, 4.2) frente a optimizados (4.3) (ADR-009, ADR-026).
+// Mide el motor en GPU: kernels naive (4.1, 4.2) frente a optimizados (4.3) (ADR-009, ADR-026, ADR-028).
 //
 //   bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]
-//                    [--rows 1,2,4,...] [--linear naive,warp] [--kernels naive,optimized]
+//                    [--rows 1,2,4,...] [--linear naive,warp,tiled,tiled4x4] [--kernels naive,optimized]
 //                    [--profile prefill|decode]
 //                    [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]] ...
 //
@@ -75,7 +75,7 @@ struct Args {
     std::string out, profile;
     bool skip_linear = false;
     std::vector<int> rows = {1, 2, 4, 8, 16, 32, 64, 128, 256};
-    std::vector<std::string> linear = {"naive", "warp"};
+    std::vector<std::string> linear = {"naive", "warp", "tiled", "tiled4x4"};
     std::vector<GpuKernels> kernels = {GpuKernels::naive, GpuKernels::optimized};
     bench::MeasureConfig cfg;
     std::vector<ModelRun> models;
@@ -84,7 +84,7 @@ struct Args {
 [[noreturn]] void usage(const std::string& why) {
     std::fprintf(stderr,
                  "error: %s\nuso: bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]\n"
-                 "       [--rows 1,2,4,...] [--linear naive,warp] [--kernels naive,optimized]"
+                 "       [--rows 1,2,4,...] [--linear naive,warp,tiled,tiled4x4] [--kernels naive,optimized]"
                  " [--profile prefill|decode]\n"
                  "       [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]"
                  " [--warmup N] [--runs N]] ...\n",
@@ -124,7 +124,8 @@ Args parse(int argc, char** argv) {
         } else if (k == "--linear") {
             a.linear = split(v);
             for (const auto& p : a.linear)
-                if (p != "naive" && p != "warp") usage("--linear admite naive y warp");
+                if (p != "naive" && p != "warp" && p != "tiled" && p != "tiled4x4")
+                    usage("--linear admite naive, warp, tiled y tiled4x4");
         } else if (k == "--kernels") {
             a.kernels.clear();
             for (const auto& p : split(v)) {
@@ -163,6 +164,23 @@ void report(bench::CsvWriter& csv, const bench::Record& r) {
 
 // ---- 1. La lineal aislada ------------------------------------------------------------------------
 
+// Las versiones de la lineal que mide --linear, con su nombre en el CSV.
+struct LinearVersion {
+    const char* name;
+    const char* impl;
+    void (*fn)(const float*, const float*, const float*, float*, int, int, int, cudaStream_t);
+};
+const LinearVersion kLinearVersions[] = {{"naive", "GPU-naive", gpu::linear_naive},
+                                         {"warp", "GPU-warp", gpu::linear_warp},
+                                         {"tiled", "GPU-tiled", gpu::linear_tiled},
+                                         {"tiled4x4", "GPU-tiled4x4", gpu::linear_tiled4x4}};
+
+const LinearVersion& linear_version(const std::string& name) {
+    for (const LinearVersion& v : kLinearVersions)
+        if (name == v.name) return v;
+    throw std::invalid_argument("versión de la lineal desconocida: " + name);  // --linear ya se validó
+}
+
 void bench_linear(const Args& a, bench::CsvWriter& csv) {
     struct Shape { const char* what; int in, out; };
     const Shape shapes[] = {{"qkv d256", 256, 768},   {"fc1 d256", 256, 1024},   {"fc2 d256", 1024, 256},
@@ -178,19 +196,16 @@ void bench_linear(const Args& a, bench::CsvWriter& csv) {
             dx.upload(x.data(), x.size());
             dW.upload(W.data(), W.size());
             db.upload(b.data(), b.size());
-            for (const std::string& version : a.linear) {
-                const bool naive = version == "naive";
+            for (const std::string& name : a.linear) {
+                const LinearVersion& version = linear_version(name);
                 bench::Record r;
                 r.benchmark = "linear";
-                r.impl = naive ? "GPU-naive" : "GPU-warp";
+                r.impl = version.impl;
                 r.config = std::string(s.what) + ";rows=" + std::to_string(rows) + ";in=" + std::to_string(s.in) +
                            ";out=" + std::to_string(s.out);
                 r.size = rows;
                 r.stats = bench::measure_gpu(
-                    [&] {
-                        if (naive) gpu::linear_naive(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out);
-                        else gpu::linear_warp(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out);
-                    },
+                    [&] { version.fn(dx.get(), dW.get(), db.get(), dy.get(), rows, s.in, s.out, nullptr); },
                     a.cfg);
                 r.gflops = bench::gflop_per_s(2.0 * rows * s.in * s.out, r.stats.median);
                 report(csv, r);

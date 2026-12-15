@@ -375,8 +375,22 @@ TEST_F(OpsGpu, LinearMatchesCpu) {
 TEST_F(OpsGpu, LinearTilesWithPartialEdges) {
     check_linear(70, 37, 45, true, 27);   // 70 filas: 2 mosaicos de 64 y 3 de 32; k: 3 trozos de 16, 2 de 32
     check_linear(65, 80, 130, false, 28); // una fila de más sobre un mosaico de 64; 130 salidas
-    check_linear(gpu::kTiledMinRows, 3, 64, true, 29);  // justo en el umbral; in menor que un trozo de k
-    check_linear(gpu::kTiledMinRows - 1, 40, 33, true, 30);  // justo debajo: linear usa el warp
+    check_linear(gpu::kTiledMinRowsSmallW, 3, 64, true, 29);      // justo en el umbral; in < un trozo de k
+    check_linear(gpu::kTiledMinRowsSmallW - 1, 40, 33, true, 30); // justo debajo: linear usa el warp
+}
+
+// La regla de linear (ADR-028): el umbral de filas depende de si W cabe en la caché L2.
+TEST_F(OpsGpu, LinearChoosesTilesByRowsAndWeightSize) {
+    const std::size_t l2_floats = gpu::l2_cache_bytes() / sizeof(float);
+    const int in = 1024;
+    const int out_fits = static_cast<int>(l2_floats / in);  // W = exactamente la L2: cabe
+    const int out_large = out_fits + 1;                     // una fila de W más: ya no cabe
+    EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW - 1, in, out_fits));
+    EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW, in, out_fits));
+    EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW - 1, in, out_large));
+    EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW, in, out_large));
+    EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));  // el decode nunca usa mosaicos
+    EXPECT_GT(gpu::l2_cache_bytes(), 0u);
 }
 
 // Términos que se cancelan: la mitad de cada producto punto anula a la otra salvo un ruido

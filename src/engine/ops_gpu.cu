@@ -481,12 +481,39 @@ void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y
     check_launch("linear_tiled4x4");
 }
 
+std::size_t l2_cache_bytes() {
+#if TINYLLM_CUDA_EMULATED
+    // La emulación no tiene caché L2 ni la informa: se usa la de la T4, así gpu::linear elige el
+    // mismo camino que en Colab y las pruebas recorren lo mismo en los dos modos.
+    return kT4L2CacheBytes;
+#else
+    static const std::size_t bytes = [] {
+        int device = 0, value = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&value, cudaDevAttrL2CacheSize, device) != cudaSuccess || value <= 0) {
+            cudaGetLastError();  // sin el dato, el de la T4 (la GPU de las mediciones)
+            return kT4L2CacheBytes;
+        }
+        return static_cast<std::size_t>(value);
+    }();
+    return bytes;
+#endif
+}
+
+bool linear_uses_tiles(int rows, int in, int out) {
+    // El warp por salida solo sufre cuando relee W desde la DRAM, y eso pasa cuando W no cabe en
+    // L2 (EXP-017). Si cabe, aguanta muchas más filas antes de que los mosaicos ganen (EXP-019:
+    // 8–16 filas con W de 12–17 MB, 32–256 con W de ~1 MB).
+    const std::size_t w_bytes = static_cast<std::size_t>(in) * static_cast<std::size_t>(out) * sizeof(float);
+    const int min_rows = w_bytes > l2_cache_bytes() ? kTiledMinRowsLargeW : kTiledMinRowsSmallW;
+    return rows >= min_rows;
+}
+
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream) {
     // Pocas filas (el decode): el warp por salida, que lee W a ~240 GB/s (EXP-018). Muchas (el
-    // prefill): los mosaicos, que leen W rows / 64 veces en lugar de rows. El umbral sale del
-    // barrido de filas de bench_engine_gpu (ADR-028).
-    if (rows >= kTiledMinRows)
+    // prefill): los mosaicos, que leen W rows / 64 veces en lugar de rows (ADR-028).
+    if (linear_uses_tiles(rows, in, out))
         linear_tiled4x4(x, W, bias, y, rows, in, out, stream);
     else
         linear_warp(x, W, bias, y, rows, in, out, stream);

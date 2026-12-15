@@ -33,8 +33,8 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
                cudaStream_t stream = nullptr);
 
 // y = x · Wᵀ + bias; bias puede ser nullptr; y no puede solapar a x. Elige la versión según la
-// forma: el warp por salida con menos de kTiledMinRows filas y los mosaicos de 64 × 64 desde ahí
-// (ADR-026, ADR-028). Las de abajo son las versiones concretas, con el mismo resultado salvo el
+// forma (linear_uses_tiles): el warp por salida con pocas filas y los mosaicos de 64 × 64 con
+// muchas (ADR-026, ADR-028). Las de abajo son las versiones concretas, con el mismo resultado salvo el
 // orden de las sumas y la FMA.
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream = nullptr);
@@ -50,8 +50,14 @@ void linear_tiled(const float* x, const float* W, const float* bias, float* y, i
 // Mosaicos de 64 × 64, 4 × 4 salidas por hilo con bloqueo en registros (4.3b).
 void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
                      cudaStream_t stream = nullptr);
-// Desde cuántas filas linear() usa los mosaicos (provisional hasta medir el barrido, ADR-028).
-constexpr int kTiledMinRows = 16;
+// ¿linear() usa los mosaicos con esta forma? Desde kTiledMinRowsLargeW filas si W (in · out floats)
+// no cabe en la caché L2, y desde kTiledMinRowsSmallW si cabe. Umbrales del barrido de EXP-019.
+constexpr int kTiledMinRowsLargeW = 16;
+constexpr int kTiledMinRowsSmallW = 128;
+bool linear_uses_tiles(int rows, int in, int out);
+// Tamaño de la caché L2 de la GPU actual (en la emulación, o si CUDA no lo informa: el de la T4).
+constexpr std::size_t kT4L2CacheBytes = 4u << 20;  // 4 MB
+std::size_t l2_cache_bytes();
 
 // GELU exacta, en el sitio.
 void gelu(float* x, std::size_t n, cudaStream_t stream = nullptr);

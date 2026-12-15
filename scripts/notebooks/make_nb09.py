@@ -450,7 +450,7 @@ def run_ncu(metrics, args, extra=()):
 
 # Una corrida por (forma, filas, versión), en el orden en que bench_engine_gpu las lanza.
 SHAPES = {"qkv d256": (256, 768), "fc1 d256": (256, 1024), "fc2 d256": (1024, 256),
-          "qkv d1024": (1024, 3072), "fc2 d1024": (4096, 1024)}   # (in, out)
+          "qkv d1024": (1024, 3072), "fc2 d1024": (4096, 1024), "o d1024": (1024, 1024)}   # (in, out)
 ROWS, VERSIONS = [1, 256], ["naive", "warp", "tiled", "tiled4x4"]
 raw = run_ncu(METRICS, ["--out", "/tmp/ncu_lin", "--warmup", "0", "--runs", "1", "--rows", "1,256"],
               extra=["--kernel-name", "regex:linear"])

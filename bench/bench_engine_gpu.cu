@@ -184,7 +184,8 @@ const LinearVersion& linear_version(const std::string& name) {
 void bench_linear(const Args& a, bench::CsvWriter& csv) {
     struct Shape { const char* what; int in, out; };
     const Shape shapes[] = {{"qkv d256", 256, 768},   {"fc1 d256", 256, 1024},   {"fc2 d256", 1024, 256},
-                            {"qkv d1024", 1024, 3072}, {"fc2 d1024", 4096, 1024}};
+                            {"qkv d1024", 1024, 3072}, {"fc2 d1024", 4096, 1024},
+                            {"o d1024", 1024, 1024}};  // W de 4 MB: toda la L2 de la T4 (ADR-028)
     std::mt19937 rng(0);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     for (const Shape& s : shapes) {

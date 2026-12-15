@@ -381,15 +381,18 @@ TEST_F(OpsGpu, LinearTilesWithPartialEdges) {
 
 // La regla de linear (ADR-028): el umbral de filas depende de si W cabe en la caché L2.
 TEST_F(OpsGpu, LinearChoosesTilesByRowsAndWeightSize) {
-    const std::size_t l2_floats = gpu::l2_cache_bytes() / sizeof(float);
+    const std::size_t half_l2_floats = gpu::l2_cache_bytes() / 2 / sizeof(float);
     const int in = 1024;
-    const int out_fits = static_cast<int>(l2_floats / in);  // W = exactamente la L2: cabe
-    const int out_large = out_fits + 1;                     // una fila de W más: ya no cabe
+    const int out_fits = static_cast<int>(half_l2_floats / in);  // W = la mitad de la L2: cabe
+    const int out_large = out_fits + 1;                          // una fila de W más: ya no cabe
     EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW - 1, in, out_fits));
     EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW, in, out_fits));
     EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW - 1, in, out_large));
     EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW, in, out_large));
     EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));  // el decode nunca usa mosaicos
+    // La proyección de salida de d = 1024 (W de 4 MB, toda la L2 de la T4) no cabe: con 64 filas
+    // usaba el warp y el prefill del 154 M empeoraba de 16,9 a 20,0 ms (EXP-019).
+    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
     EXPECT_GT(gpu::l2_cache_bytes(), 0u);
 }
 

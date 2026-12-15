@@ -50,8 +50,9 @@ void linear_tiled(const float* x, const float* W, const float* bias, float* y, i
 // Mosaicos de 64 × 64, 4 × 4 salidas por hilo con bloqueo en registros (4.3b).
 void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
                      cudaStream_t stream = nullptr);
-// ¿linear() usa los mosaicos con esta forma? Desde kTiledMinRowsLargeW filas si W (in · out floats)
-// no cabe en la caché L2, y desde kTiledMinRowsSmallW si cabe. Umbrales del barrido de EXP-019.
+// ¿linear() usa los mosaicos con esta forma? Desde kTiledMinRowsSmallW filas si W (in · out floats)
+// ocupa como mucho la mitad de la caché L2, y desde kTiledMinRowsLargeW si ocupa más. Umbrales del
+// barrido de EXP-019.
 constexpr int kTiledMinRowsLargeW = 16;
 constexpr int kTiledMinRowsSmallW = 128;
 bool linear_uses_tiles(int rows, int in, int out);

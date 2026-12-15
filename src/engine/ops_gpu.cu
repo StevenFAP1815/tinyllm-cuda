@@ -503,9 +503,11 @@ std::size_t l2_cache_bytes() {
 bool linear_uses_tiles(int rows, int in, int out) {
     // El warp por salida solo sufre cuando relee W desde la DRAM, y eso pasa cuando W no cabe en
     // L2 (EXP-017). Si cabe, aguanta muchas más filas antes de que los mosaicos ganen (EXP-019:
-    // 8–16 filas con W de 12–17 MB, 32–256 con W de ~1 MB).
+    // 8–16 filas con W de 12–17 MB, 32–256 con W de ~1 MB). "Cabe" es ocupar como mucho la mitad
+    // de la L2: la L2 también guarda x, y y lo que dejaron los otros kernels, y una W del tamaño
+    // exacto de la L2 (la proyección de salida de d = 1024, 4 MB) se comportó como si no cupiera.
     const std::size_t w_bytes = static_cast<std::size_t>(in) * static_cast<std::size_t>(out) * sizeof(float);
-    const int min_rows = w_bytes > l2_cache_bytes() ? kTiledMinRowsLargeW : kTiledMinRowsSmallW;
+    const int min_rows = w_bytes > l2_cache_bytes() / 2 ? kTiledMinRowsLargeW : kTiledMinRowsSmallW;
     return rows >= min_rows;
 }
 

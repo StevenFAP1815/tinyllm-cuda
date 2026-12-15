@@ -214,7 +214,7 @@ GPU y con un `cudaStream_t`. Cómo reparte cada kernel el trabajo
 | `linear_naive` | ⌈filas · out / 256⌉ × 256 | una salida (fila, o): producto punto completo; lee W con paso `in` entre hilos vecinos (no coalescente) | — |
 | `linear_warp` (4.3a) | ⌈filas · out / 8⌉ × 256 | un warp por salida: el carril l suma k = l, l + 32, …; lee W y x coalescente; suma del warp con `__shfl_down_sync` | — |
 | `linear_tiled` (4.3b) | ⌈filas / 32⌉ · ⌈out / 32⌉ × 1024 | un bloque por mosaico de 32 × 32 de la salida; trozos de x y W de 32 × 32 en memoria compartida (filas de 33 por los bancos); una salida por hilo | 2 × 32 × 33 floats (8,4 KB) |
-| `linear_tiled4x4` (4.3b) | ⌈filas / 64⌉ · ⌈out / 64⌉ × 256 | un bloque por mosaico de 64 × 64; trozos de k de 16 guardados traspuestos; 4 × 4 salidas por hilo con x y W en registros. `gpu::linear` la usa desde `kTiledMinRows` filas | 2 × 16 × 65 floats (8,3 KB) |
+| `linear_tiled4x4` (4.3b) | ⌈filas / 64⌉ · ⌈out / 64⌉ × 256 | un bloque por mosaico de 64 × 64; trozos de k de 16 guardados traspuestos; 4 × 4 salidas por hilo con x y W en registros. `gpu::linear` la usa desde 16 filas si W no cabe en L2 y desde 128 si cabe (`linear_uses_tiles`) | 2 × 16 × 65 floats (8,3 KB) |
 | `attention` | consultas · cabezas × 128 | claves j = tid, tid + 128, … (puntuaciones), y columnas e = tid (salida) | claves visibles + 128 floats |
 
 ```mermaid

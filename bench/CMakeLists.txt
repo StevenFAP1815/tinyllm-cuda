@@ -19,3 +19,9 @@ add_executable(bench_engine_gpu)
 tinyllm_target_cuda_sources(bench_engine_gpu bench_engine_gpu.cu)
 target_link_libraries(bench_engine_gpu PRIVATE tinyllm_bench tinyllm_engine)
 tinyllm_configure_target(bench_engine_gpu)
+
+# Muestreo (etapa 5, escenario S5): CPU frente a GPU, con y sin copias.
+add_executable(bench_sampling)
+tinyllm_target_cuda_sources(bench_sampling bench_sampling.cu)
+target_link_libraries(bench_sampling PRIVATE tinyllm_bench tinyllm_sampling)
+tinyllm_configure_target(bench_sampling)

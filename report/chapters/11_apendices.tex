@@ -1,7 +1,7 @@
-\chapter{Apéndices}
+\section{Apéndices}
 \label{cap:apendices}
 
-\section{Comandos}
+\subsection{Comandos}
 \label{ap:comandos}
 
 \paragraph{Compilar y probar.}
@@ -43,13 +43,13 @@ ancho de banda), \tl{01\_corpus}, \tl{02\_bpe\_cpu}, \tl{03\_tokenizer}, \tl{04\
 \tl{10\_sampling}, \tl{11\_server} y \tl{12\_benchmarks} (todas las mediciones de este informe en una
 sola sesión).
 
-\section{Datos crudos}
+\subsection{Datos crudos}
 \label{ap:datos}
 
 Los resultados están en Google Drive, en \tl{MyDrive/tinyllm/}, organizados así:
 
 \begin{table}[htbp]\centering\small
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{6.4cm}>{\raggedright\arraybackslash}X}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{7.6cm}>{\raggedright\arraybackslash}X}
 \toprule
 \textbf{Carpeta} & \textbf{Contenido} \\
 \midrule
@@ -64,13 +64,4 @@ Los resultados están en Google Drive, en \tl{MyDrive/tinyllm/}, organizados as�
 \end{tabularx}
 \end{table}
 
-Cada entrada del registro de experimentos (capítulo~\ref{cap:registro}) indica el sello de su
-sesión. Los pesos entrenados y el tokenizer se reproducen con los notebooks \tl{01} a \tl{07}.
-
-\section{Registro de decisiones}
-\label{ap:decisiones}
-
-El registro completo de decisiones de diseño (\tl{docs/design-decisions.md}). Un ADR no se borra:
-cuando una decisión cambia, se marca como reemplazada y se escribe uno nuevo.
-
-\input{generated/decisions}
+Cada entrada de \tl{docs/experiments.md} indica el sello de su sesión. Los pesos entrenados y el tokenizer se reproducen con los notebooks \tl{01} a \tl{07}.

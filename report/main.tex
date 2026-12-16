@@ -1,8 +1,6 @@
 % TinyLLM CUDA: informe técnico.
 % Compilar desde report/:  pdflatex main && pdflatex main   (dos pasadas para el índice)
-% Los capítulos 8, 10 y el apéndice C se generan desde docs/*.md con:
-%   python tools/md2tex.py
-\documentclass[11pt,a4paper,oneside]{report}
+\documentclass[12pt,a4paper]{article}
 
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
@@ -25,15 +23,16 @@
   \newcommand{\toprule}{\hline\hline}\newcommand{\midrule}{\hline}\newcommand{\bottomrule}{\hline\hline}}
 \IfFileExists{microtype.sty}{\usepackage{microtype}}{}
 \IfFileExists{caption.sty}{\usepackage[font=small,labelfont=bf]{caption}}{}
-\IfFileExists{float.sty}{\usepackage{float}}{}
 % hyperref solo si están también sus dependencias (algunas instalaciones mínimas no las traen).
 \IfFileExists{kvsetkeys.sty}{\IfFileExists{pdfescape.sty}{\IfFileExists{hycolor.sty}{\usepackage[hidelinks]{hyperref}}{}}{}}{}
 
-\setlength{\parskip}{0.45em}
+\setlength{\parskip}{0.4em}
 \setlength{\parindent}{0pt}
-\renewcommand{\arraystretch}{1.15}
+\renewcommand{\arraystretch}{1.12}
 \sloppy
 
+% Color institucional de la portada y de los títulos.
+\definecolor{azul}{HTML}{1F4E79}
 % Paleta de las gráficas (Okabe–Ito, validada para daltonismo; cada serie lleva además su marcador).
 \definecolor{cA}{HTML}{0072B2}
 \definecolor{cB}{HTML}{E69F00}
@@ -42,6 +41,12 @@
 \definecolor{cE}{HTML}{D55E00}
 \definecolor{tinta}{HTML}{333333}
 \definecolor{fondo}{HTML}{F4F6F8}
+
+% Títulos de sección en el azul de la portada.
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-2.6ex \@plus -1ex \@minus -.2ex}{1.3ex \@plus.2ex}{\normalfont\Large\bfseries\color{azul}}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-2.2ex\@plus -1ex \@minus -.2ex}{0.8ex \@plus .2ex}{\normalfont\large\bfseries\color{azul}}}
+\makeatother
 
 \pgfplotsset{
   informe/.style={
@@ -58,10 +63,9 @@
   sE/.style={color=cE, mark=pentagon*},
 }
 
-% Recuadro para una idea clave.
 \newtcolorbox{clave}{colback=fondo, colframe=cA, boxrule=0.6pt, left=6pt, right=6pt, top=4pt, bottom=4pt, arc=2pt}
 
-% Figura producida por el notebook de mediciones: se incluye si está en figures/, si no, un aviso.
+% Figura producida por un notebook: se incluye si está en figures/, si no, un aviso.
 \newcommand{\figuranotebook}[3]{%
   \begin{figure}[htbp]\centering
   \IfFileExists{figures/#1}{\includegraphics[width=#2\linewidth]{figures/#1}}{%
@@ -73,16 +77,35 @@
 \newcommand{\tl}{\texttt}
 \newcommand{\x}{\ensuremath{\times}}
 
-\title{\Huge\bfseries TinyLLM CUDA\\[0.4em]
-  \Large Del texto del usuario a la respuesta generada,\\ en C++ y CUDA, sin bibliotecas de terceros}
-\author{Steven (StevenFAP1815)\\[0.3em]
-  \normalsize Ingeniería en Inteligencia Artificial · Curso LIA-221, proyecto final\\
-  \normalsize Repositorio: \texttt{github.com/StevenFAP1815/tinyllm-cuda}}
-\date{19 de diciembre de 2026}
-
 \begin{document}
-\maketitle
+
+\begin{titlepage}
+\centering
+\vspace*{1.2cm}
+\includegraphics[width=0.52\linewidth]{figures/ucb_logo.png}\par
+\vspace{1.0cm}
+{\large\bfseries\color{azul} Universidad Católica Boliviana «San Pablo»\par}
+\vspace{0.25cm}
+Departamento de Ciencias Informáticas y Robótica\par
+\vspace{0.15cm}
+Ingeniería en Inteligencia Artificial\par
+\vspace{1.1cm}
+{\Large\bfseries\color{azul} Un modelo de lenguaje pequeño que responde en milisegundos, construido desde cero en C++ y CUDA\par}
+\vspace{1.1cm}
+Asignatura: Computación Concurrente, Paralela y Distribuida (LIA-221)\par
+\vspace{0.15cm}
+Docente: José Jesús Cabrera Pantoja\par
+\vspace{0.15cm}
+Estudiante: Steven Cuellar Justiniano\par
+\vspace{1.1cm}
+Santa Cruz, Bolivia\par
+\vspace{0.15cm}
+19 de diciembre de 2026\par
+\vfill
+\end{titlepage}
+
 \tableofcontents
+\newpage
 
 \input{chapters/01_resumen}
 \input{chapters/02_diseno}
@@ -93,18 +116,6 @@
 \input{chapters/07_experimentos}
 \input{chapters/08_problemas}
 \input{chapters/09_limitaciones}
-
-\chapter{Registro de experimentos}
-\label{cap:registro}
-Este capítulo reproduce, sin editar, el registro que se llevó durante todo el proyecto
-(\tl{docs/experiments.md}): cada experimento en el orden en que se ejecutó, incluidos los que
-fallaron o no cambiaron nada. Cada entrada sigue la misma estructura: la pregunta y la predicción
-escrita antes de medir, qué se cambió manteniendo lo demás fijo, cómo se midió (máquina,
-tamaños y número de corridas), el resultado y la conclusión, con lo que se probó después.
-Los datos crudos de cada uno están en la carpeta con su sello de sesión (apéndice~\ref{ap:datos}).
-
-\input{generated/experiments}
-
 \input{chapters/11_apendices}
 
 \end{document}

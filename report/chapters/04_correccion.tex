@@ -1,11 +1,11 @@
-\chapter{Corrección}
+\section{Corrección}
 \label{cap:correccion}
 
 Ninguna medición de tiempo se tomó sin antes comprobar, en la misma corrida, que el resultado es
 correcto. La corrección se comprueba en tres niveles: el motor completo frente a PyTorch, cada
 kernel de GPU frente a su gemelo de CPU, y las propiedades de concurrencia con herramientas.
 
-\section{El motor frente a PyTorch}
+\subsection{El motor frente a PyTorch}
 
 \paragraph{Tolerancia declarada.} Error absoluto máximo de los logits $\le 10^{-3}$, y los mismos
 50 tokens greedy; si el greedy difiriera, la primera diferencia debe caer en un casi empate (margen
@@ -36,7 +36,7 @@ El peor error queda unas 100 veces por debajo de la tolerancia en todas las vers
 motor de GPU contra el de CPU, con prefill y decode hasta llenar el contexto, da como mucho
 $7{,}2\cdot10^{-7}$.
 
-\section{Cada kernel frente a su gemelo de CPU}
+\subsection{Cada kernel frente a su gemelo de CPU}
 
 Una tolerancia fija no sirve para todos los kernels: una lineal con $K = 4096$ suma 4096 términos
 y una suma de esa longitud acumula más redondeo que una GELU. Por eso cada comparación usa una cota
@@ -51,7 +51,7 @@ con signo al azar crecen como un paseo aleatorio. En la T4, el peor caso usa el 
 (la convolución), la lineal el 3,8--10,8~\% según la versión, y la atención split-K el 1,05~\%;
 \tl{embed} y \tl{add} son idénticos bit a bit.
 
-\section{Pruebas y herramientas}
+\subsection{Pruebas y herramientas}
 
 \begin{itemize}
 \item \textbf{213 pruebas en CTest} (GoogleTest y Python), que pasan en la laptop con la GPU

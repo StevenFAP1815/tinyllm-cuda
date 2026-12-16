@@ -1,29 +1,40 @@
-\chapter{Lo que salió mal y lo que salió bien}
+\section{Lo que salió mal y lo que salió bien}
 \label{cap:problemas}
 
-\section{Problemas}
+\subsection{Problemas}
 
 Cada problema se registró cuando ocurrió, con el síntoma, cómo se acotó, la causa, la solución y
-cómo se comprobó. La tabla resume los 14; el registro completo sigue a continuación.
+cómo se comprobó. La tabla~\ref{tab:problemas} resume los 14; el registro completo, con el diagnóstico paso a paso, está en el repositorio, en \tl{docs/journal.md}.
 
-\begin{table}[htbp]\centering\footnotesize
-\caption{Resumen de los problemas encontrados.}
-\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+{\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{>{\raggedright\arraybackslash}p{1.0cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.9cm}>{\raggedright\arraybackslash}p{6.2cm}}
+\caption{Los 14 problemas: síntoma, causa, y cómo se encontró y resolvió.}\label{tab:problemas}\\
 \toprule
-\textbf{Id} & \textbf{Síntoma} & \textbf{Causa} & \textbf{Cómo se encontró} \\
+\textbf{Id} & \textbf{Síntoma} & \textbf{Causa} & \textbf{Cómo se encontró y se resolvió} \\
 \midrule
-P-002 & carrera en \tl{atomicAdd(float)} emulado & lectura no atómica antes del bucle CAS & ThreadSanitizer \\
-P-005 & otro código de error en la T4 & el runtime informa \emph{invalid value} & correr las pruebas en los dos modos \\
-P-006 & chequeo del índice con 0 caracteres & suposición no verificada con el texto real & el chequeo ahora muestra qué miró \\
-P-007 & BPE multihilo sin aceleración & \emph{false sharing} en cabeceras de \tl{std::vector} & tiempo por fase \\
-P-009 & no compila en Windows & macro \tl{\_\_noinline\_\_}; falta \tl{aligned\_alloc} & segunda plataforma \\
-P-011 & ThreadSanitizer no arranca en Colab & aleatorización de direcciones del kernel & reproducir en WSL \\
-P-012 & \tl{ctest -j} falla & pruebas comparten una carpeta temporal & falla solo en paralelo \\
-P-013 & suma de kernels > bench & la GPU no había subido el reloj & 3 hipótesis, 2 refutadas \\
-P-014 & métricas sin contar una respuesta & métricas escritas después de \tl{set\_value} & prueba que falló 1 de 20 \\
+\endfirsthead
+\toprule
+\textbf{Id} & \textbf{Síntoma} & \textbf{Causa} & \textbf{Cómo se encontró y se resolvió} \\
+\midrule
+\endhead
+P-001 & GoogleTest no se descargaba & el proxy rechazaba el \tl{.tar.gz} & log de CMake; se descarga por \tl{git} con la versión fijada \\
+P-002 & carrera de datos en \tl{atomicAdd(float)} emulado & lectura no atómica antes del bucle CAS & ThreadSanitizer; lectura con \tl{\_\_atomic\_load} \\
+P-003 & pruebas CUDA abortaban sin GPU & suponían que siempre hay GPU & se omiten (\tl{GTEST\_SKIP}) si no hay dispositivo \\
+P-004 & \tl{float4} no existía en la emulación & faltaban los tipos vectoriales & se definieron con la alineación de CUDA \\
+P-005 & otro código de error en la T4 & el runtime informa \emph{invalid value} & correr cada prueba en los dos modos; la emulación se calibró con la T4 \\
+P-006 & el chequeo del índice medía 0 caracteres & suposición no verificada con el texto real & el chequeo ahora muestra qué región miró \\
+P-007 & BPE multihilo sin aceleración & \emph{false sharing} en las cabeceras de \tl{std::vector} & tiempo por fase; cada hilo llena un vector local \\
+P-008 & un notebook fallaba sin mensaje & la rama de \tl{main} no tenía la opción; stderr oculto & la celda muestra stderr cuando falla \\
+P-009 & no compilaba en Windows & macro \tl{\_\_noinline\_\_}; falta \tl{aligned\_alloc} & segunda plataforma; \tl{operator new} alineado de C++17 \\
+P-010 & una prueba fallaba solo en Windows & borraba un archivo todavía abierto & cerrar el archivo antes de borrar \\
+P-011 & ThreadSanitizer no arrancaba en Colab & aleatorización de direcciones del kernel & reproducido en WSL; reintento del arranque \\
+P-012 & \tl{ctest -j} fallaba & pruebas compartían una carpeta temporal & falla solo en paralelo; una carpeta por prueba \\
+P-013 & suma de kernels > tiempo del bench & la GPU no había subido el reloj & 3 hipótesis, 2 refutadas; 0,5~s de calentamiento \\
+P-014 & métricas sin contar una respuesta & métricas escritas después de \tl{set\_value} & prueba que falló 1 de 20; métricas antes de la promesa \\
 \bottomrule
-\end{tabularx}
-\end{table}
+\end{longtable}
+}
 
 Dos de ellos resumen lo aprendido. \textbf{P-013} tomó cuatro subetapas: la primera hipótesis (la
 caché vaciada por ncu) se atacó y no cambió nada; la segunda (el reloj bajo en las pausas de ncu)
@@ -34,13 +45,11 @@ error de concurrencia que ThreadSanitizer no puede ver, porque no hay carrera de
 operaciones sincronizadas en el orden equivocado. Se encontró porque una prueba que fallaba 1 de
 cada 20 veces se trató como un error y no como ruido.
 
-\input{generated/journal}
 
-\section{Decisiones}
+\subsection{Decisiones}
 
 Cada decisión de diseño importante se registró como un ADR con su contexto, la decisión, las
-alternativas consideradas y sus consecuencias. El registro completo está en el
-apéndice~\ref{ap:decisiones}; estas son las que más pesaron:
+alternativas consideradas y sus consecuencias. Las 33 decisiones están en el repositorio (\tl{docs/design-decisions.md}); estas son las que más pesaron:
 
 \begin{itemize}
 \item \textbf{Reglas del BPE comunes a CPU y GPU} (ADR-013): desempate y fusión definidos de forma
@@ -61,15 +70,15 @@ apéndice~\ref{ap:decisiones}; estas son las que más pesaron:
   GPU en la misma sesión (ADR-016).
 \end{itemize}
 
-\section{Lo que salió bien}
+\subsection{Lo que salió bien}
 
 \begin{itemize}
 \item \textbf{El gemelo de CPU para cada kernel y la emulación sin GPU.} Casi todos los errores de
   los kernels se encontraron en la laptop, sin gastar sesiones de Colab; en la T4 solo quedó medir.
 \item \textbf{Predecir antes de medir.} Los fallos de predicción orientaron la optimización
-  (capítulo~\ref{cap:experimentos}).
+  (sección~\ref{cap:experimentos}).
 \item \textbf{Un paso de optimización a la vez, con la línea base en la misma sesión.} Cada número
-  del capítulo~\ref{cap:partes} tiene un antes y un después comparables.
+  de la sección~\ref{cap:partes} tiene un antes y un después comparables.
 \item \textbf{Pruebas de mutación}: comprobaron que las pruebas detectan errores, no solo que pasan.
 \item \textbf{Registrar todo al momento} (experimentos, problemas, decisiones): este informe se
   armó desde esos registros.

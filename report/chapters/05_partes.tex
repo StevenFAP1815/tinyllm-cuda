@@ -1,11 +1,11 @@
-\chapter{Las cuatro partes}
+\section{Las cuatro partes}
 \label{cap:partes}
 
 Cada parte del sistema resultó ser un patrón conocido de programación paralela con otro nombre.
-Para cada una, este capítulo dice qué patrón se reconoció, cómo se implementó, qué cambió cada paso
+Para cada una, esta sección dice qué patrón se reconoció, cómo se implementó, qué cambió cada paso
 de optimización en las mediciones y por qué, y cómo queda frente a la CPU y a PyTorch.
 
-\section{A. Tokenizer BPE}
+\subsection{A. Tokenizer BPE}
 
 \paragraph{Patrones reconocidos.} Entrenar BPE repite miles de veces la misma pregunta sobre todo
 el corpus: ¿qué par adyacente es el más frecuente? Contar los pares es un \textbf{histograma}
@@ -57,7 +57,22 @@ Encode todo el corpus & 720 & 468 & 65,6 & 11,0\x & \\
 \end{tabular}
 \end{table}
 
-\section{B. Motor de inferencia}
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}
+\begin{axis}[informe, xmode=log, ymode=log, height=5.6cm, width=0.75\linewidth,
+  xlabel={Tamaño del texto (KB)}, ylabel={Encode (ms)}, legend pos=north west,
+  xtick={16,128,1024,1900}, xticklabels={16,128,1024,1900}]
+\addplot[sA] coordinates {(16,2.8) (128,28.1) (1024,344) (1900,720)}; \addlegendentry{CPU-seq}
+\addplot[sB] coordinates {(16,1.8) (128,18.9) (1024,213) (1900,468)}; \addlegendentry{CPU-mt (2 hilos)}
+\addplot[sC] coordinates {(16,12.9) (128,17.3) (1024,39.4) (1900,65.6)}; \addlegendentry{GPU}
+\end{axis}
+\end{tikzpicture}
+\caption{Encode según el tamaño del texto. La GPU tiene un costo fijo de $\sim$12~ms (una
+iteración por fusión) y cruza a la CPU entre 16 y 128~KB.}
+\label{fig:encode}
+\end{figure}
+
+\subsection{B. Motor de inferencia}
 
 \paragraph{Patrones reconocidos.} Casi todo el tiempo de un transformer va en productos de matrices.
 En el \textbf{prefill} son matriz $\times$ matriz: N filas comparten los mismos pesos, que pueden
@@ -79,6 +94,24 @@ En Colab, con un núcleo físico, el segundo hilo da 0,7--1,3\x; en la laptop (4
 llega a 2,9--4,1\x{} con 4 hilos, una vez que el modo de energía de Windows deja de estacionar
 núcleos (EXP-014, EXP-015). El decode del modelo entrenado con 2 hilos es más lento (0,81\x): 31
 repartos por token sobre muy poco trabajo, cada uno con el costo de despertar un hilo.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}
+\begin{axis}[informe, height=5.8cm, width=0.8\linewidth, xmode=log, log basis x=2,
+  xtick={1,2,4,8}, xticklabels={1,2,4,8}, xlabel={Hilos}, ylabel={Aceleración sobre CPU-seq},
+  legend pos=north west, ymin=0.8, ymax=4.6]
+\addplot[sA] coordinates {(1,1) (2,2.14) (4,4.07) (8,4.32)}; \addlegendentry{lineal qkv $d{=}256$, 256 filas}
+\addplot[sB] coordinates {(1,1) (2,1.96) (4,2.89) (8,3.91)}; \addlegendentry{lineal qkv $d{=}1024$, 256 filas}
+\addplot[sC] coordinates {(1,1) (2,1.89) (4,2.55) (8,2.17)}; \addlegendentry{decode 154~M}
+\addplot[sD] coordinates {(1,1) (2,1.10) (4,1.41) (8,1.41)}; \addlegendentry{decode entrenado}
+\end{axis}
+\end{tikzpicture}
+\caption{Barrido de CPU-mt en la laptop (Intel i5-1135G7, 4 núcleos y 8 hilos; EXP-015). La lineal
+escala hasta 4 núcleos; el decode del 154~M se detiene en 4 hilos (lee 617~MB por token a
+$\sim$18~GB/s, el bus de la laptop) y el del entrenado casi no escala (poco trabajo por reparto).
+En Colab, con un núcleo físico, el segundo hilo da 0,7--1,3\x.}
+\label{fig:cpumt}
+\end{figure}
 
 \paragraph{GPU, un paso a la vez.} El motor de GPU tiene la misma interfaz que el de CPU (ADR-025).
 Cada paso de optimización se midió contra el anterior en la misma sesión, con la versión naive
@@ -146,7 +179,7 @@ coalescencia); los mosaicos, el prefill (reutilización); split-K, el decode con
 \label{fig:pasos}
 \end{figure}
 
-\section{C. Muestreo}
+\subsection{C. Muestreo}
 
 \paragraph{Patrones reconocidos.} Top-k y top-p solo necesitan los logits más grandes y su
 probabilidad acumulada: un \textbf{máximo} (reducción), un \textbf{orden} y un \textbf{scan}. Con un
@@ -167,7 +200,7 @@ con barrera, y con un solo bloque nada oculta esas esperas; con 64 filas (64 blo
 \tl{multinomial} por separado, y con 1024 elementos casi todo su tiempo son lanzamientos y esperas.
 En el motor, el muestreo se hace donde ya están los logits: por el bus baja un entero por fila.
 
-\section{D. Servidor concurrente}
+\subsection{D. Servidor concurrente}
 
 \paragraph{Patrones reconocidos.} Muchos hilos envían trabajo y esperan respuesta y un hilo es
 dueño de la GPU: es el \textbf{productor--consumidor} con una cola protegida por un mutex y una

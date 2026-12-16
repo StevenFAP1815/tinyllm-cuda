@@ -1,7 +1,7 @@
-\chapter{Diseño}
+\section{Diseño}
 \label{cap:diseno}
 
-\section{Arquitectura y flujo de una petición}
+\subsection{Arquitectura y flujo de una petición}
 
 Una petición recorre cuatro componentes, cada uno en su biblioteca estática: el tokenizer
 (\tl{tinyllm\_tokenizer}), el motor (\tl{tinyllm\_engine}), el muestreo (\tl{tinyllm\_sampling})
@@ -53,7 +53,7 @@ contexto 256: 5\,077\,504 parámetros. Las configuraciones de escala (pesos alea
 fija) son $512\times6$ con contexto 512 (con y sin ventana de 128), $768\times12$ con contexto 1024
 y $1024\times12$ con contexto 2048 (154\,388\,480 parámetros).
 
-\section{Módulos y modos de compilación}
+\subsection{Módulos y modos de compilación}
 
 \begin{itemize}
 \item \tl{include/tinyllm/\{common,bench,tokenizer,engine,sampling,serving\}}: interfaces;
@@ -72,7 +72,7 @@ y $1024\times12$ con contexto 2048 (154\,388\,480 parámetros).
   de una barrera \tl{\_\_syncthreads}: en la emulación, un hilo que sale bloquea al bloque entero.
 \end{itemize}
 
-\section{Disposición de los datos}
+\subsection{Disposición de los datos}
 
 \paragraph{Pesos.} Un único búfer de \tl{float32} alineado a 64 bytes, con los tensores en el
 orden del archivo \tl{weights.bin} (cabecera \tl{TLLM}, versión y 7 enteros de configuración;
@@ -95,7 +95,7 @@ reciben en la GPU una tabla de punteros a la caché de cada fila y su posición.
 del modelo entrenado ocupa 193~MB; la del 154~M, 6,1~GB con lote 32, y por eso su barrido termina
 en ese lote: con 64 lugares la caché ocuparía 12,3~GB de los 15~GB de la T4.
 
-\section{Modelo de hilos}
+\subsection{Modelo de hilos}
 
 \begin{itemize}
 \item \textbf{Un solo hilo planificador es dueño del motor y de la GPU} (ADR-032). Los clientes
@@ -114,7 +114,7 @@ en ese lote: con 64 lugares la caché ocuparía 12,3~GB de los 15~GB de la T4.
   del motor termina las peticiones del lote, no el proceso; \tl{shutdown} deja terminar lo pendiente.
 \end{itemize}
 
-\section{Herramientas}
+\subsection{Herramientas}
 
 CMake 3 con Ninja; g++ 11--16 y nvcc (CUDA 13.0); GoogleTest 1.15.2 descargado por \tl{git} con la
 versión fijada; Nsight Systems (\tl{nsys}) con rangos NVTX \tl{tokenize}, \tl{prefill}, \tl{decode},

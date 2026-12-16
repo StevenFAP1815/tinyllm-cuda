@@ -1,65 +1,54 @@
-\chapter{Experimentos}
+\section{Experimentos}
 \label{cap:experimentos}
 
-El proyecto avanzó con un experimento por pregunta, con la predicción escrita antes de medir. El
-registro completo (23 experimentos, en orden) está en el capítulo~\ref{cap:registro}; aquí se
-discuten los que más enseñaron y cómo cada uno llevó al siguiente.
+El proyecto avanzó con un experimento por pregunta, con la predicción escrita antes de medir. Se
+hicieron 23; la tabla~\ref{tab:experimentos} los resume todos en el orden en que se ejecutaron, y
+a continuación se presentan los cinco que más cambiaron el rumbo del proyecto. El registro
+completo de cada uno (pregunta, predicción, método, resultado y conclusión) está en el repositorio,
+en \tl{docs/experiments.md}.
 
-\section{Las preguntas de cada etapa}
-
-\paragraph{Fundaciones (EXP-001).} ¿Cuánto ancho de banda hay de verdad? La copia en la T4 alcanzó
-230~GB/s (72~\% del pico), PCIe con memoria fijada 12--13~GB/s y la CPU de Colab 10--11~GB/s. Estos
-tres números sirvieron después para todas las estimaciones: un decode limitado por memoria debía
-ganar por un factor del orden de 20 en la GPU, y las copias de los logits debían usar memoria
-fijada o evitarse.
-
-\paragraph{Tokenizer (EXP-003 a EXP-006).} La predicción de que los acentos serían las primeras
-fusiones falló, y el porqué (manda la frecuencia del par) fijó cómo leer el vocabulario. El BPE
-multihilo no aceleró en Colab: llevó a descubrir que las 2 vCPU son un solo núcleo físico, y desde
-entonces toda comparación de CPU se hizo dentro de una misma sesión y con la topología registrada
-(ADR-016). En la GPU, el costo por fusión resultó constante: lo que domina es el trabajo fijo de
-cada iteración, no el texto.
-
-\paragraph{Entrenamiento (EXP-007 y EXP-008).} El sobreajuste se predijo antes de entrenar
-contando las épocas (39) y los tokens por parámetro (0,12). Se cumplió, y el barrido de la duración
-del calendario eligió 1000 pasos. La predicción sobre el orden de las otras duraciones falló: un
-calendario demasiado corto deja el modelo subentrenado, no afinado.
-
-\paragraph{Motor en CPU (EXP-011 a EXP-015).} El primer motor reprodujo a PyTorch con un error de
-$10^{-5}$, pero el prefill costaba por token lo mismo que el decode: la lineal releía W para cada
-fila. El bloque de $4\times4$ en registros dio 2,6--4,4\x{} y separó por fin las dos fases. En la
-laptop, 8 hilos rendían el doble que 4 con 4 núcleos: la hipótesis del estacionamiento de núcleos
-de Windows se confirmó cambiando solo el modo de energía (EXP-015).
-
-\paragraph{Motor en GPU (EXP-016 a EXP-020).} Este fue el tramo que más enseñó, porque dos
-predicciones fallaron y cada fallo apuntó a la siguiente optimización:
-\begin{itemize}
-\item EXP-016: el decode naive no estaba limitado por lanzar kernels, como se suponía, sino por la
-  latencia sin ocultar de la lineal ($\sim$190~ns por elemento de entrada, independiente de la
-  salida). \textrightarrow{} un warp por salida.
-\item EXP-017: ncu confirmó la coalescencia con números exactos (16,5 frente a 4 sectores por
-  pedido) y mostró algo no previsto: con muchas filas, el warp releía W de la DRAM 295 veces.
-  También mostró que una métrica elegida para comprobar la hipótesis medía otra cosa.
-  \textrightarrow{} mosaicos.
-\item EXP-019: los mosaicos bajaron la DRAM de 3,7~GB a 85~MB, pero el umbral fijo de filas falló:
-  depende de si W cabe en la L2. \textrightarrow{} regla de la L2, y una segunda corrida que mostró
-  que el límite debía ser la mitad de la L2.
-\item EXP-020: tras la lineal, la atención era el 56~\% del decode. Split-K la bajó 9,7\x{} con
-  contexto largo.
-\end{itemize}
-
-\paragraph{Muestreo, servidor y mediciones finales (EXP-021 a EXP-023).} El muestreo en GPU costó
-más de lo previsto con una fila (el orden bitónico son 55 barreras) y las copias más de lo
-previsto: de ahí la decisión de muestrear donde están los logits. El servidor reveló un problema
-que el motor aislado no mostraba: con lote 4 del 154~M, el paso costaba 3\x{} el de lote 1, por el
-orden de los warps (EXP-022). La sesión final midió todo junto y dejó dos sorpresas favorables (el
-encode en GPU y GELU ganan desde mucho antes de lo previsto) y una limitación clara (la atención del
-prefill).
-
-\section{Predicciones: aciertos y fallos}
+{\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{>{\raggedright\arraybackslash}p{1.1cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{4.2cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\caption{Todos los experimentos: qué se hizo, por qué y qué respondió.}\label{tab:experimentos}\\
+\toprule
+\textbf{Exp.} & \textbf{Qué se hizo} & \textbf{Justificación} & \textbf{Qué respondió} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Exp.} & \textbf{Qué se hizo} & \textbf{Justificación} & \textbf{Qué respondió} \\
+\midrule
+\endhead
+001 & Ancho de banda de la GPU, de PCIe y de la CPU & base de todas las estimaciones & GPU 230~GB/s, PCIe fijada 12--13, CPU 10--11 \\
+002 & Caracterizar el corpus & conocer el texto antes del BPE & 2,16~MB; solo 95 de 256 bytes en uso \\
+003 & BPE CPU-seq con 768 fusiones & línea base del tokenizer & 3,5~s; 3,09 bytes/token; los acentos no son lo primero \\
+004 & Compresión en validación y velocidad del encode & ¿el vocabulario generaliza? & sí: 3,068 bytes/token en validación \\
+005 & BPE CPU-mt frente a CPU-seq en Colab & medir el multihilo & 0,74\x: las 2 vCPU son un solo núcleo físico \\
+\textbf{006} & BPE en GPU frente a CPU & ¿cuánto acelera la GPU? & 36\x, mismas fusiones (detalle abajo) \\
+007 & Entrenar 3000 pasos & configuración de partida & sobreajuste desde el paso 750 \\
+\textbf{008} & Barrido de 750, 1000 y 1500 pasos & elegir el modelo que se exporta & 1000 pasos, validación 3,642 (detalle abajo) \\
+009 & Exportar 5 configuraciones & formato de pesos del motor & 100/196 tensores idénticos a PyTorch \\
+010 & Cargador del motor frente a \tl{model.pt} & ¿se cargan bien los pesos? & 5/5 idénticos; un archivo truncado se rechaza \\
+011 & Motor en CPU frente a PyTorch & corrección del motor & 25/25; peor error $1{,}05\cdot10^{-5}$ \\
+012 & Bloque $4\times4$ en registros y CPU-mt & acelerar la CPU & 2,6--4,4\x; 2 hilos 0,7--1,3\x \\
+013 & Kernels naive frente a la CPU & validar la tolerancia por elemento & peor caso, 6,8~\% de la cota \\
+014 & CPU-mt en la laptop, 1 a 8 hilos & escalado con núcleos reales & 2,4--2,9\x{} con 4; 8 hilos rinden de más \\
+015 & Repetir 014 con otro modo de energía & explicar la anomalía de 8 hilos & Windows estacionaba núcleos \\
+016 & Motor GPU-naive & corrección y línea base & 25/25; decode 2,63~ms/token, limitado por latencia \\
+017 & ncu sobre la lineal & ¿qué limita a la naive? & 16,5 sectores por pedido frente a 4 \\
+\textbf{018} & Lineal con un warp por salida & acelerar el decode & 2,63 \textrightarrow{} 0,68~ms/token (detalle abajo) \\
+019 & Lineal con mosaicos en memoria compartida & acelerar el prefill & 2,4~TFLOP/s; prefill del 154~M 138 \textrightarrow{} 16,9~ms \\
+\textbf{020} & Atención del decode con split-K & la atención era el 56~\% del decode & 0,68 \textrightarrow{} 0,43~ms/token (detalle abajo) \\
+021 & Muestreo en CPU y en GPU & ¿desde cuántas filas conviene la GPU? & 81\x{} con 64 filas; 5--7\x{} PyTorch \\
+\textbf{022} & Servidor con decode en lote & rendimiento y latencia del servicio & 32\,230 tokens/s con lote 64 (detalle abajo) \\
+023 & Todas las mediciones y el marcador & comparación final en una sesión & marcador S1--S7 (sección~\ref{cap:resumen}) \\
+\bottomrule
+\end{longtable}
+}
 
 \begin{table}[htbp]\centering\small
-\caption{Algunas predicciones escritas antes de medir, y lo que se midió.}
+\caption{Predicciones escritas antes de medir, y lo que se midió.}
+\label{tab:predicciones}
 \begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
 \toprule
 \textbf{Exp.} & \textbf{Predicción} & \textbf{Resultado} \\
@@ -68,12 +57,11 @@ EXP-006 & BPE en GPU, 15--40\x{} CPU-seq & 36\x{} (se cumple) \\
 EXP-008 & mejor duración: 1000 pasos, validación 3,55--3,65 & 1000 pasos, 3,642 (se cumple) \\
 EXP-012 & bloque $4\times4$: 2--4\x & 2,6--4,4\x{} (se cumple) \\
 EXP-016 & decode naive 0,5--1~ms/token & 2,63 (falla: latencia, no lanzamientos) \\
-EXP-016 & lineal naive 100--500~GFLOP/s & 53--61 (falla: transacciones) \\
+EXP-016 & lineal naive 100--500~GFLOP/s & 53--61 (falla: transacciones de memoria) \\
 EXP-018 & decode con warp 0,6--0,9~ms/token & 0,68 (se cumple) \\
-EXP-019 & mosaicos ganan desde 8--16 filas & 8--256 según la L2 (falla) \\
-EXP-020 & split-K 5\x{} el kernel & 9,7\x{} con contexto largo, 1,7\x{} con corto \\
-EXP-021 & muestreo GPU, 20--40~µs con 1 fila & 53~µs (falla en el número) \\
-EXP-023 & encode GPU sin ventaja sobre CPU-seq & 11\x{} (falla, a favor) \\
+EXP-019 & los mosaicos ganan desde 8--16 filas & de 8 a 256 según la L2 (falla) \\
+EXP-021 & muestreo en GPU, 20--40~µs con 1 fila & 53~µs (falla en el número) \\
+EXP-023 & encode en GPU sin ventaja sobre CPU-seq & 11\x{} (falla, a favor) \\
 EXP-023 & S1 frente a PyTorch, 2--4\x & 6--13\x{} (falla, a favor) \\
 \bottomrule
 \end{tabularx}
@@ -81,4 +69,60 @@ EXP-023 & S1 frente a PyTorch, 2--4\x & 6--13\x{} (falla, a favor) \\
 
 Escribir la predicción antes de medir tuvo un efecto práctico: cada fallo obligó a explicar la
 diferencia con un mecanismo concreto, y esa explicación casi siempre era la siguiente
-optimización.
+optimización. Los cinco experimentos siguientes muestran ese camino.
+
+\subsection{EXP-006: el BPE en la GPU}
+
+\textbf{Pregunta y predicción.} ¿Cuánto acelera la GPU el entrenamiento del BPE? Con los techos de
+EXP-001 se estimó entre 0,15 y 0,25~ms por fusión: 15--40\x{} frente a CPU-seq, con la latencia fija
+(lanzamientos y esperas) pesando tanto como el trabajo.
+\textbf{Método.} CPU-seq, CPU-mt y GPU con 256, 512 y 768 fusiones en la misma sesión; mediana de
+10 corridas; desglose por fase con eventos CUDA; los \tl{.bpe} se comparan byte a byte.
+\textbf{Resultado.} 768 fusiones en 147,6~ms frente a 5,3~s (36\x), con archivos idénticos. El
+costo por fusión es casi constante (0,21 \textrightarrow{} 0,19~ms) aunque el texto se acorta a la
+tercera parte. \textbf{Conclusión.} Lo que domina no es el tamaño del texto sino el trabajo fijo de
+cada iteración: limpiar y recorrer la tabla de 4~MiB y dos esperas al host.
+
+\subsection{EXP-008: cuánto entrenar}
+
+\textbf{Pregunta y predicción.} Tras el sobreajuste de EXP-007, ¿mejora la validación si el
+calendario de la tasa de aprendizaje termina cerca del mínimo? Se predijo que ganaría 1000 pasos,
+con validación entre 3,55 y 3,65, y 1500 el peor. \textbf{Método.} Tres corridas que solo cambian
+\tl{--steps}, con la misma semilla (mismos pesos iniciales y mismos lotes). \textbf{Resultado.}
+1000 pasos: 3,642 (perplejidad 38,2); 1500: 3,675; 750: 3,740. \textbf{Conclusión.} Acertó el
+ganador y falló el orden de los otros dos: con 750 pasos la tasa baja demasiado pronto y el
+modelo queda subentrenado, no afinado. Se exportó el de 1000 pasos.
+
+\subsection{EXP-018: un warp por salida en la lineal}
+
+\textbf{Pregunta y predicción.} EXP-016 y EXP-017 mostraron que la lineal naive del decode estaba
+limitada por la latencia (pocos hilos) y por lecturas no coalescentes. Se predijo que un warp por
+salida bajaría el decode del modelo entrenado de 2,63 a 0,6--0,9~ms/token y el del 154~M a
+3,5--6~ms. \textbf{Método.} Naive frente a warp en la misma sesión, de 1 a 256 filas, y el motor
+completo. \textbf{Resultado.} 0,68 y 3,84~ms/token; la lineal de una fila lee los pesos a
+235--241~GB/s, el techo del bus. \textbf{Conclusión.} En el decode la lineal ya no tiene margen; lo
+que queda es la atención y el costo de lanzar los kernels. Con muchas filas, el warp relee W desde
+la DRAM: de ahí los mosaicos (EXP-019).
+
+\subsection{EXP-020: la atención del decode con split-K}
+
+\textbf{Pregunta y predicción.} Con la lineal resuelta, la atención era el 56~\% del decode, porque
+lanzaba un solo bloque por cabeza (4 o 16 bloques para 40 SM). Se predijo 0,40--0,55~ms/token en
+el modelo entrenado y 5\x{} o más en el kernel con contexto largo. \textbf{Método.} Repartir las
+claves en trozos de 32, un warp por trozo con softmax en línea, y un kernel que une los parciales;
+tiempos por kernel con nsys. \textbf{Resultado.} 0,431~ms/token, igual con 128 que con 224 tokens de
+contexto; con 1900 claves, el kernel baja de 733 a 76~µs por capa (9,7\x). Con contexto corto solo
+gana 1,7\x. \textbf{Conclusión.} Repartir el trabajo entre más warps resuelve la falta de
+paralelismo; con pocas claves, el segundo lanzamiento pesa tanto como el trabajo.
+
+\subsection{EXP-022: el servidor con decode en lote}
+
+\textbf{Pregunta y predicción.} ¿Cuánto rinde el decode en lote y cuánto espera una petición con
+varios clientes? Se predijo que los tokens/s crecerían casi en proporción al lote hasta 16, y que con
+16 clientes una petición tardaría 25--40~ms. \textbf{Método.} Lotes de 1 a 64, 1, 4 y 16 clientes en
+lazo cerrado, CPU y GPU, mediana de 10 corridas. \textbf{Resultado.} El paso de 16 filas cuesta
+1,7\x{} el de una y da 9,6\x{} los tokens/s; con 64 filas, 32\,230 tokens/s (80\x{} la CPU). Con 16
+clientes, 36,6~ms por petición. La primera corrida mostró un problema: con el 154~M, el lote de 4
+costaba 3\x{} el de 1, porque los warps de la lineal estaban ordenados por fila y releían W desde la
+DRAM; agrupándolos por salida, 9,40 \textrightarrow{} 3,35~ms. \textbf{Conclusión.} El lote convierte el
+decode en un prefill pequeño; el orden de los warps importa tanto como el kernel.

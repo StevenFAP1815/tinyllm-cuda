@@ -1,4 +1,4 @@
-\chapter{Resumen}
+\section{Resumen}
 \label{cap:resumen}
 
 TinyLLM CUDA es un sistema de generación de texto construido desde cero en C++17 y CUDA: un
@@ -11,13 +11,13 @@ en CPU con una prueba que los compara. El modelo (5,08~M de parámetros) se entr
 sobre \emph{Don Quijote} con los ids del tokenizer propio; las configuraciones de escala llegan a
 154~M de parámetros con contexto 2048.
 
-Todas las cifras de este capítulo vienen de una sola sesión de Colab (Tesla T4, driver 580.82.07,
+Todas las cifras de esta sección vienen de una sola sesión de Colab (Tesla T4, driver 580.82.07,
 CUDA 13.0; Intel Xeon a 2,00~GHz con 2 vCPU sobre un núcleo físico; PyTorch 2.14.1), medidas como
 mediana de 10 corridas tras un calentamiento (EXP-023). En la misma corrida se comprobó que el
 motor reproduce a PyTorch: 10 de 10 prompts con los logits dentro de la tolerancia (peor error
 absoluto $7{,}6\cdot10^{-6}$) y los mismos 50 tokens greedy.
 
-\section{El marcador frente a PyTorch}
+\subsection{El marcador frente a PyTorch}
 
 Ambos lados ejecutan el mismo modelo, con los mismos pesos, en FP32, sin núcleos tensoriales, en
 la misma T4, y esperan a la GPU antes de detener el reloj. PyTorch se mide como se usa de verdad,
@@ -59,7 +59,7 @@ S7 servicio, 16 clientes (tokens/s) & 10\,140 & 2716 & --- & 781 & \textbf{3,7} 
 \label{fig:marcador}
 \end{figure}
 
-\section{Tabla principal}
+\subsection{Tabla principal}
 
 \begin{table}[htbp]\centering\small
 \caption{Prefill, decode y servidor por implementación (misma sesión). CPU-mt usa los 2 hilos de la máquina.}
@@ -79,9 +79,9 @@ Servidor, 16 clientes (tokens/s) & --- & --- & 10\,140 & 781 & 2716 \\
 \end{table}
 
 Los guiones son combinaciones que no se midieron en esta sesión: PyTorch se midió en los
-escenarios del marcador, y CPU-seq frente a CPU-mt en los barridos del capítulo~\ref{cap:partes}.
+escenarios del marcador, y CPU-seq frente a CPU-mt en los barridos de la sección~\ref{cap:partes}.
 
-\section{Veredicto}
+\subsection{Veredicto}
 
 \begin{clave}
 \textbf{La GPU vale la pena en todo el camino de la petición}, también con las copias por PCIe:
@@ -95,10 +95,8 @@ diferencia se concentra en un solo kernel: la atención del prefill, que el moto
 mosaicos y que es el 74~\% del prefill de 2048 tokens.
 \end{clave}
 
-El resto del informe explica estos números. El capítulo~\ref{cap:diseno} describe la arquitectura,
-el~\ref{cap:datos} los datos y el modelo, el~\ref{cap:correccion} cómo se comprobó que todo
-calcula lo mismo que PyTorch, el~\ref{cap:partes} cada parte con sus pasos de optimización, y
-el~\ref{cap:analisis} responde las preguntas del análisis (roofline, prefill frente a decode,
-atención, ventana, PyTorch, cruce CPU--GPU, tokenizer y servidor). Los capítulos
-\ref{cap:experimentos} a~\ref{cap:registro} cuentan la historia del proyecto: los experimentos,
-los problemas y las decisiones.
+El resto del informe explica estos números: la sección~\ref{cap:diseno} describe la arquitectura,
+la~\ref{cap:datos} los datos y el modelo, la~\ref{cap:correccion} cómo se comprobó que todo calcula
+lo mismo que PyTorch, la~\ref{cap:partes} cada parte con sus pasos de optimización y
+la~\ref{cap:analisis} responde las preguntas del análisis. Las secciones~\ref{cap:experimentos}
+a~\ref{cap:limitaciones} cuentan los experimentos, los problemas, las decisiones y lo que queda por hacer.

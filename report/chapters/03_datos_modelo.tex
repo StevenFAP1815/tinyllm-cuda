@@ -1,7 +1,7 @@
-\chapter{Datos y modelo}
+\section{Datos y modelo}
 \label{cap:datos}
 
-\section{Corpus}
+\subsection{Corpus}
 
 El corpus es \emph{Don Quijote} (Proyecto Gutenberg, libro 2000), normalizado a NFC, con un
 párrafo por línea y dividido en 90~\% de entrenamiento y 10~\% de validación de forma contigua
@@ -11,7 +11,7 @@ resultado son 1\,946\,195 bytes de entrenamiento y 216\,352 de validación (EXP-
 3. El índice del libro se conservó (ADR-012): es el 0,67~\% del texto y ninguno de los 140 tokens
 largos aprendidos vive en él (EXP-003).
 
-\section{Tokenizer}
+\subsection{Tokenizer}
 
 El BPE trabaja sobre bytes, sin pretokenización, con reglas comunes a todas las implementaciones
 (ADR-013): conteo con solapamiento, desempate por el menor id izquierdo y luego derecho, fusión de
@@ -23,7 +23,7 @@ y 42, y los tokens más largos son fórmulas de diálogo como \tl{—respondió�
 inicial (que los acentos serían lo primero) falló: decide la frecuencia del par, no que los dos
 bytes formen un carácter.
 
-\section{Entrenamiento}
+\subsection{Entrenamiento}
 
 El modelo se entrenó con el código de referencia en la T4 (AdamW, tasa $10^{-3}$ con calentamiento
 y coseno hasta $10^{-4}$, lote $32\times256$, semilla 1337, FP32). La primera corrida de 3000 pasos
@@ -55,7 +55,7 @@ Derecha: la corrida de 3000 pasos, que sobreajusta desde el paso 750.}
 \end{tabular}
 \end{table}
 
-\section{Muestras generadas}
+\subsection{Muestras generadas}
 
 Con greedy, el motor y PyTorch producen exactamente el mismo texto. Tras el prompt «\ldots se
 adelantaba a sus añ», el modelo continúa: «os a sus señores del mundo. Y así, le dijo: —¿Qué es lo
@@ -65,7 +65,7 @@ manos con las manos\ldots»), que el muestreo con temperatura y top-p evita. Es 
 de parámetros entrenados con 2~MB de texto; para el motor no cambia nada, porque la corrección se
 valida contra los logits de PyTorch con los mismos pesos.
 
-\section{Exportación}
+\subsection{Exportación}
 
 Cinco exportaciones (EXP-009): el modelo entrenado y las cuatro de escala. Cada una tiene su
 \tl{weights.bin} y un \tl{reference.json} con prompts de 1, 8, 32 y 128 tokens y el contexto

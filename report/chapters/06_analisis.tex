@@ -1,11 +1,11 @@
-\chapter{Análisis}
+\section{Análisis}
 \label{cap:analisis}
 
-Este capítulo responde, con las mediciones, una pregunta para cada parte: ¿cuándo vale la pena la
+Esta sección responde, con las mediciones, una pregunta para cada parte: ¿cuándo vale la pena la
 GPU, en cuánto, y por qué? Salvo que se indique otra cosa, los números son de la sesión final
 (EXP-023).
 
-\section{Roofline}
+\subsection{Roofline}
 
 El roofline de la T4 tiene dos techos: el cómputo en FP32 (8,1~TFLOP/s) y el ancho de banda de la
 memoria (320~GB/s teóricos; una copia medida alcanza 230~GB/s, EXP-001). La intensidad aritmética
@@ -82,7 +82,7 @@ PyTorch \tl{scaled\_dot\_product\_attention}, N 2048 & 256 & 2,98~ms & 2880 & 36
   40\x{} más rápido.
 \end{itemize}
 
-\section{Prefill frente a decode}
+\subsection{Prefill frente a decode}
 
 El prefill es matriz $\times$ matriz y el decode es vector $\times$ matriz. En el prefill cada peso
 leído sirve para N filas, y el costo de leerlo se reparte; en el decode cada peso se usa una vez
@@ -114,6 +114,29 @@ cuadrática) y PyTorch 4,8\x. CPU-seq con 2048 tokens no se midió (más de 2 mi
 
 \begin{figure}[htbp]\centering
 \begin{tikzpicture}
+\begin{axis}[informe, width=0.47\linewidth, height=5.4cm, xmode=log, log basis x=2,
+  xlabel={Contexto (tokens)}, ylabel={Decode con caché KV (ms/token)}, ymin=0, ymax=5,
+  xtick={1,32,256,2048}, xticklabels={1,32,256,2048}, legend pos=north west]
+\addplot[sA] coordinates {(1,3.06) (512,3.39) (1024,3.66) (2040,4.33)}; \addlegendentry{154~M}
+\addplot[sB] coordinates {(1,0.390) (224,0.432)}; \addlegendentry{entrenado}
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[informe, width=0.47\linewidth, height=5.4cm, xmode=log, ymode=log, log basis x=2,
+  xlabel={Contexto (tokens)}, ylabel={Sin caché / con caché}, legend pos=north west,
+  xtick={32,256,512,2048}, xticklabels={32,256,512,2048}]
+\addplot[sA] coordinates {(32,5.7) (512,48) (2048,448)}; \addlegendentry{154~M}
+\addplot[sB] coordinates {(32,2.2) (256,10)}; \addlegendentry{entrenado}
+\end{axis}
+\end{tikzpicture}
+\caption{Decode según el contexto. Izquierda: con caché KV, el costo por token del 154~M crece un
+41~\% de 1 a 2040 tokens (la atención split-K). Derecha: sin caché, cada token repite el prefill
+de todo el contexto y cuesta hasta 448\x{} más con 2048 tokens.}
+\label{fig:decode}
+\end{figure}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}
 \begin{axis}[informe, ybar, height=6cm, width=0.8\linewidth, ymin=0, bar width=12pt,
   symbolic x coords={1,4,16,64}, xtick=data, xlabel={Tamaño del lote}, ylabel={tokens/s},
   scaled y ticks=false, nodes near coords, nodes near coords style={font=\scriptsize, rotate=90, anchor=west},
@@ -126,7 +149,7 @@ cuadrática) y PyTorch 4,8\x. CPU-seq con 2048 tokens no se midió (más de 2 mi
 \label{fig:lotes}
 \end{figure}
 
-\section{Atención}
+\subsection{Atención}
 
 \paragraph{Qué ahorró fusionar.} El kernel naive del decode ya calculaba la atención de una
 consulta en un bloque, sin escribir la matriz de puntuaciones a memoria global, pero la guardaba
@@ -141,9 +164,9 @@ en las dos), pero reparte esa lectura entre muchos más warps. El ahorro crece c
 Con 64 tokens es el 2~\% del prefill del 154~M; con 1024, el 67~\%; con 2048, el 74~\%. Un prefill
 fusionado tipo FlashAttention leería K y V una vez por mosaico de 64 consultas en lugar de una vez
 por consulta: con N = 2048, de $\sim$17~GB a $\sim$0,3~GB por capa. Es la mejora pendiente con más
-efecto (capítulo~\ref{cap:limitaciones}).
+efecto (sección~\ref{cap:limitaciones}).
 
-\section{Ventana deslizante y convolución}
+\subsection{Ventana deslizante y convolución}
 
 \begin{figure}[htbp]\centering
 \begin{tikzpicture}
@@ -175,7 +198,7 @@ con la LayerNorm anterior ahorraría una escritura y una lectura de la activaci�
 70~µs por capa), menos del 1~\% del prefill. En el decode, en cambio, ahorraría un lanzamiento por
 capa ($\sim$5~µs de 430): una mejora del orden del 1~\% que no se priorizó.
 
-\section{Frente a PyTorch}
+\subsection{Frente a PyTorch}
 
 \begin{itemize}
 \item \textbf{Dónde gana el motor propio (S1, S2, S5, S6, S7).} En el decode de un modelo pequeño,
@@ -194,10 +217,10 @@ capa ($\sim$5~µs de 430): una mejora del orden del 1~\% que no se priorizó.
 \item Las líneas de tiempo de nsys del motor (sección~\ref{sec:servidor-tiempo}) respaldan la
   explicación de nuestro lado: los kernels suman el 85--92~\% del tiempo del bench, así que los
   lanzamientos están ocultos detrás de los kernels anteriores. La línea de tiempo de PyTorch con nsys
-  no se capturó en esta sesión (capítulo~\ref{cap:limitaciones}).
+  no se capturó en esta sesión (sección~\ref{cap:limitaciones}).
 \end{itemize}
 
-\section{CPU frente a GPU de extremo a extremo}
+\subsection{CPU frente a GPU de extremo a extremo}
 
 \begin{table}[htbp]\centering\small
 \caption{Punto de cruce por operación ($d = 1024$): filas desde las que la GPU gana siempre a la
@@ -231,7 +254,7 @@ tokens, 31,7~s frente a 0,162~s (196\x). Con 2048 tokens el 154~M tarda 1,94~s e
 no se midió, pero con 512 tokens ya tarda 33,5~s y crece más que linealmente. El único caso en el
 que conviene la CPU es el muestreo greedy con menos de unas 4 filas.
 
-\section{Tokenizer y servidor}
+\subsection{Tokenizer y servidor}
 \label{sec:servidor-tiempo}
 
 \paragraph{Tokenizer.} \textbf{Entrenar en la GPU vale la pena siempre} (40\x{} CPU-seq, 7\x{}

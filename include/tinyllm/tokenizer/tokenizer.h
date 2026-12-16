@@ -31,6 +31,11 @@ public:
     static Tokenizer from_training(const BpeTrainResult& result);
 
     std::vector<TokenId> encode(std::string_view text) const;
+    // encode multihilo (etapa 7, ADR-033), con el mismo resultado: parte el texto entre dos bytes
+    // (x, y) que no aparecen juntos dentro de ningún token del vocabulario. Ninguna fusión puede
+    // cruzar ese borde (crearía un token que contiene x·y), así que cada tramo se codifica por su
+    // cuenta y se concatenan. Si no hay un borde así cerca del corte, ese tramo queda más largo.
+    std::vector<TokenId> encode_mt(std::string_view text, ThreadPool& pool) const;
     // Lanza std::out_of_range ante un id desconocido.
     std::string decode(const std::vector<TokenId>& tokens) const;
 
@@ -51,7 +56,22 @@ private:
     std::vector<Pair> merges_;
     std::vector<std::string> vocab_;
     std::vector<int> rank_;  // tabla V x V aplanada
+    std::vector<char> inner_pair_;  // 256 x 256: ¿el par de bytes (x, y) aparece dentro de algún token?
 };
+
+// Tiempos de encode_gpu por fase, con eventos CUDA.
+struct EncodeGpuTimings {
+    double upload_ms = 0;    // el texto a la GPU
+    double merge_ms = 0;     // las fusiones, incluida la lectura de la nueva longitud tras cada una
+    double download_ms = 0;  // los tokens al host
+};
+
+// encode en la GPU (etapa 7, ADR-033), con el mismo resultado que encode: aplica las fusiones en
+// orden de rango, cada una sobre toda la secuencia con los kernels de fusión del entrenamiento
+// (contar -> prefijo -> escribir). Es lo mismo que el montículo de encode porque una fusión solo
+// crea pares que contienen el token nuevo, y esos tienen un rango mayor. Cuesta O(fusiones · n)
+// en paralelo, frente a O(n log n) en serie. Sin nvcc corre emulado: sirve para probar, no para medir.
+std::vector<TokenId> encode_gpu(const Tokenizer& tokenizer, std::string_view text, EncodeGpuTimings* timings = nullptr);
 
 // Decodificador para respuestas en streaming: recibe tokens de a uno y devuelve solo texto
 // UTF-8 completo. Los bytes de un carácter partido entre dos tokens (p. ej. C3 | B1) se

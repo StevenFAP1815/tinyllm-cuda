@@ -515,8 +515,10 @@ os.makedirs(NSYS_DIR, exist_ok=True)
 print(subprocess.run([NSYS, "--version"], capture_output=True, text=True).stdout.strip())
 
 def nsys_report(rep, names):
-    for name in names:   # el nombre del informe cambió entre versiones de nsys
-        r = subprocess.run([NSYS, "stats", "--report", name, "--format", "csv", "--output", "-", rep],
+    # --force-export: en Drive, la base SQLite de un informe anterior puede parecer más vieja que el
+    # .nsys-rep y nsys se niega a usarla. El nombre del informe cambió entre versiones de nsys.
+    for name in names:
+        r = subprocess.run([NSYS, "stats", "--force-export=true", "--report", name, "--format", "csv", "--output", "-", rep],
                            capture_output=True, text=True)
         lines = r.stdout.splitlines()
         start = next((i for i, l in enumerate(lines) if l.startswith(('"Time', 'Time', '"Start', 'Start'))), None)

@@ -586,7 +586,8 @@ for label, export, opts, phases in CASES:
             k.to_csv(f"{rep}_kernels.csv", index=False)
             total_col = next(c for c in k.columns if c.startswith("Total Time"))
             for _, row in k.iterrows():
-                name = str(row["Name"]).replace("(anonymous namespace)::", "")   # nombre completo de nsys`n                name = re.sub(r"\\(.*", "", name).split("::")[-1].split("<")[0].replace("void ", "").strip()
+                name = str(row["Name"]).replace("(anonymous namespace)::", "")   # nombre completo de nsys
+                name = re.sub(r"\\(.*", "", name).split("::")[-1].split("<")[0].replace("void ", "").strip()
                 rows.append({"caso": label, "fase": phase, "kernels": kernels, "kernel": name,
                              "ms": row[total_col] / 1e6, "lanzamientos": int(row["Instances"])})
             print(f"{label} {phase} {kernels}: listo")

@@ -111,8 +111,8 @@ md("""
 
 Las pruebas del servidor con `-fsanitize=thread` (build CPU, igual que en el notebook 08): detecta
 carreras de datos entre los clientes, el planificador y quien lee las métricas, aunque el resultado
-salga bien por casualidad. Se repiten 20 veces para variar el orden de los hilos. `setarch -R` y
-`PRE_TEST` por P-011.
+salga bien por casualidad. Se repiten 100 veces para variar el orden de los hilos. `PRE_TEST` y los
+reintentos de arranque, por P-011.
 """)
 
 code("""
@@ -125,26 +125,19 @@ if proc.returncode != 0:
     relevant = [l for l in log.splitlines() if re.search(r"error|Error|FATAL|ThreadSanitizer|Killed|undefined", l)]
     raise RuntimeError("\\n".join(relevant[-40:]) or log[-4000:])
 !gcc --version | head -1; cat /proc/sys/vm/mmap_rnd_bits
-# El ThreadSanitizer de GCC aborta ("unexpected memory mapping") si la aleatorización de direcciones
-# usa más bits de los que espera (P-011). Tres caminos, en orden: directo; setarch -R (sin
-# aleatorización para este proceso; algunas sesiones de Colab no lo permiten); bajar
-# vm.mmap_rnd_bits a 28 para toda la máquina virtual (se restaura al final).
-TEST = ["build-tsan/tests/unit/test_server", "--gtest_repeat=20", "--gtest_brief=1"]
-def run_tsan(prefix):
-    return subprocess.run(prefix + TEST, capture_output=True, text=True)
-def tsan_broken(r):
-    return "unexpected memory mapping" in r.stderr or "failed to set personality" in r.stderr or "FATAL: ThreadSanitizer" in r.stderr
-how, r = "directo", run_tsan([])
-if tsan_broken(r):
-    how, r = "setarch -R", run_tsan(["setarch", "x86_64", "-R"])
-if tsan_broken(r):
-    old_bits = open("/proc/sys/vm/mmap_rnd_bits").read().strip()
-    subprocess.run(["sysctl", "-w", "vm.mmap_rnd_bits=28"], capture_output=True, text=True)
-    how, r = f"vm.mmap_rnd_bits=28 (era {old_bits})", run_tsan([])
-    subprocess.run(["sysctl", "-w", f"vm.mmap_rnd_bits={old_bits}"], capture_output=True, text=True)
-open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
+# El ThreadSanitizer de GCC aborta al arrancar ("unexpected memory mapping") si el programa queda
+# cargado fuera del rango que espera; pasa a veces, porque la aleatorización de direcciones de
+# Colab usa 31 bits (P-011). En esta Colab no se puede desactivar (setarch -R está bloqueado y
+# vm.mmap_rnd_bits es de solo lectura), así que se reintenta el arranque: la dirección cambia en
+# cada ejecución, y una vez que arranca, el análisis es completo.
+TEST = ["build-tsan/tests/unit/test_server", "--gtest_repeat=100", "--gtest_brief=1"]
+for attempt in range(1, 41):
+    r = subprocess.run(TEST, capture_output=True, text=True)
+    if "unexpected memory mapping" not in r.stderr:
+        break
+how = f"intento {attempt}: {attempt - 1} arranques abortados por la dirección de carga"open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
 races = r.stderr.count("WARNING: ThreadSanitizer")
-print(f"test_server × 20 con TSan ({how}): código {r.returncode}, avisos de ThreadSanitizer: {races}")
+print(f"test_server × 100 con TSan ({how}): código {r.returncode}, avisos de ThreadSanitizer: {races}")
 lines = r.stdout.splitlines()
 failed = [l for l in lines if l.startswith("[  FAILED  ]") and "listed below" not in l]
 print(f"repeticiones con fallos: {len(failed)}")

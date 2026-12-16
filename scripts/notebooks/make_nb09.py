@@ -327,7 +327,7 @@ sirve a 32 o 64 salidas.
   fc2 de d = 1024 lanza solo 16 bloques para 40 SM.
 - *Decode:* sin cambios (1 fila: sigue el warp por salida).
 
-La lineal aislada ya se midió en EXP-019: desde la 4.3c el bench la omite (`--skip-linear`) y agrega
+La lineal aislada ya se midió en EXP-019: desde la 4.3c el bench la omite (`--skip-linear 1`) y agrega
 un decode con el contexto casi lleno (`largo`), donde la atención lee más claves.
 
 **Predicción de la 4.3c (atención split-K, ADR-029; escrita antes de medir).** En el decode, la
@@ -353,7 +353,7 @@ cmd = [BENCH_APP, "--out", BENCH_DIR,
        "--prefill", "16", "--decode-from", "224", "--decode", "32",
        "--weights", f"{EXPORT_DIR}/scale_1024x12_c2048/weights.bin", "--name", "154M-largo",
        "--prefill", "16", "--decode-from", "1900", "--decode", "8",
-       "--skip-linear"]
+       "--skip-linear", "1"]
 proc = subprocess.run(cmd, capture_output=True, text=True)
 open(f"{BENCH_DIR}/stdout.txt", "w").write(proc.stdout) if os.path.isdir(BENCH_DIR) else None
 if proc.returncode != 0:   # mostrar el error del programa, no solo el código de salida

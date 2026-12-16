@@ -4,7 +4,7 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 7** (benchmarking): tokenizer BPE completo
+> Proyecto final académico. Estado: **Etapa 8** (informe y notebook maestro): tokenizer BPE completo
 > (entrenar y codificar en CPU-seq, CPU-mt y GPU, formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
@@ -15,7 +15,15 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > siguiente token (greedy, temperatura, top-k y top-p) en CPU y GPU, reproducible con una semilla;
 > servidor concurrente con batching continuo: un hilo planificador dueño de la GPU y un paso de
 > decode en lote para todas las peticiones activas; mediciones del informe y marcador S1–S7 contra
-> PyTorch en una sola sesión (notebook `12_benchmarks`, EXP-023).
+> PyTorch en una sola sesión (notebook `12_benchmarks`, EXP-023); informe y notebook maestro.
+
+| Entregable | Dónde |
+| --- | --- |
+| Informe, con las gráficas y el resumen de todos los experimentos | [`report/report.pdf`](report/report.pdf) |
+| Pruebas: build CPU y build CUDA, todo CTest | `./run_all_tests.sh` |
+| Notebook que clona, compila, prueba y reproduce cada tabla y figura del informe | [`notebooks/master.ipynb`](notebooks/master.ipynb) |
+| Pesos entrenados y tokenizer | se reproducen con los notebooks `01`, `03`, `06` y `07` (sección [Colab](#colab)); el corpus, el tokenizer y los pesos quedan en `MyDrive/tinyllm/` |
+| Registro completo de experimentos, problemas y decisiones | `docs/experiments.md`, `docs/journal.md`, `docs/design-decisions.md` |
 
 | Marcador en la T4 (EXP-023) | Nuestro | PyTorch GPU (eager) | Torch / nuestro |
 | --- | --- | --- | --- |
@@ -90,6 +98,10 @@ clona la rama indicada en `BRANCH`):
 | `07_export.ipynb` | exporta con `reference/export.py` el modelo entrenado y 4 configuraciones de escala; comprueba el formato de `weights.bin` tensor por tensor | `export/<nombre>/` |
 | `08_engine_cpu.ipynb` | valida el motor en CPU contra PyTorch en las 5 exportaciones: el cargador contra `model.pt`, y los logits y los 50 tokens greedy contra `reference.json` | `results/raw/<sello>/engine_cpu/` |
 | `09_engine_gpu.ipynb` (se genera con `scripts/notebooks/make_nb09.py`) | cada kernel GPU del motor contra su gemelo CPU en la T4, con la cota por elemento de ADR-024, también en los tamaños del modelo más grande; compute-sanitizer; el motor GPU contra la CPU y contra PyTorch (5 exportaciones); kernels naive frente a optimizados; ncu (contadores de la lineal y tiempo por kernel) | `results/raw/<sello>/{ops_gpu,engine_gpu,engine_gpu_bench,ncu}/` |
+| `10_sampling.ipynb` (`make_nb10.py`) | muestreo en GPU contra la CPU (mismo token con la misma semilla) y su medición frente a PyTorch | `results/raw/<sello>/sampling/` |
+| `11_server.ipynb` (`make_nb11.py`) | servidor con batching continuo: pruebas, ThreadSanitizer, compute-sanitizer, demo, lotes, latencia y nsys | `results/raw/<sello>/server/` |
+| `12_benchmarks.ipynb` (`make_nb12.py`) | todas las mediciones de la etapa 7 y el marcador S1–S7 contra PyTorch | `results/raw/<sello>/bench/` |
+| **`master.ipynb`** (`make_master.py`) | **notebook maestro:** `run_all_tests.sh`, corrección contra PyTorch y todas las tablas y figuras del informe, con un resumen final | `results/raw/<sello>/bench/` |
 
 ## Modelo de referencia
 

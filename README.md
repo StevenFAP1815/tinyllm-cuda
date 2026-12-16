@@ -4,7 +4,7 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 4** (motor en GPU): tokenizer BPE completo
+> Proyecto final académico. Estado: **Etapa 6** (servidor): tokenizer BPE completo
 > (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
@@ -12,7 +12,9 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > GPU naive de cada operación, comparados con sus gemelos CPU, y el motor completo en GPU con la
 > misma interfaz que el de CPU; sus optimizaciones (lineal con un warp por salida y con mosaicos,
 > atención del decode con las claves repartidas) y la línea de tiempo con nsys y NVTX; muestreo del
-> siguiente token (greedy, temperatura, top-k y top-p) en CPU y GPU, reproducible con una semilla.
+> siguiente token (greedy, temperatura, top-k y top-p) en CPU y GPU, reproducible con una semilla;
+> servidor concurrente con batching continuo: un hilo planificador dueño de la GPU y un paso de
+> decode en lote para todas las peticiones activas.
 
 ## Requisitos
 
@@ -129,6 +131,10 @@ Para generar con el motor en CPU o en GPU:
     --text "En un lugar de la Mancha" --temperature 0.8 --top-k 40 --top-p 0.9 --seed 1
 # muestreo CPU frente a GPU, con y sin copias (escenario S5)
 ./build/bench/bench_sampling --out results/sampling --rows 1,4,16,64
+# servidor: 4 clientes × 3 peticiones, batching continuo y métricas en vivo (--device cpu|gpu)
+./build-cuda/apps/tinyllm_server --weights export/trained/weights.bin --tokenizer quijote-1024.bpe --clients 4 --requests 3
+# servidor medido: decode en lote 1/4/16/64, latencia p50/p95 con 1/4/16 clientes, atomic frente a mutex
+./build-cuda/bench/bench_server --weights export/trained/weights.bin --out results/server --device gpu
 # medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
 # lo mismo en GPU (eventos CUDA): kernels naive frente a optimizados, 4 versiones de la lineal de 1 a 256 filas

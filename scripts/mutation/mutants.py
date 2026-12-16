@@ -72,7 +72,7 @@ TARGETS = {
             ("warp: falta el último paso del shuffle", "for (int offset = 16; offset > 0; offset /= 2)",
              "for (int offset = 16; offset > 1; offset /= 2)"),
             ("warp: los carriles saltan de a 16", "k < in; k += 32) acc += xr[k] * wo[k];", "k < in; k += 16) acc += xr[k] * wo[k];"),
-            ("warp: escribe cualquier carril", "if (valid && lane == 0) y[warp]", "if (valid) y[warp]"),
+            ("warp: escribe cualquier carril", "if (valid && lane == 0) y[r * out + o]", "if (valid) y[r * out + o]"),
             ("warp: el último bloque calcula salidas de más", "const bool valid = warp < static_cast<std::size_t>(rows) * out;",
              "const bool valid = warp <= static_cast<std::size_t>(rows) * out;"),
             ("mosaico: W leída con la fila de x",

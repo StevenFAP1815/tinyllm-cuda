@@ -216,14 +216,21 @@ __global__ void linear_naive_kernel(const float* x, const float* W, const float*
 // registros, sin memoria compartida ni barreras de bloque. Un warp sin salida (el último bloque)
 // suma 0 y también hace los shuffles, porque los 32 carriles deben participar (regla 5 de
 // cuda_compat.h).
+//
+// Orden de los warps (etapa 6, EXP-022): los warps consecutivos son las filas de una misma salida
+// (o = warp / rows, r = warp % rows), no las salidas de una misma fila. Así, en el decode en lote,
+// los warps que leen la fila o de W corren a la vez en el mismo bloque y W baja de la DRAM una vez
+// por paso; con el orden anterior, cada fila del lote recorría W entera y, si W no cabe en L2,
+// la releía de la DRAM: con 4 filas el paso del 154 M costaba 3× el de 1 fila. La suma de cada
+// salida no cambia (mismo resultado bit a bit).
 constexpr unsigned int kWarpsPerBlock = kBlock / 32;
 __global__ void linear_warp_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                    int out) {
     const unsigned int lane = threadIdx.x % 32;
     const std::size_t warp = static_cast<std::size_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
     const bool valid = warp < static_cast<std::size_t>(rows) * out;
-    const std::size_t r = valid ? warp / out : 0;
-    const std::size_t o = valid ? warp % out : 0;
+    const std::size_t r = valid ? warp % rows : 0;
+    const std::size_t o = valid ? warp / rows : 0;
     float acc = 0.0f;
     if (valid) {
         const float* xr = x + r * in;
@@ -231,7 +238,7 @@ __global__ void linear_warp_kernel(const float* x, const float* W, const float* 
         for (int k = static_cast<int>(lane); k < in; k += 32) acc += xr[k] * wo[k];
     }
     for (int offset = 16; offset > 0; offset /= 2) acc += __shfl_down_sync(0xffffffffu, acc, offset);
-    if (valid && lane == 0) y[warp] = bias != nullptr ? acc + bias[o] : acc;
+    if (valid && lane == 0) y[r * out + o] = bias != nullptr ? acc + bias[o] : acc;
 }
 
 // --- Lineal con mosaicos en memoria compartida (4.3b, ADR-028) -----------------------------------

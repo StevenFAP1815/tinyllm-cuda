@@ -23,6 +23,7 @@
 // --skip-linear 1 se salta la sección 1, que emulada lanzaría cientos de miles de hilos del sistema.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -293,15 +294,18 @@ void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, b
     report(csv, d);
 }
 
-// Una corrida de calentamiento (sin perfilar) y una de la fase pedida entre cudaProfilerStart y
+// Calentamiento (sin perfilar) y una corrida de la fase pedida entre cudaProfilerStart y
 // cudaProfilerStop. En el decode, el prefill previo queda fuera de la región perfilada.
+// El calentamiento repite la fase durante al menos 0,5 s: la T4 sube el reloj de a poco, y con una
+// sola corrida corta (4 ms) la fase perfilada corría todavía a reloj bajo (EXP-020, P-013).
 void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, const std::string& phase) {
     const ModelConfig& c = w.config();
     const ModelInputs in = model_inputs(m, c);
     GpuEngine engine(w, kernels);
     GpuKvCache cache(c);
-    for (int run = 0; run < 2; ++run) {
-        const bool profiled = run == 1;
+    const auto warm_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (int run = 0;; ++run) {
+        const bool profiled = run > 0 && std::chrono::steady_clock::now() >= warm_until;
         cache.reset();
         if (phase == "prefill") {
             if (profiled) profiler_start();
@@ -313,6 +317,7 @@ void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels,
             for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
             if (profiled) profiler_stop();
         }
+        if (profiled) break;
     }
     std::printf("perfilado: %s, %s, %s (%d %s)\n", m.name.c_str(), kernels_name(kernels), phase.c_str(),
                 phase == "prefill" ? in.prefill : m.decode, phase == "prefill" ? "tokens" : "pasos");

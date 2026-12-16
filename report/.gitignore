@@ -1,9 +1,0 @@
-# Archivos auxiliares de LaTeX
-*.aux
-*.log
-*.toc
-*.out
-*.lof
-*.lot
-# El PDF se agrega cuando el informe esté aprobado
-main.pdf

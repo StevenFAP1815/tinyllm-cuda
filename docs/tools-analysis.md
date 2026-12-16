@@ -22,7 +22,7 @@ subetapa entran. Se actualiza cuando se incorpora una herramienta nueva.
 | Matplotlib | la de Colab | curvas de pérdida y gráficas del informe | notebooks | 2.1a |
 | Hugging Face `tokenizers` | la de pip | punto de comparación del BPE | benchmarks del tokenizer | 7.1 |
 | compute-sanitizer | CUDA 12 | errores de memoria (`memcheck`) y carreras en memoria compartida (`racecheck`) en kernels reales | pruebas GPU en Colab (BPE desde la 1.5; kernels del motor desde la 4.1, también con `synccheck`, barreras en código divergente, e `initcheck`, lecturas sin inicializar; el motor GPU completo desde la 4.2, con `memcheck` e `initcheck`) | 1.5 |
-| Nsight Systems (nsys) | CUDA 12 | línea de tiempo y rangos NVTX | perfilado | 4.4 / 7.3 |
+| Nsight Systems (nsys) | CUDA 12 (o `nsight-systems-cli` del repositorio de NVIDIA) | línea de tiempo y tiempo por kernel sin detener la GPU (cierra P-013, ADR-030); rangos NVTX del motor (`common/nvtx.h`, NVTX3 solo cabeceras) | perfilado | 4.4 / 7.3 |
 | Nsight Compute (ncu) | CUDA 12 | contadores por kernel (sectores por pedido, ocupación, DRAM, esperas) y tiempo por kernel de una región marcada con `cudaProfilerStart`/`Stop`, con `--clock-control none` | por qué un kernel tarda lo que tarda; qué kernel pesa en el prefill y el decode (ADR-027) | 4.3a / 7.3 |
 | Git + GitHub | — | control de versiones, PRs por subetapa | todo | 0.1 |
 

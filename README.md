@@ -10,7 +10,8 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
 > caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
 > GPU naive de cada operación, comparados con sus gemelos CPU, y el motor completo en GPU con la
-> misma interfaz que el de CPU; en curso, sus optimizaciones (lineal con un warp por salida).
+> misma interfaz que el de CPU; sus optimizaciones (lineal con un warp por salida y con mosaicos,
+> atención del decode con las claves repartidas) y la línea de tiempo con nsys y NVTX.
 
 ## Requisitos
 

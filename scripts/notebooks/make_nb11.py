@@ -124,11 +124,27 @@ if proc.returncode != 0:
     log = open("/tmp/tsan.log").read()
     relevant = [l for l in log.splitlines() if re.search(r"error|Error|FATAL|ThreadSanitizer|Killed|undefined", l)]
     raise RuntimeError("\\n".join(relevant[-40:]) or log[-4000:])
-r = subprocess.run(["setarch", "x86_64", "-R", "build-tsan/tests/unit/test_server", "--gtest_repeat=20", "--gtest_brief=1"],
-                   capture_output=True, text=True)
+!gcc --version | head -1; cat /proc/sys/vm/mmap_rnd_bits
+# El ThreadSanitizer de GCC aborta ("unexpected memory mapping") si la aleatorización de direcciones
+# usa más bits de los que espera (P-011). Tres caminos, en orden: directo; setarch -R (sin
+# aleatorización para este proceso; algunas sesiones de Colab no lo permiten); bajar
+# vm.mmap_rnd_bits a 28 para toda la máquina virtual (se restaura al final).
+TEST = ["build-tsan/tests/unit/test_server", "--gtest_repeat=20", "--gtest_brief=1"]
+def run_tsan(prefix):
+    return subprocess.run(prefix + TEST, capture_output=True, text=True)
+def tsan_broken(r):
+    return "unexpected memory mapping" in r.stderr or "failed to set personality" in r.stderr or "FATAL: ThreadSanitizer" in r.stderr
+how, r = "directo", run_tsan([])
+if tsan_broken(r):
+    how, r = "setarch -R", run_tsan(["setarch", "x86_64", "-R"])
+if tsan_broken(r):
+    old_bits = open("/proc/sys/vm/mmap_rnd_bits").read().strip()
+    subprocess.run(["sysctl", "-w", "vm.mmap_rnd_bits=28"], capture_output=True, text=True)
+    how, r = f"vm.mmap_rnd_bits=28 (era {old_bits})", run_tsan([])
+    subprocess.run(["sysctl", "-w", f"vm.mmap_rnd_bits={old_bits}"], capture_output=True, text=True)
 open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
 races = r.stderr.count("WARNING: ThreadSanitizer")
-print(f"test_server × 20 con TSan: código {r.returncode}, avisos de ThreadSanitizer: {races}")
+print(f"test_server × 20 con TSan ({how}): código {r.returncode}, avisos de ThreadSanitizer: {races}")
 print((r.stdout.strip().splitlines() or ["(sin salida)"])[-1])
 if races or r.returncode:
     print(r.stderr[-6000:])
@@ -163,6 +179,12 @@ pesos): ~100–200 tokens/s con cualquier lote. Con 16 clientes y lote 16, la la
 petición de 32 tokens debe quedar cerca de la de 1 cliente (~25–40 ms): la GPU apenas tarda más por
 paso con 16 filas. Las métricas: un `fetch_add` sin competencia, ~5–20 ns; con 16 hilos sobre 2 vCPU,
 el mutex debería costar varias veces más que el atomic.
+
+**Segunda corrida (EXP-022).** La primera mostró que con el 154 M un paso de 4 filas costaba 9,4 ms,
+3× el de 1 fila: la lineal con un warp por salida recorría W entera por cada fila, y W (12–17 MB)
+no cabe en la L2 de 4 MB. Ahora los warps de una misma salida van juntos y leen la fila de W a la
+vez. **Predicción:** el paso de 4 filas del 154 M baja de 9,4 a **3,3–4 ms** (W se lee una vez), y
+el del entrenado no cambia (su W ya cabía en L2).
 """)
 
 code("""

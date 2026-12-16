@@ -40,14 +40,14 @@ TEST(Tensor, AtChecksBounds) {
     Tensor<float> t({2, 3});
     EXPECT_THROW(t.at(2, 0), std::out_of_range);
     EXPECT_THROW(t.at(0, 3), std::out_of_range);
-    EXPECT_THROW(t.at(0), std::out_of_range);  // número de índices incorrecto
+    EXPECT_THROW(t.at(0), std::out_of_range);
 }
 
 TEST(Tensor, ReshapeKeepsData) {
     Tensor<int> t({2, 6});
     t.at(1, 0) = 42;
     t.reshape({3, 4});
-    EXPECT_EQ(t.at(1, 2), 42);  // posición lineal 6
+    EXPECT_EQ(t.at(1, 2), 42);
     EXPECT_THROW(t.reshape({5, 5}), std::invalid_argument);
 }
 
@@ -60,8 +60,8 @@ TEST(Compare, IdenticalArraysPass) {
 
 TEST(Compare, ToleranceCombinesAbsoluteAndRelative) {
     const float expected[] = {1000.0f, 0.0f};
-    const float close[] = {1000.05f, 5e-6f};  // relativo 5e-5 y absoluto 5e-6: dentro
-    const float far[] = {1000.5f, 0.0f};      // relativo 5e-4: fuera
+    const float close[] = {1000.05f, 5e-6f};
+    const float far[] = {1000.5f, 0.0f};
     EXPECT_TRUE(tinyllm::compare(close, expected, 2, {1e-5f, 1e-4f}).ok);
     const auto r = tinyllm::compare(far, expected, 2, {1e-5f, 1e-4f});
     EXPECT_FALSE(r.ok);
@@ -81,7 +81,7 @@ TEST(Compare, NanIsAlwaysAMismatch) {
 TEST(CompareWithBounds, EachElementHasItsOwnBound) {
     const float expected[] = {1.0f, 2.0f, 3.0f};
     const float actual[] = {1.0f, 2.1f, 3.5f};
-    const float bounds[] = {0.0f, 0.2f, 0.25f};  // exacto, dentro (0,1 de 0,2), fuera (0,5 > 0,25)
+    const float bounds[] = {0.0f, 0.2f, 0.25f};
     const auto r = tinyllm::compare_with_bounds(actual, expected, bounds, 3);
     EXPECT_FALSE(r.ok);
     EXPECT_EQ(r.mismatches, 1u);
@@ -100,9 +100,6 @@ TEST(CompareWithBounds, ZeroBoundRequiresExactEquality) {
     EXPECT_TRUE(std::isinf(r.max_bound_ratio));
 }
 
-// El caso que motiva la cota por elemento: 100 − 99,99 suma términos de tamaño ~100 y da ~0,01.
-// Un error de redondeo de los sumandos (≈ 1e-5) es enorme frente a 0,01 (rtol lo rechaza), pero
-// pequeño frente a la magnitud de lo que se sumó (la cota lo acepta).
 TEST(CompareWithBounds, CancellationIsJudgedByTermMagnitude) {
     const float expected[] = {0.01f};
     const float actual[] = {0.01f + 4e-6f};
@@ -114,7 +111,7 @@ TEST(CompareWithBounds, CancellationIsJudgedByTermMagnitude) {
 TEST(CompareWithBounds, RoundingBoundGrowsWithSquareRootOfTerms) {
     const double one = tinyllm::rounding_bound(1, 1.0);
     EXPECT_DOUBLE_EQ(one, tinyllm::kRoundingSafety * tinyllm::kFloatEpsilon);
-    EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(0, 1.0), one);  // k < 1 cuenta como 1
+    EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(0, 1.0), one);
     EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(256, 1.0), 16.0 * one);
     EXPECT_DOUBLE_EQ(tinyllm::rounding_bound(256, 3.0), 48.0 * one);
 }

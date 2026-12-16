@@ -11,8 +11,6 @@
 
 namespace tinyllm::engine {
 
-// --- Disposición ------------------------------------------------------------------------------
-
 std::size_t WeightsLayout::add(std::string name, std::vector<std::size_t> shape) {
     TensorSlot slot;
     slot.name = std::move(name);
@@ -33,7 +31,6 @@ WeightsLayout::WeightsLayout(const ModelConfig& c) {
     const std::size_t N = static_cast<std::size_t>(c.max_seq_len);
     const std::size_t width = static_cast<std::size_t>(c.conv_width);
 
-    // Mismo orden que reference/model.py:ordered_tensors().
     tok_emb_ = add("tok_emb", {V, d});
     pos_emb_ = add("pos_emb", {N, d});
     for (int l = 0; l < c.n_layers; ++l) {
@@ -60,7 +57,6 @@ WeightsLayout::WeightsLayout(const ModelConfig& c) {
     ln_f_w_ = add("ln_f.w", {d});
     ln_f_b_ = add("ln_f.b", {d});
 
-    // La misma cuenta, hecha de dos formas independientes, tiene que coincidir.
     if (static_cast<std::int64_t>(total_) != c.num_parameters()) {
         throw std::logic_error("WeightsLayout: la disposición suma " + std::to_string(total_) +
                                " floats y ModelConfig::num_parameters() da " +
@@ -76,15 +72,12 @@ LayerWeights layer_weights(const WeightsLayout& layout, const float* base, int l
                         base + o.fc1_w,  base + o.fc1_b,  base + o.fc2_w,  base + o.fc2_b};
 }
 
-// --- Carga -------------------------------------------------------------------------------------
-
 namespace {
 
 [[noreturn]] void fail(const std::string& path, const std::string& why) {
     throw std::runtime_error("weights.bin '" + path + "': " + why);
 }
 
-// Los enteros de la cabecera se decodifican byte a byte: no dependen del orden del host.
 std::uint32_t read_u32_le(const unsigned char* p) {
     return std::uint32_t{p[0]} | (std::uint32_t{p[1]} << 8) | (std::uint32_t{p[2]} << 16) |
            (std::uint32_t{p[3]} << 24);
@@ -97,8 +90,6 @@ bool host_is_little_endian() {
     return first == 1;
 }
 
-// Límite de cordura para cada dimensión: evita desbordes al calcular el tamaño esperado con
-// un archivo corrupto (con dimensiones de hasta 2^24, d_ff · d_model sigue lejos de 2^63).
 constexpr std::int32_t kMaxDim = 1 << 24;
 
 ModelConfig config_from_header(const std::string& path, const unsigned char* h) {
@@ -113,7 +104,7 @@ ModelConfig config_from_header(const std::string& path, const unsigned char* h) 
     const char* names[7] = {"vocab", "d_model", "capas", "cabezas", "contexto", "ancho de la convolución",
                             "ventana"};
     for (int i = 0; i < 7; ++i) {
-        const std::int32_t min = (i == 6) ? 0 : 1;  // la ventana puede ser 0 (apagada)
+        const std::int32_t min = (i == 6) ? 0 : 1;
         if (v[i] < min || v[i] > kMaxDim) {
             fail(path, std::string(names[i]) + " = " + std::to_string(v[i]) + " fuera de rango");
         }
@@ -140,7 +131,7 @@ ModelConfig config_from_header(const std::string& path, const unsigned char* h) 
     return c;
 }
 
-}  // namespace
+}
 
 ModelWeights::ModelWeights(ModelConfig config, Tensor<float> storage)
     : config_(config), layout_(config), storage_(std::move(storage)) {}
@@ -157,7 +148,6 @@ ModelWeights ModelWeights::load(const std::string& path) {
     }
     const ModelConfig config = config_from_header(path, header);
 
-    // Tamaño exacto: detecta un archivo truncado, con bytes de sobra o de otra configuración.
     const std::uintmax_t actual = std::filesystem::file_size(path);
     const std::uintmax_t expected =
         kWeightsHeaderBytes + sizeof(float) * static_cast<std::uintmax_t>(config.num_parameters());
@@ -200,7 +190,6 @@ ModelWeights ModelWeights::from_data(const ModelConfig& config, const std::vecto
     return weights;
 }
 
-// Un NaN o Inf en los pesos indica una exportación corrupta: mejor fallar al cargar que en los logits.
 std::string ModelWeights::first_non_finite(const ModelWeights& w) {
     for (const TensorSlot& t : w.layout().tensors()) {
         const float* p = w.data() + t.offset;
@@ -213,4 +202,4 @@ std::string ModelWeights::first_non_finite(const ModelWeights& w) {
     return {};
 }
 
-}  // namespace tinyllm::engine
+}

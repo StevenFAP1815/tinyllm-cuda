@@ -15,7 +15,7 @@ void require(bool ok, const char* op, const std::string& what) {
     if (!ok) throw std::invalid_argument(std::string(op) + ": " + what);
 }
 
-}  // namespace
+}
 
 void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size,
            const float* pos_emb, int max_positions, int d, float* x) {
@@ -38,8 +38,6 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
     for (int r = 0; r < rows; ++r) {
         const float* xr = x + static_cast<std::size_t>(r) * d;
         float* yr = y + static_cast<std::size_t>(r) * d;
-        // Dos pasadas: E[x²] − E[x]² perdería precisión cuando la media es grande frente a la
-        // desviación (cancelación catastrófica).
         float sum = 0.0f;
         for (int c = 0; c < d; ++c) sum += xr[c];
         const float mean = sum / static_cast<float>(d);
@@ -55,11 +53,6 @@ void layernorm(const float* x, const float* w, const float* b, float* y, int row
 
 namespace {
 
-// Bloque de R filas × O salidas con R·O acumuladores independientes (register tiling).
-// Cada acumulador suma x[r][k] · W[o][k] para k = 0, 1, ..., in − 1 en ese orden y después el
-// sesgo, igual que linear_reference: el resultado es idéntico bit a bit. Lo que cambia es que el
-// procesador avanza R·O cadenas de sumas a la vez en lugar de esperar a cada suma (~4 ciclos), y
-// cada peso leído se usa en R filas.
 template <int R, int O>
 void linear_tile(const float* x, const float* W, const float* bias, float* y, int r, int o, int in, int out) {
     float acc[R][O] = {};
@@ -91,7 +84,6 @@ void linear_row_block(const float* x, const float* W, const float* bias, float* 
     for (; o < o1; ++o) linear_tile<R, 1>(x, W, bias, y, r, o, in, out);
 }
 
-// Todas las filas, salidas [o0, o1): bloques de 4 filas y luego las que sobran de a una.
 void linear_outputs(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out, int o0,
                     int o1) {
     int r = 0;
@@ -99,7 +91,7 @@ void linear_outputs(const float* x, const float* W, const float* bias, float* y,
     for (; r < rows; ++r) linear_row_block<1>(x, W, bias, y, r, in, out, o0, o1);
 }
 
-}  // namespace
+}
 
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out, ThreadPool* pool) {
     require(rows >= 0 && in > 0 && out > 0, "linear", "dimensiones inválidas");
@@ -107,10 +99,6 @@ void linear(const float* x, const float* W, const float* bias, float* y, int row
         linear_outputs(x, W, bias, y, rows, in, out, 0, out);
         return;
     }
-    // Cada hilo calcula un rango de salidas para todas las filas: sirve también al decode (una
-    // fila) y cada salida la suma un solo hilo en el mismo orden, así que el resultado no depende
-    // del número de hilos. Rangos en múltiplos de 16 floats (64 B): dos hilos no escriben en la
-    // misma línea de caché de y salvo en los bordes de fila.
     constexpr int kChunk = 16;
     const int blocks = (out + kChunk - 1) / kChunk;
     pool->parallel_for(0, static_cast<std::size_t>(blocks), [&](std::size_t b0, std::size_t b1) {
@@ -125,7 +113,6 @@ void linear_reference(const float* x, const float* W, const float* bias, float* 
         const float* xr = x + static_cast<std::size_t>(r) * in;
         float* yr = y + static_cast<std::size_t>(r) * out;
         for (int o = 0; o < out; ++o) {
-            // W es [out, in]: la fila o de W y la fila r de x son contiguas en memoria.
             const float* wo = W + static_cast<std::size_t>(o) * in;
             float acc = 0.0f;
             for (int k = 0; k < in; ++k) acc += xr[k] * wo[k];
@@ -146,13 +133,13 @@ void add(float* x, const float* y, std::size_t n) {
 void causal_conv1d(const float* x, const float* history, const float* w, const float* b, float* y,
                    int rows, int d, int width) {
     require(rows >= 0 && d > 0 && width > 0, "causal_conv1d", "dimensiones inválidas");
-    const int past = width - 1;  // filas anteriores que necesita cada salida
+    const int past = width - 1;
     for (int t = 0; t < rows; ++t) {
         float* yt = y + static_cast<std::size_t>(t) * d;
         for (int c = 0; c < d; ++c) {
             float acc = b[c];
             for (int j = 0; j < width; ++j) {
-                const int src = t - past + j;  // fila de entrada; negativa = antes de la fila 0
+                const int src = t - past + j;
                 float v;
                 if (src >= 0) {
                     v = x[static_cast<std::size_t>(src) * d + c];
@@ -170,9 +157,9 @@ void update_conv_history(float* history, const float* x, int rows, int d, int wi
     require(rows >= 1 && d > 0 && width > 0, "update_conv_history", "dimensiones inválidas");
     const int past = width - 1;
     for (int r = 0; r < past; ++r) {
-        const int s = rows + r;  // posición en [history; x]
+        const int s = rows + r;
         const float* src = s < past ? history + static_cast<std::size_t>(s) * d : x + static_cast<std::size_t>(s - past) * d;
-        std::copy(src, src + d, history + static_cast<std::size_t>(r) * d);  // src va después de r: no se pisa
+        std::copy(src, src + d, history + static_cast<std::size_t>(r) * d);
     }
 }
 
@@ -188,7 +175,6 @@ void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache,
 
 namespace {
 
-// Una consulta i y una cabeza h. scores: búfer de al menos n_keys floats, propio del hilo.
 void attend_one(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
                 int out_stride, const AttentionShape& s, float scale, int i, int h, float* scores) {
     const int pos = s.first_query_pos + i;
@@ -202,7 +188,6 @@ void attend_one(const float* q, int q_stride, const float* k, const float* v, in
         scores[j] = dot * scale;
         max_score = std::max(max_score, scores[j]);
     }
-    // Softmax restando el máximo: exp() nunca desborda y el resultado no cambia.
     float total = 0.0f;
     for (int j = first_key; j <= pos; ++j) {
         scores[j] = std::exp(scores[j] - max_score);
@@ -217,7 +202,7 @@ void attend_one(const float* q, int q_stride, const float* k, const float* v, in
     }
 }
 
-}  // namespace
+}
 
 void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
                float* out, int out_stride, const AttentionShape& s, ThreadPool* pool) {
@@ -231,8 +216,6 @@ void attention(const float* q, int q_stride, const float* k, const float* v, int
             "un paso entre filas es menor que n_heads · head_dim");
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(s.head_dim));
-    // Consulta por consulta: la matriz completa de puntuaciones (N × N por cabeza) no se guarda.
-    // Cada par (consulta, cabeza) es independiente y lo calcula un solo hilo, siempre igual.
     const auto run = [&](std::size_t p0, std::size_t p1) {
         std::vector<float> scores(static_cast<std::size_t>(std::max(s.n_keys, 1)));
         for (std::size_t p = p0; p < p1; ++p) {
@@ -247,8 +230,6 @@ void attention(const float* q, int q_stride, const float* k, const float* v, int
         pool->parallel_for(0, pairs, run);
     }
 }
-
-// ---- Decode en lote: las funciones de arriba, fila por fila (etapa 6) ----------------------------
 
 void embed_rows(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size,
                 const float* pos_emb, int max_positions, int d, float* x) {
@@ -279,4 +260,4 @@ void attention_rows(const float* q, int q_stride, const float* const* k, const f
                   out + static_cast<std::size_t>(i) * out_stride, out_stride, {1, pos[i] + 1, pos[i], n_heads, head_dim, window});
 }
 
-}  // namespace tinyllm::engine::cpu
+}

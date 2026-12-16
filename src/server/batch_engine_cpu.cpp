@@ -1,5 +1,3 @@
-// Motor en lote sobre CpuEngine (etapa 6): la referencia del servidor y la base de sus pruebas.
-
 #include <stdexcept>
 #include <string>
 
@@ -48,4 +46,4 @@ void CpuBatchEngine::decode(const std::vector<int>& slots, const std::vector<int
     }
 }
 
-}  // namespace tinyllm::server
+}

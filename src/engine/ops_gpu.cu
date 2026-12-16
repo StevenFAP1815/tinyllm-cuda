@@ -1,47 +1,3 @@
-// Operaciones del transformer en GPU: versiones naive (4.1, ADR-024) y optimizadas (4.3, ADR-026, ADR-028).
-//
-// Cada kernel es el gemelo de una función de ops_cpu.cpp. El reparto del trabajo:
-//
-//   embed, add, gelu, causal_conv1d   un hilo por elemento de la salida. Cada salida es
-//                                     independiente y hilos vecinos tocan direcciones vecinas:
-//                                     el acceso es coalescente (un warp, una transacción).
-//   layernorm                         un bloque por fila. La media y la varianza son sumas sobre
-//                                     toda la fila: cada hilo suma una parte y el bloque combina
-//                                     las partes en memoria compartida (reducción en árbol).
-//                                     Con un hilo por fila, el decode (1 fila) usaría 1 hilo.
-//   linear                            un hilo por salida (fila, o) con su producto punto completo.
-//                                     W es [out, in]: hilos vecinos (o, o + 1) leen W a `in`
-//                                     floats de distancia, así que el acceso a W NO es
-//                                     coalescente. Es a propósito: es la línea base que la 4.3
-//                                     mejora (linear_naive).
-//   linear (warp por salida, 4.3a)    un warp por salida: los 32 carriles se reparten k = carril,
-//                                     carril + 32, … y suman sus parciales con shuffles. Lee W y
-//                                     x de forma coalescente y lanza 32 veces más hilos, que es lo
-//                                     que le falta al decode (EXP-016: con 1 fila, la versión
-//                                     naive deja la latencia de memoria sin ocultar).
-//   linear (mosaicos, 4.3b)           un bloque por mosaico de la salida, con trozos de x y de W
-//                                     en memoria compartida: cada valor leído sirve a muchas
-//                                     salidas. Es lo que le falta al prefill (EXP-017: con muchas
-//                                     filas el warp por salida relee W desde la DRAM).
-//   attention                         un bloque por par (consulta, cabeza), con las tres fases de
-//                                     la CPU: puntuaciones (los hilos se reparten las claves),
-//                                     softmax (reducciones del máximo y de la suma) y suma
-//                                     ponderada de V (los hilos se reparten las columnas). Las
-//                                     puntuaciones viven en memoria compartida: la matriz N × N
-//                                     no se guarda en memoria global. Es la versión del prefill.
-//   attention (split-K, 4.3c)         para el decode: un warp por trozo de 32 claves con softmax en
-//                                     línea, y un kernel que une los trozos (ADR-029).
-//
-// Diferencias numéricas con la CPU (por eso las pruebas usan la cota de ADR-024, no igualdad):
-// las reducciones suman en otro orden, y nvcc fusiona `acc += a * b` en una FMA (un solo
-// redondeo), que g++ en x86-64 genérico no usa. Las funciones matemáticas son las de precisión
-// completa (expf, erff), no las intrínsecas rápidas (__expf), para no sumar otra diferencia.
-//
-// Reglas de cuda_compat.h: lanzar con TINYLLM_LAUNCH y ningún `return` antes de un __syncthreads
-// (los kernels con barreras usan guardas `if`).
-
-// La biblioteca estándar va antes que ops_gpu.h: en modo emulado, cuda_compat.h define macros
-// (__shared__, __device__, ...) que no deben alcanzar a otras cabeceras (ADR-019).
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -54,20 +10,13 @@ namespace tinyllm::engine::gpu {
 
 namespace {
 
-// Hilos por bloque. 256 (8 warps) es un punto de partida habitual: bloques bastante grandes para
-// esconder la latencia de memoria y bastante pequeños para que quepan varios por SM. Las
-// reducciones en árbol necesitan una potencia de 2.
 constexpr unsigned int kBlock = 256;
-// Atención: 128 hilos (4 warps). Al menos head_dim (64) para que la fase 3 sea una sola vuelta,
-// y no más, porque en decode cada bloque recorre pocas claves.
 constexpr unsigned int kAttentionBlock = 128;
 
 void require(bool ok, const char* op, const std::string& what) {
     if (!ok) throw std::invalid_argument(std::string(op) + " (GPU): " + what);
 }
 
-// Los errores de configuración (por ejemplo, demasiados hilos) aparecen al lanzar; los de
-// ejecución, al sincronizar. Aquí se revisan los primeros sin esperar a la GPU.
 void check_launch(const char* op) {
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -78,12 +27,6 @@ void check_launch(const char* op) {
 unsigned int blocks_for(std::size_t n, unsigned int block) {
     return static_cast<unsigned int>((n + block - 1) / block);
 }
-
-// --- Reducciones de bloque ------------------------------------------------------------------------
-// Todos los hilos del bloque llaman con su valor parcial y reciben el total. `buffer` es memoria
-// compartida de blockDim.x floats (potencia de 2). En cada paso la mitad de los hilos activos
-// suma el valor de su pareja: log₂(blockDim) pasos. La barrera final evita que un hilo vuelva a
-// escribir en `buffer` (en la siguiente reducción) antes de que todos hayan leído el resultado.
 
 __device__ float block_reduce_sum(float value, float* buffer) {
     buffer[threadIdx.x] = value;
@@ -109,8 +52,6 @@ __device__ float block_reduce_max(float value, float* buffer) {
     return result;
 }
 
-// --- Kernels elemento a elemento ------------------------------------------------------------------
-
 __global__ void embed_kernel(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size,
                              const float* pos_emb, int d, float* x) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -121,7 +62,7 @@ __global__ void embed_kernel(const int* tokens, int n, int first_pos, const floa
         if (t >= 0 && t < vocab_size) {
             x[idx] = tok_emb[static_cast<std::size_t>(t) * d + c] + pos_emb[static_cast<std::size_t>(first_pos + i) * d + c];
         } else {
-            x[idx] = NAN;  // token inválido: se ve en la salida en lugar de leer fuera del arreglo
+            x[idx] = NAN;
         }
     }
 }
@@ -140,8 +81,6 @@ __global__ void add_kernel(float* x, const float* y, std::size_t n) {
     if (idx < n) x[idx] += y[idx];
 }
 
-// Un hilo por (t, c). Los hilos vecinos son canales vecinos de la misma fila: leen x, history y
-// escriben y de forma coalescente. Los pesos w[c][j] son width floats por canal.
 __global__ void causal_conv1d_kernel(const float* x, const float* history, const float* w, const float* b, float* y,
                                      int rows, int d, int width) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -151,7 +90,7 @@ __global__ void causal_conv1d_kernel(const float* x, const float* history, const
         const int past = width - 1;
         float acc = b[c];
         for (int j = 0; j < width; ++j) {
-            const int src = t - past + j;  // negativa = antes de la fila 0: sale de la historia
+            const int src = t - past + j;
             float v = 0.0f;
             if (src >= 0) {
                 v = x[static_cast<std::size_t>(src) * d + c];
@@ -164,12 +103,6 @@ __global__ void causal_conv1d_kernel(const float* x, const float* history, const
     }
 }
 
-// --- LayerNorm: un bloque por fila ------------------------------------------------------------------
-// Dos pasadas como en la CPU (media y luego Σ(x − media)²): E[x²] − E[x]² perdería precisión
-// cuando la media es grande frente a la desviación. Cada hilo recorre las columnas c = tid,
-// tid + 256, ...: en cada vuelta el warp lee 32 floats seguidos (coalescente).
-// x == y está permitido: cada hilo escribe solo las columnas que él mismo leyó, y las escrituras
-// ocurren después de la última reducción (todas las lecturas de las pasadas anteriores terminaron).
 __global__ void layernorm_kernel(const float* x, const float* w, const float* b, float* y, int d, float eps) {
     __shared__ float buffer[kBlock];
     const std::size_t row = blockIdx.x;
@@ -191,10 +124,6 @@ __global__ void layernorm_kernel(const float* x, const float* w, const float* b,
     for (int c = threadIdx.x; c < d; c += blockDim.x) yr[c] = (xr[c] - mean) * inv_std * w[c] + b[c];
 }
 
-// --- Lineal: un hilo por salida ------------------------------------------------------------------
-// idx = r · out + o: los hilos de un warp comparten r (leen la misma fila de x, una dirección por
-// k para todo el warp) y tienen o consecutivos (escriben y de forma coalescente). Cada uno lee su
-// propia fila de W: 32 filas distintas por k, 32 transacciones donde una bastaría.
 __global__ void linear_naive_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                     int out) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -209,20 +138,6 @@ __global__ void linear_naive_kernel(const float* x, const float* W, const float*
     }
 }
 
-// Un warp por salida (4.3a, ADR-026). El warp w calcula la salida (r, o) = (w / out, w % out): el
-// carril l suma x[r][k]·W[o][k] para k = l, l + 32, …, así que en cada vuelta los 32 carriles leen
-// 32 floats seguidos de la fila de W (128 B, 4 sectores) y de la fila de x. Después, 5 pasos de
-// __shfl_down_sync dejan la suma del warp en el carril 0: los carriles se pasan valores por
-// registros, sin memoria compartida ni barreras de bloque. Un warp sin salida (el último bloque)
-// suma 0 y también hace los shuffles, porque los 32 carriles deben participar (regla 5 de
-// cuda_compat.h).
-//
-// Orden de los warps (etapa 6, EXP-022): los warps consecutivos son las filas de una misma salida
-// (o = warp / rows, r = warp % rows), no las salidas de una misma fila. Así, en el decode en lote,
-// los warps que leen la fila o de W corren a la vez en el mismo bloque y W baja de la DRAM una vez
-// por paso; con el orden anterior, cada fila del lote recorría W entera y, si W no cabe en L2,
-// la releía de la DRAM: con 4 filas el paso del 154 M costaba 3× el de 1 fila. La suma de cada
-// salida no cambia (mismo resultado bit a bit).
 constexpr unsigned int kWarpsPerBlock = kBlock / 32;
 __global__ void linear_warp_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                    int out) {
@@ -241,27 +156,9 @@ __global__ void linear_warp_kernel(const float* x, const float* W, const float* 
     if (valid && lane == 0) y[r * out + o] = bias != nullptr ? acc + bias[o] : acc;
 }
 
-// --- Lineal con mosaicos en memoria compartida (4.3b, ADR-028) -----------------------------------
-// Con muchas filas, el warp por salida relee la fila de W una vez por cada fila de x: con d = 1024
-// y 256 filas lee W 295 veces desde la DRAM (EXP-017), porque W no cabe en L2. Un bloque calcula
-// en cambio un mosaico de la salida (BM filas × BN salidas): copia a memoria compartida un trozo
-// de x (BM × BK) y uno de W (BN × BK), y cada valor copiado sirve a BN (o BM) salidas del mosaico.
-// W se lee rows / BM veces en lugar de rows veces.
-//
-// Cada salida suma k en orden creciente (0, 1, …, in − 1), como cpu::linear: la única diferencia
-// con la CPU es la FMA. Los bordes (filas, salidas o k fuera de rango) se cargan como ceros, y
-// todos los hilos recorren los mismos trozos de k y llegan a cada barrera (regla 4 de
-// cuda_compat.h). Los mosaicos se numeran con un índice lineal (blockIdx.x) para no depender de
-// grillas 2D.
-
-// Versión 1: mosaico de 32 × 32, k de a 32, 1024 hilos y una salida por hilo. El hilo (ty, tx)
-// calcula y[fila ty][salida tx] del mosaico.
 constexpr int kTile = 32;
 __global__ void linear_tiled_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                     int out) {
-    // +1 de relleno: sin él, ws[tx][kk] con tx = 0..31 caería 32 veces en el mismo banco (la fila
-    // mide 32 floats = 32 bancos) y las 32 lecturas del warp irían en serie. Con filas de 33, la
-    // dirección tx·33 + kk cae en el banco (tx + kk) mod 32: uno distinto por carril.
     __shared__ float xs[kTile][kTile + 1];
     __shared__ float ws[kTile][kTile + 1];
 
@@ -275,32 +172,22 @@ __global__ void linear_tiled_kernel(const float* x, const float* W, const float*
 
     float acc = 0.0f;
     for (int k0 = 0; k0 < in; k0 += kTile) {
-        // Carga coalescente: los 32 carriles de un warp (mismo ty, tx consecutivos) leen 32 floats
-        // seguidos de una fila de x y de una fila de W.
         const int k = k0 + tx;
-        const int wr = col0 + ty;  // la fila ty del trozo de W es la salida col0 + ty
+        const int wr = col0 + ty;
         xs[ty][tx] = (r < rows && k < in) ? x[static_cast<std::size_t>(r) * in + k] : 0.0f;
         ws[ty][tx] = (wr < out && k < in) ? W[static_cast<std::size_t>(wr) * in + k] : 0.0f;
-        __syncthreads();  // el trozo completo antes de usarlo
-        // xs[ty][kk] es la misma dirección para todo el warp (se difunde en una lectura).
+        __syncthreads();
         for (int kk = 0; kk < kTile; ++kk) acc += xs[ty][kk] * ws[tx][kk];
-        __syncthreads();  // nadie sobrescribe el trozo mientras otro hilo todavía lo lee
+        __syncthreads();
     }
     if (r < rows && o < out) y[static_cast<std::size_t>(r) * out + o] = bias != nullptr ? acc + bias[o] : acc;
 }
 
-// Versión 2: mosaico de 64 × 64, k de a 16, 256 hilos y 4 × 4 salidas por hilo (bloqueo en
-// registros). El hilo (ty, tx), con tx = t mod 16 y ty = t / 16, calcula las filas ty + 16·i y las
-// salidas tx + 16·j (i, j = 0..3). En cada kk carga 4 valores de x y 4 de W en registros y hace
-// 16 FMA con ellos: 8 lecturas de memoria compartida por 16 FMA, contra 2 por 1 en la versión 1.
 constexpr int kTile4 = 64;
 constexpr int kTileK4 = 16;
 constexpr int kThreads4 = 256;
 __global__ void linear_tiled4x4_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                        int out) {
-    // Guardados traspuestos ([k][fila]) para que el bucle interno lea filas contiguas, con una
-    // columna de relleno: la carga escribe xs[k][m] con k = 0..15 y dos m vecinos por warp, y con
-    // filas de 65 esas 32 escrituras caen en bancos (k + m) mod 32, a lo sumo 2 por banco.
     __shared__ float xs[kTileK4][kTile4 + 1];
     __shared__ float ws[kTileK4][kTile4 + 1];
 
@@ -313,8 +200,6 @@ __global__ void linear_tiled4x4_kernel(const float* x, const float* W, const flo
 
     float acc[4][4] = {};
     for (int k0 = 0; k0 < in; k0 += kTileK4) {
-        // Cada trozo tiene 64 × 16 = 1024 floats: 4 por hilo. El elemento e va a la fila e / 16 y
-        // a k = e mod 16, así 16 carriles seguidos leen 16 floats seguidos (64 B) de una fila.
         for (int l = 0; l < 4; ++l) {
             const int e = t + kThreads4 * l;
             const int m = e / kTileK4;
@@ -335,7 +220,6 @@ __global__ void linear_tiled4x4_kernel(const float* x, const float* W, const flo
         }
         __syncthreads();
     }
-    // Escritura: 16 carriles seguidos escriben 16 salidas seguidas de una fila.
     for (int i = 0; i < 4; ++i) {
         const int r = row0 + ty + 16 * i;
         for (int j = 0; j < 4; ++j) {
@@ -346,11 +230,6 @@ __global__ void linear_tiled4x4_kernel(const float* x, const float* W, const flo
     }
 }
 
-// --- Caché: historia de la convolución y K/V ---------------------------------------------------
-// Historia: un hilo por columna c recorre las filas r = 0 .. past − 1 en orden, como el bucle de
-// la CPU. La fila r se lee de la posición rows + r > r de [history; x], así que un hilo nunca lee
-// algo que él mismo ya sobrescribió, y ningún otro hilo toca su columna: sin carreras y sin
-// barreras. Hilos vecinos leen y escriben columnas vecinas (coalescente).
 __global__ void update_conv_history_kernel(float* history, const float* x, int rows, int d, int past) {
     const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (c < d) {
@@ -362,7 +241,6 @@ __global__ void update_conv_history_kernel(float* history, const float* x, int r
     }
 }
 
-// K y V: un hilo por (fila, columna) de K; el mismo hilo copia la columna de V. qkv tiene paso 3d.
 __global__ void store_kv_kernel(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < static_cast<std::size_t>(rows) * d) {
@@ -374,9 +252,6 @@ __global__ void store_kv_kernel(const float* qkv, int rows, int d, float* k_cach
     }
 }
 
-// --- Atención: un bloque por (consulta, cabeza) ---------------------------------------------------
-// blockIdx.x = i · n_heads + h. `scores` (memoria compartida dinámica) guarda una puntuación por
-// clave visible: la clave j va en scores[j − first_key].
 __global__ void attention_kernel(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
                                  float* out, int out_stride, int n_heads, int head_dim, int first_query_pos,
                                  int window, float scale) {
@@ -390,7 +265,6 @@ __global__ void attention_kernel(const float* q, int q_stride, const float* k, c
     const int n_visible = pos - first_key + 1;
     const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * head_dim;
 
-    // Fase 1: puntuaciones. Cada hilo calcula las de las claves j = first_key + tid, + 128, ...
     float local_max = -INFINITY;
     for (int s = threadIdx.x; s < n_visible; s += blockDim.x) {
         const float* kj = k + static_cast<std::size_t>(first_key + s) * kv_stride + h * head_dim;
@@ -401,17 +275,13 @@ __global__ void attention_kernel(const float* q, int q_stride, const float* k, c
     }
     const float max_score = block_reduce_max(local_max, buffer);
 
-    // Fase 2: softmax restando el máximo (exp nunca desborda). Cada hilo exponencia sus propias
-    // claves, así que no hace falta barrera entre la fase 1 y esta escritura.
     float local_sum = 0.0f;
     for (int s = threadIdx.x; s < n_visible; s += blockDim.x) {
         scores[s] = expf(scores[s] - max_score);
         local_sum += scores[s];
     }
-    const float total = block_reduce_sum(local_sum, buffer);  // su barrera publica todos los scores
+    const float total = block_reduce_sum(local_sum, buffer);
 
-    // Fase 3: cada hilo calcula columnas e = tid, tid + 128, ... de la salida, recorriendo todas
-    // las claves. Hilos vecinos leen columnas vecinas de V (coalescente).
     for (int e = threadIdx.x; e < head_dim; e += blockDim.x) {
         float acc = 0.0f;
         for (int s = 0; s < n_visible; ++s) {
@@ -422,28 +292,13 @@ __global__ void attention_kernel(const float* q, int q_stride, const float* k, c
     }
 }
 
-// --- Atención con las claves repartidas (split-K, 4.3c, ADR-029) ----------------------------------
-// Un warp (bloque de 32 hilos) por (trozo de kAttentionSplitKeys claves, consulta, cabeza):
-// blockIdx.x = trozo, blockIdx.y = i · n_heads + h. En el decode hay 1 consulta, así que el kernel
-// naive lanza solo n_heads bloques; repartir las claves multiplica los bloques por el número de
-// trozos (hasta 64 con 2048 claves).
-//
-// Softmax en línea: el warp recorre sus claves una a una llevando m (máximo visto), l (Σ exp(s − m))
-// y o (Σ exp(s − m) · v, sin normalizar). Si llega un máximo nuevo, lo acumulado se reescala por
-// exp(m_viejo − m_nuevo). Así no hace falta guardar las puntuaciones (no hay límite de claves).
-// Cada clave: los 32 carriles se reparten las columnas de q·k (lectura coalescente de la fila de K)
-// y la suman con shuffles en mariposa (__shfl_xor_sync deja la suma en todos los carriles).
-// Salida: un parcial (o[head_dim], m, l) por trozo en `partial`; attention_combine_kernel los une.
-constexpr int kMaxColsPerLane = 4;  // head_dim <= 128
+constexpr int kMaxColsPerLane = 4;
 
-// El trabajo de un warp: el trozo `split` de las claves visibles de la consulta qi y la cabeza h,
-// sobre k y v (paso kv_stride); escribe (o[head_dim], m, l) en out. Lo usan la atención de una
-// secuencia y la del decode en lote.
 __device__ void attention_split_chunk(const float* qi, const float* k, const float* v, int kv_stride, int h,
                                       int head_dim, int first_key, int n_visible, int split, float scale, float* out) {
     const int lane = static_cast<int>(threadIdx.x);
     const int begin = split * kAttentionSplitKeys;
-    const int end = min(begin + kAttentionSplitKeys, n_visible);  // trozo vacío si begin >= n_visible
+    const int end = min(begin + kAttentionSplitKeys, n_visible);
     float qr[kMaxColsPerLane], o[kMaxColsPerLane];
     for (int c = 0; c < kMaxColsPerLane; ++c) {
         const int e = lane + 32 * c;
@@ -461,7 +316,7 @@ __device__ void attention_split_chunk(const float* qi, const float* k, const flo
         for (int offset = 16; offset > 0; offset /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, offset);
         const float score = dot * scale;
         const float m_new = fmaxf(m, score);
-        const float corr = expf(m - m_new);  // la primera vez exp(−inf) = 0
+        const float corr = expf(m - m_new);
         const float p = expf(score - m_new);
         l = l * corr + p;
         for (int c = 0; c < kMaxColsPerLane; ++c) {
@@ -493,7 +348,6 @@ __global__ void attention_split_kernel(const float* q, int q_stride, const float
                           partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2));
 }
 
-// Decode en lote (etapa 6): la fila i tiene su propia caché (k[i], v[i]) y su posición pos[i].
 __global__ void attention_rows_split_kernel(const float* q, int q_stride, const float* const* k,
                                             const float* const* v, int kv_stride, const int* pos, float* partial,
                                             int n_heads, int head_dim, int window, float scale, int n_splits) {
@@ -507,8 +361,6 @@ __global__ void attention_rows_split_kernel(const float* q, int q_stride, const 
                           partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2));
 }
 
-// ---- Decode en lote: un hilo por elemento (fila i, columna c) -----------------------------------
-
 __global__ void embed_rows_kernel(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size,
                                   const float* pos_emb, int d, float* x) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -521,8 +373,6 @@ __global__ void embed_rows_kernel(const int* tokens, const int* pos, int rows, c
     }
 }
 
-// Mismo orden de suma que cpu::causal_conv1d con rows = 1: sesgo, historia (de la más antigua a
-// la más reciente) y la fila actual.
 __global__ void conv_rows_kernel(const float* x, const float* const* history, const float* w, const float* b,
                                  float* y, int rows, int d, int width) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -538,7 +388,6 @@ __global__ void conv_rows_kernel(const float* x, const float* const* history, co
     }
 }
 
-// Corre la historia una fila y agrega x al final; un hilo por columna recorre las filas en orden.
 __global__ void update_history_rows_kernel(float* const* history, const float* x, int rows, int d, int width) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < static_cast<std::size_t>(rows) * d && width > 1) {
@@ -560,9 +409,6 @@ __global__ void store_kv_rows_kernel(const float* qkv, int rows, int d, float* c
         v_cache[i][dst] = row[2 * d + c];
     }
 }
-// Une los trozos de cada (consulta, cabeza): con M = max m_s, cada trozo pesa w_s = exp(m_s − M);
-// salida = Σ w_s · o_s / Σ w_s · l_s. Un bloque por (consulta, cabeza), un hilo por columna. Los
-// trozos vacíos (m = −inf, l = 0) pesan 0.
 __global__ void attention_combine_kernel(const float* partial, float* out, int out_stride, int n_heads, int head_dim,
                                          int n_splits) {
     const int qh = static_cast<int>(blockIdx.x);
@@ -582,9 +428,7 @@ __global__ void attention_combine_kernel(const float* partial, float* out, int o
     }
 }
 
-}  // namespace
-
-// --- Lanzadores: validan como la versión CPU y lanzan sin esperar ---------------------------------
+}
 
 void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vocab_size, const float* pos_emb,
            int max_positions, int d, float* x, cudaStream_t stream) {
@@ -593,7 +437,7 @@ void embed(const int* tokens, int n, int first_pos, const float* tok_emb, int vo
             "la posición " + std::to_string(first_pos + n - 1) + " supera el contexto " +
                 std::to_string(max_positions));
     const std::size_t total = static_cast<std::size_t>(n) * d;
-    if (total == 0) return;  // una grilla de 0 bloques es una configuración inválida
+    if (total == 0) return;
     TINYLLM_LAUNCH(embed_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, tokens, n, first_pos,
                    tok_emb, vocab_size, pos_emb, d, x);
     check_launch("embed");
@@ -621,7 +465,7 @@ void linear_naive(const float* x, const float* W, const float* bias, float* y, i
 void linear_warp(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
                  cudaStream_t stream) {
     require(rows >= 0 && in > 0 && out > 0, "linear_warp", "dimensiones inválidas");
-    const std::size_t total = static_cast<std::size_t>(rows) * out;  // un warp por salida
+    const std::size_t total = static_cast<std::size_t>(rows) * out;
     if (total == 0) return;
     TINYLLM_LAUNCH(linear_warp_kernel, dim3(blocks_for(total, kWarpsPerBlock)), dim3(kBlock), 0, stream, x, W, bias,
                    y, rows, in, out);
@@ -652,15 +496,13 @@ void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y
 
 std::size_t l2_cache_bytes() {
 #if TINYLLM_CUDA_EMULATED
-    // La emulación no tiene caché L2 ni la informa: se usa la de la T4, así gpu::linear elige el
-    // mismo camino que en Colab y las pruebas recorren lo mismo en los dos modos.
     return kT4L2CacheBytes;
 #else
     static const std::size_t bytes = [] {
         int device = 0, value = 0;
         if (cudaGetDevice(&device) != cudaSuccess ||
             cudaDeviceGetAttribute(&value, cudaDevAttrL2CacheSize, device) != cudaSuccess || value <= 0) {
-            cudaGetLastError();  // sin el dato, el de la T4 (la GPU de las mediciones)
+            cudaGetLastError();
             return kT4L2CacheBytes;
         }
         return static_cast<std::size_t>(value);
@@ -670,11 +512,6 @@ std::size_t l2_cache_bytes() {
 }
 
 bool linear_uses_tiles(int rows, int in, int out) {
-    // El warp por salida solo sufre cuando relee W desde la DRAM, y eso pasa cuando W no cabe en
-    // L2 (EXP-017). Si cabe, aguanta muchas más filas antes de que los mosaicos ganen (EXP-019:
-    // 8–16 filas con W de 12–17 MB, 32–256 con W de ~1 MB). "Cabe" es ocupar como mucho la mitad
-    // de la L2: la L2 también guarda x, y y lo que dejaron los otros kernels, y una W del tamaño
-    // exacto de la L2 (la proyección de salida de d = 1024, 4 MB) se comportó como si no cupiera.
     const std::size_t w_bytes = static_cast<std::size_t>(in) * static_cast<std::size_t>(out) * sizeof(float);
     const int min_rows = w_bytes > l2_cache_bytes() / 2 ? kTiledMinRowsLargeW : kTiledMinRowsSmallW;
     return rows >= min_rows;
@@ -682,8 +519,6 @@ bool linear_uses_tiles(int rows, int in, int out) {
 
 void linear(const float* x, const float* W, const float* bias, float* y, int rows, int in, int out,
             cudaStream_t stream) {
-    // Pocas filas (el decode): el warp por salida, que lee W a ~240 GB/s (EXP-018). Muchas (el
-    // prefill): los mosaicos, que leen W rows / 64 veces en lugar de rows (ADR-028).
     if (linear_uses_tiles(rows, in, out))
         linear_tiled4x4(x, W, bias, y, rows, in, out, stream);
     else
@@ -714,7 +549,7 @@ void causal_conv1d(const float* x, const float* history, const float* w, const f
 
 void update_conv_history(float* history, const float* x, int rows, int d, int width, cudaStream_t stream) {
     require(rows >= 1 && d > 0 && width > 0, "update_conv_history", "dimensiones inválidas");
-    if (width == 1) return;  // sin historia
+    if (width == 1) return;
     TINYLLM_LAUNCH(update_conv_history_kernel, dim3(blocks_for(static_cast<std::size_t>(d), kBlock)), dim3(kBlock), 0,
                    stream, history, x, rows, d, width - 1);
     check_launch("update_conv_history");
@@ -731,8 +566,6 @@ void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache,
 
 namespace {
 
-// Validación común de las versiones de la atención; devuelve las claves visibles de la última
-// consulta (la que más ve: todo el prefijo, o `window` claves).
 int validate_attention(const AttentionShape& s, int q_stride, int kv_stride, int out_stride) {
     require(s.n_queries >= 0 && s.n_heads > 0 && s.head_dim > 0 && s.first_query_pos >= 0 && s.window >= 0,
             "attention", "dimensiones inválidas");
@@ -747,7 +580,7 @@ int validate_attention(const AttentionShape& s, int q_stride, int kv_stride, int
 
 int split_count(int max_visible) { return (max_visible + kAttentionSplitKeys - 1) / kAttentionSplitKeys; }
 
-}  // namespace
+}
 
 std::size_t attention_split_workspace_floats(int n_queries, int n_heads, int head_dim, int max_visible_keys) {
     return static_cast<std::size_t>(n_queries) * n_heads * split_count(max_visible_keys) * (head_dim + 2);
@@ -803,8 +636,6 @@ void attention_naive(const float* q, int q_stride, const float* k, const float* 
                    kv_stride, out, out_stride, s.n_heads, s.head_dim, s.first_query_pos, s.window, scale);
     check_launch("attention");
 }
-
-// ---- Decode en lote (etapa 6, ADR-032) ------------------------------------------------------------
 
 void embed_rows(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size, const float* pos_emb,
                 int d, float* x, cudaStream_t stream) {
@@ -874,4 +705,4 @@ void attention_rows(const float* q, int q_stride, const float* const* k, const f
 
 bool available() { return cuda_compat::device_available(); }
 
-}  // namespace tinyllm::engine::gpu
+}

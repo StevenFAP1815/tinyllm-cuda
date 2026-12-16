@@ -1,15 +1,3 @@
-// Pruebas del motor en GPU (4.2): GpuEngine contra CpuEngine en modelos diminutos con pesos
-// aleatorios. La comparación con PyTorch, con los modelos exportados, es la del notebook 09.
-//
-// Tolerancia: error absoluto máximo de los logits <= 1e-3, el criterio de la validación contra
-// PyTorch (3.4). Los kernels ya se comparan uno a uno con su cota por elemento (test_ops_gpu); aquí
-// se busca otra clase de error: un paso mal encadenado (caché, historia, posiciones, desplazamientos
-// de los pesos), que da diferencias del tamaño de los logits mismos.
-//
-// El decode se compara con "teacher forcing": los dos motores reciben en cada paso el mismo token
-// (el que eligió la CPU). Si cada uno siguiera su propio greedy, un casi empate entre los dos
-// mejores logits podría hacerlos divergir sin que haya un error, y desde ahí todo sería distinto.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -80,9 +68,6 @@ protected:
     }
 };
 
-// Prefill de cada largo (1 token, intermedio y el contexto completo) y luego decode hasta llenar
-// la caché, comparando los logits de cada paso. Imprime el peor error (lo lee el notebook 09).
-// `kernels`: los optimizados (por defecto) o los naive de la 4.1 (ADR-026).
 void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& what,
                        GpuKernels kernels = GpuKernels::optimized) {
     const ModelWeights w = random_model(c);
@@ -98,7 +83,7 @@ void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& 
     EXPECT_LE(worst, kTolerance) << what << ", prefill";
     int steps = 0;
     while (!cpu_cache.full()) {
-        const int token = argmax(lc, c.vocab_size);  // el mismo token para los dos (teacher forcing)
+        const int token = argmax(lc, c.vocab_size);
         lc = cpu.decode_step(token, cpu_cache);
         lg = gpu.decode_step(token, gpu_cache);
         const double e = max_abs_diff(lg, lc, c.vocab_size);
@@ -112,7 +97,6 @@ void check_against_cpu(const ModelConfig& c, int prompt_len, const std::string& 
 
 TEST_F(EngineGpu, PrefillAndDecodeMatchCpu) {
     for (int n : {1, 5, 12}) check_against_cpu(tiny_config(), n, "causal");
-    // Los kernels naive también se siguen probando: son la línea base de cada medición.
     for (int n : {1, 5}) check_against_cpu(tiny_config(), n, "causal, naive", GpuKernels::naive);
 }
 
@@ -121,7 +105,6 @@ TEST_F(EngineGpu, SlidingWindowMatchesCpu) {
 }
 
 TEST_F(EngineGpu, LargerShapeWithPartialBlocksMatchesCpu) {
-    // d = 48 y d_ff = 192: ni d ni la lineal llenan un bloque de 256 hilos; 3 capas, 3 cabezas.
     ModelConfig c = tiny_config();
     c.d_model = 48;
     c.n_heads = 3;
@@ -132,9 +115,6 @@ TEST_F(EngineGpu, LargerShapeWithPartialBlocksMatchesCpu) {
 }
 
 TEST_F(EngineGpu, LongPromptUsesTheTiledLinear) {
-    // Un prompt largo pasa las lineales del prefill a los mosaicos (ADR-028); el decode que sigue
-    // vuelve al warp por salida. Las W del modelo diminuto caben en L2: hacen falta
-    // kTiledMinRowsSmallW filas.
     namespace gpu = tinyllm::engine::gpu;
     ModelConfig c = tiny_config();
     const int prompt = gpu::kTiledMinRowsSmallW + 4;
@@ -148,7 +128,6 @@ TEST_F(EngineGpu, GreedyStopsWhenTheContextIsFull) {
     const ModelWeights w = random_model(c);
     GpuEngine gpu(w);
     const auto prompt = random_tokens(9, c.vocab_size);
-    // Caben 12 posiciones: 3 decodes más y el último token se devuelve sin procesarlo.
     EXPECT_EQ(gpu.generate_greedy(prompt, 50).size(), 4u);
     EXPECT_EQ(gpu.generate_greedy(prompt, 2).size(), 2u);
 }
@@ -163,7 +142,7 @@ TEST_F(EngineGpu, ResetCacheGivesTheSameLogitsAgain) {
     const std::vector<float> first(p, p + c.vocab_size);
     gpu.decode_step(1, cache);
     cache.reset();
-    gpu.prefill(b.data(), 4, cache);  // otra secuencia entre medio: la historia debe volver a ceros
+    gpu.prefill(b.data(), 4, cache);
     cache.reset();
     p = gpu.prefill(a.data(), 6, cache);
     EXPECT_EQ(std::vector<float>(p, p + c.vocab_size), first);
@@ -179,8 +158,8 @@ TEST_F(EngineGpu, RejectsInvalidInputs) {
     EXPECT_THROW(gpu.prefill(bad.data(), 0, cache), std::invalid_argument);
     const auto full = random_tokens(c.max_seq_len, c.vocab_size);
     gpu.prefill(full.data(), c.max_seq_len, cache);
-    EXPECT_THROW(gpu.prefill(full.data(), 1, cache), std::invalid_argument);  // caché no vacía
-    EXPECT_THROW(gpu.decode_step(0, cache), std::runtime_error);              // caché llena
+    EXPECT_THROW(gpu.prefill(full.data(), 1, cache), std::invalid_argument);
+    EXPECT_THROW(gpu.decode_step(0, cache), std::runtime_error);
     ModelConfig other = c;
     other.d_model = 24;
     other.head_dim = 12;
@@ -188,9 +167,6 @@ TEST_F(EngineGpu, RejectsInvalidInputs) {
     EXPECT_THROW(gpu.prefill(full.data(), 1, wrong), std::invalid_argument);
 }
 
-// Decode en lote (etapa 6): 4 secuencias con prompts de largos distintos avanzan juntas con
-// decode_batch; cada paso debe dar, fila por fila, los logits de CpuEngine::decode_step sobre su
-// propia caché. Cuando una secuencia llena su caché sale del lote (el lote se achica).
 void check_batch_against_cpu(const ModelConfig& c, const std::string& what) {
     const ModelWeights w = random_model(c);
     CpuEngine cpu(w);
@@ -228,7 +204,7 @@ void check_batch_against_cpu(const ModelConfig& c, const std::string& what) {
             const double e = max_abs_diff(lg.data() + static_cast<std::size_t>(r) * c.vocab_size, lc, c.vocab_size);
             EXPECT_LE(e, kTolerance) << what << ", secuencia " << s << " en la posición " << cpu_caches[s].pos() - 1;
             worst = std::max(worst, e);
-            next[s] = argmax(lc, c.vocab_size);  // teacher forcing con el token de la CPU
+            next[s] = argmax(lc, c.vocab_size);
             EXPECT_EQ(gpu_caches[s].pos(), cpu_caches[s].pos());
         }
         ++steps;
@@ -253,4 +229,4 @@ TEST_F(EngineGpu, DecodeBatchRejectsFullCachesAndBadSizes) {
     gpu.prefill(prompt.data(), c.max_seq_len, cache);
     EXPECT_THROW(gpu.decode_batch(&token, caches, 1), std::runtime_error);
 }
-}  // namespace
+}

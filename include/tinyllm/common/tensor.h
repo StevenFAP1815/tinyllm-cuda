@@ -1,9 +1,4 @@
 #pragma once
-// Tensor denso en memoria del host, fila mayor (row-major), con memoria alineada a 64 bytes
-// (una línea de caché; permite cargas vectoriales alineadas en los kernels CPU).
-//
-// Es deliberadamente simple: dueño de sus datos, sin vistas ni broadcasting. Los kernels
-// reciben punteros crudos y dimensiones; el Tensor solo administra memoria y forma.
 
 #include <algorithm>
 #include <cstddef>
@@ -17,7 +12,6 @@
 
 namespace tinyllm {
 
-// Asignador alineado para std::vector.
 template <typename T, std::size_t Alignment = 64>
 struct AlignedAllocator {
     using value_type = T;
@@ -30,8 +24,6 @@ struct AlignedAllocator {
     template <typename U>
     AlignedAllocator(const AlignedAllocator<U, Alignment>&) noexcept {}
 
-    // operator new con alineación (C++17) es portable: std::aligned_alloc no existe en la
-    // biblioteca de C de Windows (P-009). Lanza std::bad_alloc si no hay memoria.
     T* allocate(std::size_t n) {
         return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{Alignment}));
     }
@@ -71,7 +63,6 @@ public:
     T& operator[](std::size_t i) { return data_[i]; }
     const T& operator[](std::size_t i) const { return data_[i]; }
 
-    // Acceso por índices con comprobación de rango: (i), (i, j), (i, j, k), ...
     template <typename... Index>
     T& at(Index... idx) {
         return data_[offset({static_cast<std::size_t>(idx)...})];
@@ -81,11 +72,9 @@ public:
         return data_[offset({static_cast<std::size_t>(idx)...})];
     }
 
-    // Puntero al inicio de la fila i de un tensor 2D o más (primera dimensión).
     T* row(std::size_t i) { return data_.data() + i * row_stride(); }
     const T* row(std::size_t i) const { return data_.data() + i * row_stride(); }
 
-    // Cambia la forma sin mover datos; el número de elementos debe coincidir.
     void reshape(Shape shape) {
         if (count(shape) != numel()) throw std::invalid_argument("Tensor::reshape: numel distinto");
         shape_ = std::move(shape);
@@ -127,4 +116,4 @@ private:
     std::vector<T, AlignedAllocator<T>> data_;
 };
 
-}  // namespace tinyllm
+}

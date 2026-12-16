@@ -1,19 +1,3 @@
-// Mide el tokenizer (etapa 7, medición 5 y escenario S6): entrenar el BPE y codificar el corpus en
-// CPU-seq, CPU-mt y GPU.
-//
-//   bench_tokenizer --corpus train.txt --out DIR [--merges 256,512,768] [--threads 2]
-//                   [--sizes 16384,131072,1048576,0] [--warmup 2] [--runs 10] [--train-runs 3]
-//
-// 1. Entrenamiento con cada número de --merges (vocabulario 256 + fusiones) sobre todo el corpus:
-//    train_bpe, train_bpe_mt y train_bpe_gpu. CPU-seq tarda segundos: --train-runs corridas tras 1
-//    de calentamiento (el número queda en el CSV). Las tres deben dar las mismas fusiones.
-// 2. encode con el tokenizer de más fusiones sobre los primeros --sizes bytes del corpus (0 = todo):
-//    encode, encode_mt y encode_gpu (de punta a punta: subir el texto, las fusiones y bajar los
-//    tokens; también el tiempo de cada fase). Los tres deben dar los mismos tokens.
-//
-// CPU con steady_clock y GPU con eventos CUDA, mediana tras el calentamiento (ADR-009). Escribe
-// DIR/tokenizer.csv y DIR/tokenizer.env.json. Sin GPU corre emulado: solo para comprobar que funciona.
-
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -110,7 +94,7 @@ void report(bench::CsvWriter& csv, const bench::Record& r, const char* extra = "
     std::fflush(stdout);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
@@ -124,7 +108,6 @@ int main(int argc, char** argv) {
         const std::string threads = ";threads=" + std::to_string(a.threads);
         std::printf("corpus: %zu bytes · CPU-mt con %d hilos\n\n== entrenamiento ==\n", text.size(), a.threads);
 
-        // ---- 1. Entrenamiento ----
         Tokenizer tok;
         const bench::MeasureConfig slow{1, a.train_runs};
         for (int m : a.merges) {
@@ -158,7 +141,6 @@ int main(int argc, char** argv) {
             tok = Tokenizer::from_training(seq);
         }
 
-        // ---- 2. encode ----
         std::printf("\n== encode (vocabulario %zu) ==\n", tok.vocab_size());
         for (long size : a.sizes) {
             const std::string_view part =
@@ -174,7 +156,7 @@ int main(int argc, char** argv) {
             r.impl = "CPU-seq";
             r.config = cfg;
             r.stats = bench::measure_cpu([&] { seq = tok.encode(part); }, a.cfg);
-            r.gbps = mb / r.stats.median;  // GB/s = MB/ms
+            r.gbps = mb / r.stats.median;
             std::snprintf(extra, sizeof extra, "  %.1f MB/s", mb / r.stats.median * 1e3);
             report(csv, r, extra);
 

@@ -1,13 +1,3 @@
-// Pruebas de las operaciones del motor en CPU (3.2).
-//
-// Dos tipos de prueba:
-//   - Contra una referencia ingenua en double, escrita aquí directamente de la fórmula de
-//     reference/model.py. Tolerancia: la de compare() (atol 1e-5, rtol 1e-4). El error de sumar K
-//     productos en float crece como √K · ε; con K = 4096 (fc2 del modelo más grande) y
-//     ε = 1,2e-7 queda en ~8e-6 relativo, unas 10 veces por debajo.
-//   - Propiedades que detectan errores de significado y no de redondeo: causalidad, ventana,
-//     equivalencia entre procesar todo de una vez y paso a paso (lo que usará el decode).
-
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -40,8 +30,6 @@ std::vector<float> to_float(const std::vector<double>& v) { return {v.begin(), v
         const auto r = compare((actual).data(), (expected).data(), (actual).size());           \
         EXPECT_TRUE(r.ok) << r.summary();                                                      \
     } while (0)
-
-// ---- Referencias en double, escritas directamente de la definición -------------------------
 
 std::vector<double> ref_layernorm(const std::vector<float>& x, const std::vector<float>& w,
                                   const std::vector<float>& b, int rows, int d, double eps) {
@@ -84,7 +72,6 @@ std::vector<double> ref_conv(const std::vector<float>& x, const std::vector<floa
     return y;
 }
 
-// q, k, v en un solo búfer [n, 3·d], como la salida de la capa qkv.
 std::vector<double> ref_attention(const std::vector<float>& qkv, int n, int heads, int hd, int window) {
     const int d = heads * hd;
     std::vector<double> out(static_cast<std::size_t>(n) * d, 0.0);
@@ -110,7 +97,6 @@ std::vector<double> ref_attention(const std::vector<float>& qkv, int n, int head
     return out;
 }
 
-// Atención con q, k y v leídos de un búfer qkv [n, 3·d] y salida [n, d].
 std::vector<float> run_attention(const std::vector<float>& qkv, int n, int heads, int hd, int window) {
     const int d = heads * hd;
     std::vector<float> out(static_cast<std::size_t>(n) * d);
@@ -118,8 +104,6 @@ std::vector<float> run_attention(const std::vector<float>& qkv, int n, int heads
                    {n, n, 0, heads, hd, window});
     return out;
 }
-
-// ---- Embedding ------------------------------------------------------------------------------
 
 TEST(OpsEmbed, AddsTokenAndPositionRows) {
     const int V = 5, P = 4, d = 3;
@@ -140,8 +124,6 @@ TEST(OpsEmbed, RejectsTokensAndPositionsOutOfRange) {
     EXPECT_THROW(ops::embed(ok.data(), 3, 2, tok.data(), 5, pos.data(), 4, 3, x.data()), std::invalid_argument);
 }
 
-// ---- LayerNorm ------------------------------------------------------------------------------
-
 TEST(OpsLayerNorm, MatchesDoubleReference) {
     for (int d : {16, 256, 1024}) {
         const int rows = 5;
@@ -155,7 +137,7 @@ TEST(OpsLayerNorm, MatchesDoubleReference) {
 TEST(OpsLayerNorm, NormalizesToZeroMeanAndUnitBiasedVariance) {
     const int d = 64;
     auto x = random_vector(d, 6, 3.0f);
-    for (auto& v : x) v += 100.0f;  // media grande: aquí fallaría E[x²] − E[x]²
+    for (auto& v : x) v += 100.0f;
     const std::vector<float> ones(d, 1.0f), zeros(d, 0.0f);
     std::vector<float> y(d);
     ops::layernorm(x.data(), ones.data(), zeros.data(), y.data(), 1, d, 1e-5f);
@@ -164,7 +146,7 @@ TEST(OpsLayerNorm, NormalizesToZeroMeanAndUnitBiasedVariance) {
     mean /= d;
     for (float v : y) var += (v - mean) * (v - mean);
     EXPECT_NEAR(mean, 0.0, 1e-5);
-    EXPECT_NEAR(var / d, 1.0, 1e-3);  // varianza sesgada (entre d), como nn.LayerNorm
+    EXPECT_NEAR(var / d, 1.0, 1e-3);
 }
 
 TEST(OpsLayerNorm, ConstantRowGivesTheBias) {
@@ -184,11 +166,8 @@ TEST(OpsLayerNorm, WorksInPlace) {
     EXPECT_EQ(y, z);
 }
 
-// ---- Lineal ---------------------------------------------------------------------------------
-
 TEST(OpsLinear, MatchesDoubleReferenceAtModelSizes) {
     struct Case { int rows, in, out; };
-    // qkv, fc1 y fc2 del modelo entrenado; fc2 y logits del modelo más grande (K = 4096, V = 1024).
     for (const Case c : {Case{7, 256, 768}, Case{3, 256, 1024}, Case{2, 1024, 256}, Case{1, 4096, 64}, Case{2, 1024, 1024}}) {
         const auto x = random_vector(static_cast<std::size_t>(c.rows) * c.in, 12);
         const auto W = random_vector(static_cast<std::size_t>(c.out) * c.in, 13, 0.02f);
@@ -200,17 +179,15 @@ TEST(OpsLinear, MatchesDoubleReferenceAtModelSizes) {
 }
 
 TEST(OpsLinear, UsesWeightAsOutByInLikeNnLinear) {
-    // W = [[1, 2], [3, 4], [5, 6]] (out 3, in 2); x = [1, 10] -> y = [21, 43, 65] + bias.
     const std::vector<float> x = {1, 10}, W = {1, 2, 3, 4, 5, 6}, b = {0.5f, 0, -1};
     std::vector<float> y(3);
     ops::linear(x.data(), W.data(), b.data(), y.data(), 1, 2, 3);
     EXPECT_EQ(y, (std::vector<float>{21.5f, 43, 64}));
-    ops::linear(x.data(), W.data(), nullptr, y.data(), 1, 2, 3);  // sin sesgo (logits)
+    ops::linear(x.data(), W.data(), nullptr, y.data(), 1, 2, 3);
     EXPECT_EQ(y, (std::vector<float>{21, 43, 65}));
 }
 
 TEST(OpsLinear, EachRowIsIndependent) {
-    // La misma fila da el mismo resultado sola (decode) o dentro de un lote (prefill).
     const int in = 64, out = 32;
     const auto x = random_vector(4 * in, 15), W = random_vector(out * in, 16), b = random_vector(out, 17);
     std::vector<float> all(4 * out), one(out);
@@ -219,17 +196,14 @@ TEST(OpsLinear, EachRowIsIndependent) {
     EXPECT_EQ(std::vector<float>(all.begin() + 2 * out, all.begin() + 3 * out), one);
 }
 
-// ---- GELU y residual ------------------------------------------------------------------------
-
 TEST(OpsGelu, MatchesExactErfFormAndKnownValues) {
     std::vector<float> x = {0.0f, 1.0f, -1.0f, 3.0f, -6.0f};
     ops::gelu(x.data(), x.size());
     EXPECT_EQ(x[0], 0.0f);
-    EXPECT_NEAR(x[1], 0.8413447f, 1e-6);   // Φ(1) = 0,8413447
+    EXPECT_NEAR(x[1], 0.8413447f, 1e-6);
     EXPECT_NEAR(x[2], -0.1586553f, 1e-6);
     EXPECT_NEAR(x[3], 2.9959502f, 1e-6);
-    EXPECT_NEAR(x[4], 0.0f, 1e-7);         // cola negativa: tiende a 0
-    // La aproximación con tanh daría 0,8411920 en x = 1: la diferencia (1,5e-4) se detecta.
+    EXPECT_NEAR(x[4], 0.0f, 1e-7);
     EXPECT_GT(std::fabs(x[1] - 0.8411920f), 1e-4f);
 
     auto v = random_vector(1000, 18, 3.0f);
@@ -246,8 +220,6 @@ TEST(OpsAdd, AddsElementwise) {
     EXPECT_EQ(x, (std::vector<float>{11, 22, 33}));
 }
 
-// ---- Convolución causal ---------------------------------------------------------------------
-
 TEST(OpsConv, MatchesDoubleReference) {
     const int rows = 9, d = 16, width = 4;
     const auto x = random_vector(rows * d, 19), w = random_vector(d * width, 20), b = random_vector(d, 21);
@@ -257,8 +229,6 @@ TEST(OpsConv, MatchesDoubleReference) {
 }
 
 TEST(OpsConv, ImpulseReturnsTheFilterReversedInTime) {
-    // Un 1 en t = 0 del canal c: la salida en t es b + w[c][width − 1 − t]. Fija qué extremo del
-    // filtro multiplica al token actual (j = width − 1) y cuál al más antiguo (j = 0).
     const int rows = 6, d = 2, width = 4;
     std::vector<float> x(rows * d, 0.0f);
     x[0 * d + 1] = 1.0f;
@@ -278,13 +248,12 @@ TEST(OpsConv, IsCausal) {
     const auto w = random_vector(d * width, 23), b = random_vector(d, 24);
     std::vector<float> y1(x.size()), y2(x.size());
     ops::causal_conv1d(x.data(), nullptr, w.data(), b.data(), y1.data(), rows, d, width);
-    for (int c = 0; c < d; ++c) x[5 * d + c] += 100.0f;  // cambia la fila 5
+    for (int c = 0; c < d; ++c) x[5 * d + c] += 100.0f;
     ops::causal_conv1d(x.data(), nullptr, w.data(), b.data(), y2.data(), rows, d, width);
     for (int i = 0; i < 5 * d; ++i) EXPECT_EQ(y1[i], y2[i]) << "una fila anterior a 5 cambió";
 }
 
 TEST(OpsConv, StepWithHistoryMatchesFullSequence) {
-    // Lo que hará el decode: cada fila nueva con las width − 1 anteriores como historia.
     const int rows = 7, d = 8, width = 4;
     const auto x = random_vector(rows * d, 25), w = random_vector(d * width, 26), b = random_vector(d, 27);
     std::vector<float> full(x.size());
@@ -294,7 +263,6 @@ TEST(OpsConv, StepWithHistoryMatchesFullSequence) {
         ops::causal_conv1d(x.data() + t * d, x.data() + (t - width + 1) * d, w.data(), b.data(), one.data(), 1, d, width);
         for (int c = 0; c < d; ++c) EXPECT_EQ(one[c], full[t * d + c]) << "t = " << t;
     }
-    // Historia de ceros equivale a nullptr.
     const std::vector<float> zeros((width - 1) * d, 0.0f);
     std::vector<float> with_zeros(x.size());
     ops::causal_conv1d(x.data(), zeros.data(), w.data(), b.data(), with_zeros.data(), rows, d, width);
@@ -302,7 +270,6 @@ TEST(OpsConv, StepWithHistoryMatchesFullSequence) {
 }
 
 TEST(OpsConvHistory, KeepsTheLastRowsOfHistoryPlusInput) {
-    // Historia [h0, h1, h2] y entrada de 1, 2, 3 y 5 filas: queda la cola de [h0, h1, h2, x...].
     const int d = 4, width = 4, past = width - 1;
     for (int rows : {1, 2, 3, 5}) {
         std::vector<float> history(past * d), x(rows * d), all;
@@ -317,8 +284,6 @@ TEST(OpsConvHistory, KeepsTheLastRowsOfHistoryPlusInput) {
 }
 
 TEST(OpsConvHistory, DecodeStepsReproduceTheFullConvolution) {
-    // Prefill de 2 filas y luego decode fila por fila, actualizando la historia como el motor:
-    // cada salida debe coincidir con la convolución de la secuencia completa.
     const int rows = 9, d = 6, width = 4;
     const auto x = random_vector(rows * d, 31), w = random_vector(d * width, 32), b = random_vector(d, 33);
     std::vector<float> full(x.size()), history((width - 1) * d, 0.0f), got(x.size());
@@ -347,8 +312,6 @@ TEST(OpsStoreKv, CopiesKeyAndValueColumnsToTheirPositions) {
         }
 }
 
-// ---- Atención -------------------------------------------------------------------------------
-
 TEST(OpsAttention, MatchesDoubleReferenceCausalAndWindowed) {
     struct Case { int n, heads, hd, window; };
     for (const Case c : {Case{1, 2, 8, 0}, Case{13, 4, 16, 0}, Case{13, 4, 16, 5}, Case{40, 2, 64, 0}, Case{40, 2, 64, 1}}) {
@@ -359,7 +322,6 @@ TEST(OpsAttention, MatchesDoubleReferenceCausalAndWindowed) {
 }
 
 TEST(OpsAttention, FirstPositionReturnsItsOwnValue) {
-    // Con una sola clave visible el softmax vale 1: la salida es v[0] en cada cabeza.
     const int heads = 3, hd = 4, d = heads * hd;
     const auto qkv = random_vector(3 * d, 29);
     const auto out = run_attention(qkv, 1, heads, hd, 0);
@@ -367,12 +329,11 @@ TEST(OpsAttention, FirstPositionReturnsItsOwnValue) {
 }
 
 TEST(OpsAttention, ZeroQueryAveragesTheVisibleValues) {
-    // q = 0: todas las puntuaciones son iguales y la salida es la media de los v visibles.
     const int n = 6, heads = 1, hd = 2, d = 2, window = 3;
     auto qkv = random_vector(n * 3 * d, 30);
     for (int i = 0; i < n; ++i) qkv[i * 3 * d] = qkv[i * 3 * d + 1] = 0.0f;
     const auto out = run_attention(qkv, n, heads, hd, window);
-    for (int e = 0; e < hd; ++e) {  // la consulta 5 ve las claves 3, 4 y 5
+    for (int e = 0; e < hd; ++e) {
         const float mean = (qkv[3 * 3 * d + 2 * d + e] + qkv[4 * 3 * d + 2 * d + e] + qkv[5 * 3 * d + 2 * d + e]) / 3.0f;
         EXPECT_NEAR(out[5 * d + e], mean, 1e-6);
     }
@@ -382,7 +343,7 @@ TEST(OpsAttention, FutureKeysAndValuesDoNotChangeThePast) {
     const int n = 10, heads = 2, hd = 8, d = heads * hd;
     auto qkv = random_vector(n * 3 * d, 31);
     const auto before = run_attention(qkv, n, heads, hd, 0);
-    for (int e = d; e < 3 * d; ++e) qkv[7 * 3 * d + e] += 50.0f;  // k y v de la posición 7
+    for (int e = d; e < 3 * d; ++e) qkv[7 * 3 * d + e] += 50.0f;
     const auto after = run_attention(qkv, n, heads, hd, 0);
     for (int i = 0; i < 7 * d; ++i) EXPECT_EQ(before[i], after[i]) << "cambió una posición anterior a 7";
     EXPECT_NE(before[7 * d], after[7 * d]);
@@ -392,16 +353,14 @@ TEST(OpsAttention, KeysOutsideTheWindowAreIgnored) {
     const int n = 12, heads = 2, hd = 4, d = heads * hd, window = 4;
     auto qkv = random_vector(n * 3 * d, 32);
     const auto before = run_attention(qkv, n, heads, hd, window);
-    for (int e = d; e < 3 * d; ++e) qkv[2 * 3 * d + e] += 50.0f;  // posición 2: la ven las consultas 2..5
+    for (int e = d; e < 3 * d; ++e) qkv[2 * 3 * d + e] += 50.0f;
     const auto after = run_attention(qkv, n, heads, hd, window);
     for (int i = 6; i < n; ++i)
         for (int e = 0; e < d; ++e) EXPECT_EQ(before[i * d + e], after[i * d + e]) << "consulta " << i;
-    EXPECT_NE(before[5 * d], after[5 * d]);  // 5 − 2 = 3 < 4: todavía la ve
+    EXPECT_NE(before[5 * d], after[5 * d]);
 }
 
 TEST(OpsAttention, OneQueryAgainstACacheMatchesTheFullPass) {
-    // Lo que hará el decode: la última consulta sola, con first_query_pos = n − 1, y K y V en un
-    // búfer con paso d (como la caché), da lo mismo que la fila n − 1 del cálculo completo.
     const int n = 9, heads = 2, hd = 8, d = heads * hd;
     const auto qkv = random_vector(n * 3 * d, 33);
     for (int window : {0, 3}) {
@@ -419,7 +378,6 @@ TEST(OpsAttention, OneQueryAgainstACacheMatchesTheFullPass) {
 }
 
 TEST(OpsAttention, LargeScoresDoNotOverflow) {
-    // Puntuaciones de ~1e4: exp() desbordaría sin restar el máximo.
     const int n = 4, heads = 1, hd = 4, d = 4;
     auto qkv = random_vector(n * 3 * d, 34);
     for (auto& v : qkv) v *= 100.0f;
@@ -434,10 +392,7 @@ TEST(OpsAttention, RejectsQueriesBeyondTheKeys) {
                  std::invalid_argument);
 }
 
-// ---- Tiling y multihilo: mismos bits que la versión directa (ADR-023) ------------------------
-
 TEST(OpsLinear, TiledMatchesReferenceBitForBit) {
-    // Formas que no son múltiplo del bloque (4 filas × 4 salidas) para cubrir los bordes.
     for (int rows : {1, 3, 4, 5, 9})
         for (int out : {1, 3, 4, 17, 33})
             for (int in : {1, 5, 64}) {
@@ -457,7 +412,6 @@ TEST(OpsLinear, ThreadsGiveBitIdenticalResults) {
     struct Case { int rows, in, out; };
     for (int threads : {2, 3, 4}) {
         tinyllm::ThreadPool pool(threads);
-        // Decode (1 fila), prefill, salidas menos que hilos y salidas que no son múltiplo de 16.
         for (const Case c : {Case{1, 256, 768}, Case{7, 64, 1000}, Case{5, 32, 3}, Case{2, 16, 33}}) {
             const auto x = random_vector(static_cast<std::size_t>(c.rows) * c.in, 43);
             const auto W = random_vector(static_cast<std::size_t>(c.out) * c.in, 44);
@@ -481,7 +435,6 @@ TEST(OpsAttention, ThreadsGiveBitIdenticalResults) {
             ops::attention(qkv.data(), 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, seq.data(), d, s);
             ops::attention(qkv.data(), 3 * d, qkv.data() + d, qkv.data() + 2 * d, 3 * d, mt.data(), d, s, &pool);
             EXPECT_EQ(seq, mt) << threads << " hilos, ventana " << window;
-            // Una sola consulta (decode): solo hay `heads` pares para repartir.
             std::vector<float> one_seq(d), one_mt(d);
             const ops::AttentionShape last{1, n, n - 1, heads, hd, window};
             const float* q = qkv.data() + static_cast<std::size_t>(n - 1) * 3 * d;
@@ -492,4 +445,4 @@ TEST(OpsAttention, ThreadsGiveBitIdenticalResults) {
     }
 }
 
-}  // namespace
+}

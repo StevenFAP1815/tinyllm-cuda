@@ -1,11 +1,4 @@
 #pragma once
-// Medición en GPU con eventos CUDA: miden en la propia GPU, sin incluir la latencia de
-// lanzamiento ni la sincronización del host. Solo para archivos .cu.
-//
-// Cada corrida: evento start -> fn() -> evento stop -> esperar a stop. El tiempo es el que
-// la GPU tarda entre ambos eventos, sin contar la espera del host.
-// fn() puede incluir copias por PCIe (tiempo de extremo a extremo) o solo el kernel.
-// En modo emulado los eventos usan steady_clock: sirve para probar, no para medir.
 
 #include <functional>
 #include <vector>
@@ -47,4 +40,4 @@ inline Stats measure_gpu(const std::function<void()>& fn, MeasureConfig cfg = {}
     return summarize(measure_gpu_samples(fn, cfg, stream));
 }
 
-}  // namespace tinyllm::bench
+}

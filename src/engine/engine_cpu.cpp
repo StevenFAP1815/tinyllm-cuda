@@ -12,12 +12,10 @@ namespace {
 
 std::size_t rows_of(int rows, int width) { return static_cast<std::size_t>(rows) * static_cast<std::size_t>(width); }
 
-}  // namespace
-
-// ---- KvCache --------------------------------------------------------------------------------
+}
 
 KvCache::KvCache(const ModelConfig& config)
-    : config_((config.validate(), config)),  // validar antes de reservar
+    : config_((config.validate(), config)),
       k_({static_cast<std::size_t>(config.n_layers), rows_of(config.max_seq_len, config.d_model)}),
       v_({static_cast<std::size_t>(config.n_layers), rows_of(config.max_seq_len, config.d_model)}),
       conv_({static_cast<std::size_t>(config.n_layers), rows_of(config.conv_width - 1, config.d_model)}) {}
@@ -31,18 +29,16 @@ const float* KvCache::conv_history(int layer) const { return conv_.data() + laye
 
 void KvCache::reset() {
     pos_ = 0;
-    conv_.fill(0.0f);  // K y V no hace falta borrarlos: solo se leen las posiciones < pos
+    conv_.fill(0.0f);
 }
 
 int argmax(const float* values, int n) {
     if (n <= 0) throw std::invalid_argument("argmax: n debe ser > 0");
     int best = 0;
     for (int i = 1; i < n; ++i)
-        if (values[i] > values[best]) best = i;  // '>' estricto: ante un empate gana el primero
+        if (values[i] > values[best]) best = i;
     return best;
 }
-
-// ---- CpuEngine ------------------------------------------------------------------------------
 
 CpuEngine::CpuEngine(const ModelWeights& weights, ThreadPool* pool)
     : weights_(weights),
@@ -92,7 +88,7 @@ std::vector<int> CpuEngine::continue_greedy(KvCache& cache, const float* logits,
     for (int i = 0; i < n_new; ++i) {
         const int token = argmax(logits, config_.vocab_size);
         out.push_back(token);
-        if (cache.full()) break;  // el último token se devuelve aunque ya no quepa en la caché
+        if (cache.full()) break;
         logits = decode_step(token, cache);
     }
     return out;
@@ -111,14 +107,12 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
     for (int l = 0; l < c.n_layers; ++l) {
         const LayerWeights w = weights_.layer(l);
 
-        // h = x + CausalConv1d(LN1(x))
         ops::layernorm(x, w.ln1_w, w.ln1_b, normed, n, d, c.layernorm_eps);
         float* history = cache.conv_history(l);
         ops::causal_conv1d(normed, history, w.conv_w, w.conv_b, tmp, n, d, c.conv_width);
-        ops::update_conv_history(history, normed, n, d, c.conv_width);  // la usa el próximo token
+        ops::update_conv_history(history, normed, n, d, c.conv_width);
         ops::add(x, tmp, nd);
 
-        // h = h + Attn(LN2(h)): K y V nuevos a la caché, la atención lee todo el prefijo.
         ops::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
         ops::linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d, pool_);
         ops::store_kv(qkv, n, d, cache.k(l), cache.v(l), pos);
@@ -127,7 +121,6 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
         ops::linear(attn, w.proj_w, w.proj_b, tmp, n, d, d, pool_);
         ops::add(x, tmp, nd);
 
-        // x = h + MLP(LN3(h))
         ops::layernorm(x, w.ln3_w, w.ln3_b, normed, n, d, c.layernorm_eps);
         ops::linear(normed, w.fc1_w, w.fc1_b, hidden, n, d, c.d_ff(), pool_);
         ops::gelu(hidden, rows_of(n, c.d_ff()));
@@ -136,11 +129,10 @@ const float* CpuEngine::forward(const int* tokens, int n, KvCache& cache) {
     }
     cache.advance(n);
 
-    // Solo la última posición necesita logits: LN final y la lineal atada al embedding.
     const float* last = x + rows_of(n - 1, d);
     ops::layernorm(last, weights_.ln_f_w(), weights_.ln_f_b(), normed, 1, d, c.layernorm_eps);
     ops::linear(normed, weights_.tok_emb(), nullptr, logits_.data(), 1, d, c.vocab_size, pool_);
     return logits_.data();
 }
 
-}  // namespace tinyllm::engine
+}

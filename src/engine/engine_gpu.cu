@@ -1,18 +1,9 @@
-// Motor de inferencia en GPU (4.2, ADR-025). El forward es el de engine_cpu.cpp línea por línea,
-// con gpu:: en lugar de cpu:: y punteros de la GPU; ver allí el significado de cada paso.
-//
-// Todo se lanza en el stream por defecto, así que los kernels se ejecutan en orden sin
-// sincronizar entre ellos. La única espera del host es la copia final de los logits: cudaMemcpy
-// de la GPU al host espera a que terminen todos los kernels anteriores y devuelve, además, el
-// error de cualquiera de ellos que haya fallado durante la ejecución.
-
-// La biblioteca estándar y las cabeceras del proyecto van antes que cuda_compat.h (ADR-019).
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "tinyllm/engine/engine.h"  // argmax
+#include "tinyllm/engine/engine.h"
 #include "tinyllm/engine/engine_gpu.h"
 
 #include "tinyllm/common/cuda_compat.h"
@@ -25,9 +16,7 @@ namespace {
 
 std::size_t rows_of(int rows, int width) { return static_cast<std::size_t>(rows) * static_cast<std::size_t>(width); }
 
-}  // namespace
-
-// ---- GpuKvCache ---------------------------------------------------------------------------------
+}
 
 struct GpuKvCache::Buffers {
     DeviceBuffer<float> k, v, conv;
@@ -56,21 +45,14 @@ float* GpuKvCache::conv_history(int layer) {
 
 void GpuKvCache::reset() {
     pos_ = 0;
-    // K y V no se borran (solo se leen las posiciones < pos); la historia empieza en ceros.
     if (buffers_->conv.bytes() > 0) TINYLLM_CUDA_CHECK(cudaMemset(buffers_->conv.get(), 0, buffers_->conv.bytes()));
 }
 
-// ---- GpuEngine ----------------------------------------------------------------------------------
-
-// Pesos (un solo búfer, el orden de weights.bin) y búferes de trabajo de max_seq_len filas, los
-// mismos que CpuEngine.
 struct GpuEngine::Buffers {
     DeviceBuffer<float> weights;
     DeviceBuffer<int> tokens;
     DeviceBuffer<float> x, normed, tmp, qkv, attn, hidden, logits;
-    DeviceBuffer<float> attn_workspace;  // parciales de la atención split-K (ADR-029)
-    // Decode en lote (ADR-032): posiciones, tablas de punteros por capa y fila, logits [filas, V] y
-    // parciales de la atención. Crecen solo cuando llega un lote más grande que los anteriores.
+    DeviceBuffer<float> attn_workspace;
     DeviceBuffer<int> batch_pos;
     DeviceBuffer<float*> batch_ptrs;
     DeviceBuffer<float> batch_logits, batch_workspace;
@@ -85,7 +67,7 @@ GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
     buffers_ = std::make_unique<Buffers>();
     Buffers& b = *buffers_;
     b.weights = DeviceBuffer<float>(weights.num_floats());
-    b.weights.upload(weights.data(), weights.num_floats());  // la única copia grande: una vez
+    b.weights.upload(weights.data(), weights.num_floats());
     b.tokens = DeviceBuffer<int>(static_cast<std::size_t>(N));
     b.x = DeviceBuffer<float>(rows_of(N, d));
     b.normed = DeviceBuffer<float>(rows_of(N, d));
@@ -94,8 +76,6 @@ GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
     b.attn = DeviceBuffer<float>(rows_of(N, d));
     b.hidden = DeviceBuffer<float>(rows_of(N, config_.d_ff()));
     b.logits = DeviceBuffer<float>(static_cast<std::size_t>(config_.vocab_size));
-    // Se reserva una vez para el peor caso (kAttentionSplitMaxQueries consultas que ven todo el
-    // contexto): un cudaMalloc dentro del forward sincronizaría la GPU en cada token.
     b.attn_workspace = DeviceBuffer<float>(gpu::attention_split_workspace_floats(
         std::min(gpu::kAttentionSplitMaxQueries, N), config_.n_heads, config_.head_dim, N));
 }
@@ -141,7 +121,7 @@ std::vector<int> GpuEngine::continue_greedy(GpuKvCache& cache, const float* logi
     check_cache(cache);
     std::vector<int> out;
     for (int i = 0; i < n_new; ++i) {
-        const int token = argmax(logits, config_.vocab_size);  // en el host: el muestreo en GPU es la etapa 5
+        const int token = argmax(logits, config_.vocab_size);
         out.push_back(token);
         if (cache.full()) break;
         logits = decode_step(token, cache);
@@ -153,7 +133,6 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     const ModelConfig& c = config_;
     const int d = c.d_model, pos = cache.pos();
     const std::size_t nd = rows_of(n, d);
-    // embed_kernel no puede validar los ids (están en la GPU): se validan aquí, antes de subirlos.
     for (int i = 0; i < n; ++i) {
         if (tokens[i] < 0 || tokens[i] >= c.vocab_size) {
             throw std::invalid_argument("token " + std::to_string(tokens[i]) + " fuera del vocabulario");
@@ -164,7 +143,6 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     const float* W = b.weights.get();
     float *x = b.x.get(), *normed = b.normed.get(), *tmp = b.tmp.get();
     float *qkv = b.qkv.get(), *attn = b.attn.get(), *hidden = b.hidden.get();
-    // Las operaciones con versión optimizada son la lineal (4.3a, 4.3b) y la atención (4.3c).
     const bool naive = kernels_ == GpuKernels::naive;
     auto linear = [naive](const float* in_x, const float* w_, const float* bias, float* y, int rows, int in, int out) {
         if (naive) gpu::linear_naive(in_x, w_, bias, y, rows, in, out);
@@ -180,7 +158,7 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
         gpu::layernorm(x, w.ln1_w, w.ln1_b, normed, n, d, c.layernorm_eps);
         float* history = cache.conv_history(l);
         gpu::causal_conv1d(normed, history, w.conv_w, w.conv_b, tmp, n, d, c.conv_width);
-        gpu::update_conv_history(history, normed, n, d, c.conv_width);  // después de usarla: mismo stream
+        gpu::update_conv_history(history, normed, n, d, c.conv_width);
         gpu::add(x, tmp, nd);
 
         gpu::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
@@ -204,7 +182,7 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     const float* last = x + rows_of(n - 1, d);
     gpu::layernorm(last, W + layout_.ln_f_w(), W + layout_.ln_f_b(), normed, 1, d, c.layernorm_eps);
     linear(normed, W + layout_.tok_emb(), nullptr, b.logits.get(), 1, d, c.vocab_size);
-    b.logits.download(host_logits_.data(), host_logits_.size());  // espera a toda la cadena
+    b.logits.download(host_logits_.data(), host_logits_.size());
     return host_logits_.data();
 }
 
@@ -228,7 +206,7 @@ const float* GpuEngine::decode_batch(const int* tokens, GpuKvCache* const* cache
         max_pos = std::max(max_pos, pos[i]);
     }
     Buffers& b = *buffers_;
-    if (rows > b.batch_capacity) {  // reservar para este tamaño de lote y el contexto completo
+    if (rows > b.batch_capacity) {
         b.batch_pos = DeviceBuffer<int>(static_cast<std::size_t>(rows));
         b.batch_ptrs = DeviceBuffer<float*>(static_cast<std::size_t>(L) * 3 * rows);
         b.batch_logits = DeviceBuffer<float>(rows_of(rows, c.vocab_size));
@@ -236,7 +214,6 @@ const float* GpuEngine::decode_batch(const int* tokens, GpuKvCache* const* cache
             gpu::attention_split_workspace_floats(rows, c.n_heads, c.head_dim, c.max_seq_len));
         b.batch_capacity = rows;
     }
-    // Tabla de punteros: para la capa l, [K de cada fila][V de cada fila][historia de cada fila].
     std::vector<float*> table(static_cast<std::size_t>(L) * 3 * rows);
     for (int l = 0; l < L; ++l)
         for (int i = 0; i < rows; ++i) {
@@ -294,4 +271,4 @@ const float* GpuEngine::decode_batch(const int* tokens, GpuKvCache* const* cache
     return b.batch_logits.get();
 }
 
-}  // namespace tinyllm::engine
+}

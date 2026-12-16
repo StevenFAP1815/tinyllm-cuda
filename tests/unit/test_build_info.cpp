@@ -1,6 +1,3 @@
-// Prueba de humo de la infraestructura: si esto compila, enlaza y pasa en CPU y en GPU,
-// CMake, GoogleTest y CTest están bien conectados.
-
 #include <gtest/gtest.h>
 
 #include "tinyllm/common/build_info.h"
@@ -21,7 +18,6 @@ TEST(BuildInfo, CudaFlagMatchesCompilation) {
 }
 
 TEST(DeviceInfo, QueryNeverThrows) {
-    // Sin GPU debe devolver una lista vacía; con GPU, datos coherentes.
     std::vector<tinyllm::DeviceInfo> devices;
     ASSERT_NO_THROW(devices = tinyllm::query_devices());
 #if !defined(TINYLLM_USE_CUDA)
@@ -35,7 +31,6 @@ TEST(DeviceInfo, QueryNeverThrows) {
 }
 
 TEST(DeviceInfo, PeakBandwidthFormula) {
-    // Valores de una Tesla T4: bus de 256 bits, reloj de memoria 5001 MHz -> ~320 GB/s.
     tinyllm::DeviceInfo t4;
     t4.memory_bus_width_bits = 256;
     t4.memory_clock_khz = 5001000;

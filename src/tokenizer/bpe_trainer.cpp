@@ -33,13 +33,9 @@ BpeTrainResult train_bpe(std::string_view text, const BpeTrainConfig& config) {
     seq.reserve(text.size());
     for (unsigned char c : text) seq.push_back(c);
 
-    // Tabla de conteos V x V aplanada (4 MB con V = 1024). Se pone a cero recorriendo la
-    // secuencia, no la tabla: cada iteración cuesta O(n) y no O(V^2).
     std::vector<std::uint32_t> counts(V * V, 0);
 
     while (result.vocab.size() < V && seq.size() >= 2) {
-        // 1. Conteo, llevando el mejor par sobre la marcha. Como los conteos solo crecen,
-        //    el máximo de (conteo, -índice) visto durante el recorrido es el máximo final.
         std::uint32_t best_count = 0;
         std::size_t best_index = 0;
         for (std::size_t i = 0; i + 1 < seq.size(); ++i) {
@@ -50,7 +46,6 @@ BpeTrainResult train_bpe(std::string_view text, const BpeTrainConfig& config) {
                 best_index = idx;
             }
         }
-        // 2. Limpieza de la tabla para la próxima iteración.
         for (std::size_t i = 0; i + 1 < seq.size(); ++i) counts[seq[i] * V + seq[i + 1]] = 0;
 
         if (best_count < config.min_frequency) break;
@@ -59,7 +54,6 @@ BpeTrainResult train_bpe(std::string_view text, const BpeTrainConfig& config) {
         const auto right = static_cast<TokenId>(best_index % V);
         const auto id = static_cast<TokenId>(result.vocab.size());
 
-        // 3. Fusión de izquierda a derecha, compactando en el mismo arreglo.
         std::size_t w = 0;
         for (std::size_t r = 0; r < seq.size();) {
             if (r + 1 < seq.size() && seq[r] == left && seq[r + 1] == right) {
@@ -89,21 +83,20 @@ std::string decode_tokens(const std::vector<std::string>& vocab, const std::vect
 }
 
 namespace {
-// Longitud de la secuencia UTF-8 que empieza en `lead`, o 0 si no es un byte inicial válido.
 int utf8_length(unsigned char lead) {
     if (lead >= 0xC2 && lead <= 0xDF) return 2;
     if (lead >= 0xE0 && lead <= 0xEF) return 3;
     if (lead >= 0xF0 && lead <= 0xF4) return 4;
     return 0;
 }
-}  // namespace
+}
 
 std::string printable_token(std::string_view bytes) {
     std::string out;
     for (std::size_t i = 0; i < bytes.size();) {
         const auto c = static_cast<unsigned char>(bytes[i]);
         if (c == ' ') {
-            out += "\xC2\xB7";  // '·'
+            out += "\xC2\xB7";
             ++i;
         } else if (c == '\n') {
             out += "\\n";
@@ -131,4 +124,4 @@ std::string printable_token(std::string_view bytes) {
     return out;
 }
 
-}  // namespace tinyllm::tokenizer
+}

@@ -1,6 +1,3 @@
-// Pruebas del muestreo en CPU (etapa 5): la definición de sampling.h, caso por caso, y que las
-// frecuencias de muchos sorteos sigan la distribución que el muestreo dice usar.
-
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -14,7 +11,6 @@ namespace {
 
 using namespace tinyllm::sampling;
 
-// Logits cuyas probabilidades (con T = 1) son exactamente probs.
 std::vector<float> logits_of(const std::vector<double>& probs) {
     std::vector<float> l;
     for (double p : probs) l.push_back(static_cast<float>(std::log(p)));
@@ -24,9 +20,9 @@ std::vector<float> logits_of(const std::vector<double>& probs) {
 TEST(Sampling, GreedyIsArgmaxWithFirstOnTies) {
     const std::vector<float> l = {0.5f, 2.0f, -1.0f, 2.0f};
     EXPECT_EQ(argmax(l.data(), 4), 1);
-    SamplingParams p;  // temperature 0
+    SamplingParams p;
     EXPECT_EQ(sample(l.data(), 4, p, 0.99f), 1);
-    p.top_k = 3;  // greedy ignora top-k y top-p
+    p.top_k = 3;
     p.top_p = 0.1f;
     EXPECT_EQ(sample(l.data(), 4, p, 0.0f), 1);
 }
@@ -46,7 +42,6 @@ TEST(Sampling, UniformIsInRangeReproducibleAndCentered) {
 }
 
 TEST(Sampling, InverseCdfPicksTheRightToken) {
-    // Cuatro tokens iguales: el orden es por índice, cada uno tiene un cuarto de la masa.
     const std::vector<float> l(4, 0.0f);
     SamplingParams p;
     p.temperature = 1.0f;
@@ -64,12 +59,11 @@ TEST(Sampling, TopKKeepsTheKLargest) {
     std::set<int> seen;
     for (int i = 0; i < 1000; ++i) seen.insert(sample(l.data(), 5, p, uniform(1, i)));
     EXPECT_EQ(seen, (std::set<int>{1, 3}));
-    p.top_k = 1;  // top-k = 1 con temperatura es greedy
+    p.top_k = 1;
     for (int i = 0; i < 100; ++i) EXPECT_EQ(sample(l.data(), 5, p, uniform(2, i)), 1);
 }
 
 TEST(Sampling, TopPKeepsTheSmallestPrefixThatReachesP) {
-    // Orden: 0 (0,5), 1 (0,3), 2 (0,15), 3 (0,05).
     const auto l = logits_of({0.5, 0.3, 0.15, 0.05});
     SamplingParams p;
     p.temperature = 1.0f;
@@ -79,14 +73,13 @@ TEST(Sampling, TopPKeepsTheSmallestPrefixThatReachesP) {
         for (int i = 0; i < 2000; ++i) seen.insert(sample(l.data(), 4, p, uniform(3, i)));
         return seen;
     };
-    EXPECT_EQ(tokens_with(0.45f), (std::set<int>{0}));      // antes de 1 hay 0,5 (lejos del borde)
-    EXPECT_EQ(tokens_with(0.7f), (std::set<int>{0, 1}));    // antes de 2 hay 0,8
-    EXPECT_EQ(tokens_with(0.9f), (std::set<int>{0, 1, 2}));  // antes de 3 hay 0,95
+    EXPECT_EQ(tokens_with(0.45f), (std::set<int>{0}));
+    EXPECT_EQ(tokens_with(0.7f), (std::set<int>{0, 1}));
+    EXPECT_EQ(tokens_with(0.9f), (std::set<int>{0, 1, 2}));
     EXPECT_EQ(tokens_with(1.0f), (std::set<int>{0, 1, 2, 3}));
 }
 
 TEST(Sampling, TopPIsAppliedToTheTopKDistribution) {
-    // Con top-k = 2 la distribución es (0,625, 0,375): top-p 0,6 deja solo la primera.
     const auto l = logits_of({0.5, 0.3, 0.15, 0.05});
     SamplingParams p;
     p.temperature = 1.0f;
@@ -95,8 +88,6 @@ TEST(Sampling, TopPIsAppliedToTheTopKDistribution) {
     for (int i = 0; i < 500; ++i) EXPECT_EQ(sample(l.data(), 4, p, uniform(4, i)), 0);
 }
 
-// Con muchos sorteos, la frecuencia de cada token debe acercarse a su probabilidad: comprueba la
-// temperatura y el muestreo por la inversa a la vez.
 TEST(Sampling, FrequenciesFollowTheTemperedSoftmax) {
     const std::vector<float> l = {1.0f, 0.0f, -0.5f, 2.0f, 0.3f};
     for (float T : {0.5f, 1.0f, 2.0f}) {
@@ -129,7 +120,7 @@ TEST(Sampling, SameSeedSameSequence) {
 }
 
 TEST(Sampling, BatchIsRowByRow) {
-    const std::vector<float> l = {0, 5, 0, /* fila 2 */ 3, 0, 0};
+    const std::vector<float> l = {0, 5, 0,  3, 0, 0};
     const std::vector<float> u = {0.5f, 0.5f};
     std::vector<int> t(2);
     SamplingParams p;
@@ -154,4 +145,4 @@ TEST(Sampling, RejectsInvalidParameters) {
     EXPECT_THROW(sample(l.data(), 0, p, 0.5f), std::invalid_argument);
 }
 
-}  // namespace
+}

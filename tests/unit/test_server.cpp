@@ -1,8 +1,3 @@
-// Pruebas del servidor (etapa 6) con el motor en CPU y un modelo diminuto de pesos aleatorios.
-// Lo que se comprueba es la concurrencia y el batching, no el modelo: que cada petición reciba
-// exactamente una respuesta, que juntar peticiones en un lote no cambie ningún resultado y que una
-// petición mala no afecte a las demás. ThreadSanitizer corre estas mismas pruebas en Colab.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -85,7 +80,7 @@ TEST(Server, AnswersEveryRequestExactlyOnce) {
         long tokens = 0;
         for (const auto& r : results) tokens += static_cast<long>(r.tokens.size());
         EXPECT_EQ(mt.tokens_generated.load(), tokens);
-        EXPECT_LE(mt.batch_rows.load(), 3 * mt.decode_steps.load());  // nunca más de 3 por paso
+        EXPECT_LE(mt.batch_rows.load(), 3 * mt.decode_steps.load());
     }
     ASSERT_EQ(results.size(), 30u);
     std::set<int> ids;
@@ -94,11 +89,9 @@ TEST(Server, AnswersEveryRequestExactlyOnce) {
         EXPECT_LE(r.queue_ms, r.first_token_ms);
         EXPECT_LE(r.first_token_ms, r.total_ms);
     }
-    EXPECT_EQ(ids.size(), 30u);  // ningún id repetido: cada petición, una sola respuesta
+    EXPECT_EQ(ids.size(), 30u);
 }
 
-// Con greedy, el servidor (lote de 4, peticiones que entran y salen) debe dar los mismos tokens que
-// generar cada prompt solo con CpuEngine, también cuando el prompt llena el contexto.
 TEST(Server, GreedyMatchesSequentialGeneration) {
     const ModelConfig c = tiny_config();
     const auto w = random_model(c);
@@ -117,8 +110,6 @@ TEST(Server, GreedyMatchesSequentialGeneration) {
     }
 }
 
-// El sorteo de cada petición depende solo de su semilla y del paso: el resultado es el mismo sola
-// (lote de 1) que compartiendo el lote con otras.
 TEST(Server, SamplingIsTheSameAloneOrInABatch) {
     const auto w = random_model(tiny_config());
     std::vector<std::vector<int>> alone, batched;
@@ -152,8 +143,8 @@ TEST(Server, InvalidRequestsFailOnlyTheirOwnFuture) {
     EXPECT_THROW(too_long.get(), std::invalid_argument);
     EXPECT_THROW(bad_token.get(), std::invalid_argument);
     EXPECT_EQ(ok2.get().tokens.size(), 4u);
-    EXPECT_THROW(server.submit_tokens(prompt_of(2, 4), 0, 0), std::invalid_argument);  // max_new_tokens < 1
-    EXPECT_THROW(server.submit("hola", 3, 0), std::invalid_argument);                  // sin tokenizer
+    EXPECT_THROW(server.submit_tokens(prompt_of(2, 4), 0, 0), std::invalid_argument);
+    EXPECT_THROW(server.submit("hola", 3, 0), std::invalid_argument);
 }
 
 TEST(Server, ShutdownFinishesPendingRequestsAndRejectsNewOnes) {
@@ -162,17 +153,15 @@ TEST(Server, ShutdownFinishesPendingRequestsAndRejectsNewOnes) {
     Server server(engine, nullptr, 2);
     std::vector<std::future<Completion>> pending;
     for (int i = 0; i < 8; ++i) pending.push_back(server.submit_tokens(prompt_of(2, 30 + i), 6, 0));
-    server.shutdown();  // vuelve cuando la cola y el lote quedaron vacíos
+    server.shutdown();
     for (auto& f : pending) {
         ASSERT_EQ(f.wait_for(std::chrono::seconds(0)), std::future_status::ready);
         EXPECT_EQ(f.get().tokens.size(), 6u);
     }
     EXPECT_THROW(server.submit_tokens(prompt_of(2, 1), 3, 0), std::runtime_error);
-    server.shutdown();  // una segunda vez no hace nada
+    server.shutdown();
 }
 
-// Cuando future.get() vuelve, las métricas ya cuentan esa respuesta: el servidor las actualiza
-// antes de cumplir la promesa (EXP-022; en el orden inverso, fallaba de vez en cuando bajo TSan).
 TEST(Server, MetricsCountAnAnswerBeforeTheClientGetsIt) {
     const auto w = random_model(tiny_config());
     CpuBatchEngine engine(w, 1, sampling::SamplingParams{});
@@ -191,4 +180,4 @@ TEST(Server, RejectsAMaxBatchLargerThanTheEngine) {
     EXPECT_THROW(Server(engine, nullptr, 0), std::invalid_argument);
 }
 
-}  // namespace
+}

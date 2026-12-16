@@ -1,7 +1,3 @@
-// Motor en lote sobre GpuEngine (etapa 6, ADR-032): un forward por paso para todo el lote
-// (decode_batch) y el muestreo en la GPU; por el bus solo pasan los ids y los tokens elegidos.
-
-// La biblioteca estándar y las cabeceras sin CUDA van antes que cuda_compat.h (ADR-019).
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,8 +15,8 @@ struct GpuBatchEngine::State {
     engine::GpuEngine engine;
     std::vector<engine::GpuKvCache> caches;
     sampling::SamplingParams params;
-    DeviceBuffer<float> u;   // un uniforme por fila
-    DeviceBuffer<int> next;  // el token elegido de cada fila
+    DeviceBuffer<float> u;
+    DeviceBuffer<int> next;
     std::vector<engine::GpuKvCache*> batch;
 
     State(const engine::ModelWeights& w, int slots, const sampling::SamplingParams& p)
@@ -64,7 +60,7 @@ void GpuBatchEngine::decode(const std::vector<int>& slots, const std::vector<int
     s.u.upload(u.data(), u.size());
     sampling::gpu::sample_batch(logits, rows, config().vocab_size, s.params, s.u.get(), s.next.get());
     next.resize(slots.size());
-    s.next.download(next.data(), next.size());  // la única espera del paso
+    s.next.download(next.data(), next.size());
 }
 
-}  // namespace tinyllm::server
+}

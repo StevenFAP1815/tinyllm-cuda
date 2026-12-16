@@ -49,7 +49,6 @@ def functions(code: str) -> dict[str, str]:
 
 def violations(code: str) -> list[str]:
     bodies = functions(strip_comments_and_strings(code))
-    # Funciones con barrera, directa o a través de otras funciones del archivo (punto fijo).
     with_barrier = {n for n, b in bodies.items() if "__syncthreads" in b}
     changed = True
     while changed:

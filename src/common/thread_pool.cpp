@@ -47,14 +47,12 @@ void ThreadPool::parallel_for(std::size_t begin, std::size_t end,
         return;
     }
 
-    // Estado compartido de esta llamada: cuántos bloques faltan y la primera excepción.
     std::mutex done_mutex;
     std::condition_variable done_cv;
-    std::size_t remaining = chunks - 1;  // el bloque 0 lo hace el hilo que llama
+    std::size_t remaining = chunks - 1;
     std::exception_ptr error;
 
     auto chunk_range = [&](std::size_t c) {
-        // Reparto equilibrado: los primeros n % chunks bloques llevan un elemento más.
         const std::size_t base = n / chunks, extra = n % chunks;
         const std::size_t lo = begin + c * base + std::min(c, extra);
         return std::make_pair(lo, lo + base + (c < extra ? 1 : 0));
@@ -87,11 +85,10 @@ void ThreadPool::parallel_for(std::size_t begin, std::size_t end,
         caller_error = std::current_exception();
     }
 
-    // Siempre se espera a todos los bloques: las tareas referencian variables de este marco.
     std::unique_lock<std::mutex> lock(done_mutex);
     done_cv.wait(lock, [&] { return remaining == 0; });
     if (caller_error) std::rethrow_exception(caller_error);
     if (error) std::rethrow_exception(error);
 }
 
-}  // namespace tinyllm
+}

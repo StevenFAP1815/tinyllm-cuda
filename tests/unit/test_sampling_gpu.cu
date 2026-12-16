@@ -1,10 +1,3 @@
-// Pruebas del muestreo en GPU (etapa 5): cada kernel contra su gemelo CPU (sampling_cpu.cpp).
-//
-// Tolerancia (ADR-031): el token debe ser el mismo. Puede cambiar solo si el sorteo cae justo en un
-// límite, porque la GPU suma la masa acumulada en otro orden (por trozos) que la CPU: si u · M, o la
-// masa previa de un token frente a top_p, está a menos de un redondeo de un límite, la diferencia
-// se acepta y se cuenta. Cada prueba imprime cuántos casos comparó y cuántos cayeron en un límite.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -52,8 +45,6 @@ std::vector<int> run_gpu(const std::vector<float>& logits, int rows, int vocab, 
     return t;
 }
 
-// Distancia relativa (en double) del sorteo al límite más cercano: entre tokens (u · M frente a la
-// masa acumulada) o del corte de top-p (masa previa / masa de los K frente a top_p).
 double distance_to_a_boundary(const float* logits, int vocab, const SamplingParams& p, float u) {
     const double mx = *std::max_element(logits, logits + vocab);
     std::vector<double> e(static_cast<std::size_t>(vocab));
@@ -106,13 +97,11 @@ SamplingParams params(float t, int k, float top_p) {
     return p;
 }
 
-// En la emulación cada hilo CUDA es un hilo del sistema: menos filas para no tardar minutos.
 int rows_for_mode() { return TINYLLM_CUDA_EMULATED ? 16 : 64; }
 
 TEST_F(SamplingGpu, GreedyMatchesCpuIncludingTies) {
     const int rows = rows_for_mode(), vocab = 1024;
     auto logits = random_logits(rows, vocab, 1, 1.0f);
-    // Empates: en la fila 0 el máximo aparece en 3 lugares; debe ganar el primero.
     for (int i : {700, 5, 300}) logits[i] = 10.0f;
     std::vector<float> u(static_cast<std::size_t>(rows), 0.5f);
     std::vector<int> expected(static_cast<std::size_t>(rows));
@@ -123,19 +112,19 @@ TEST_F(SamplingGpu, GreedyMatchesCpuIncludingTies) {
 
 TEST_F(SamplingGpu, SampleMatchesCpu) {
     const int rows = rows_for_mode();
-    check_against_cpu(rows, 1024, params(1.0f, 0, 1.0f), 2);    // sin filtros
-    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 3);    // top-p del marcador (S5)
-    check_against_cpu(rows, 1024, params(0.7f, 40, 0.95f), 4);  // los tres juntos
-    check_against_cpu(rows, 1024, params(1.5f, 1, 1.0f), 5);    // top-k = 1: greedy
-    check_against_cpu(rows, 1000, params(1.0f, 0, 0.5f), 6);    // vocabulario que no es potencia de 2
-    check_against_cpu(rows, 10, params(1.0f, 3, 1.0f), 7);      // menos posiciones que hilos
+    check_against_cpu(rows, 1024, params(1.0f, 0, 1.0f), 2);
+    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 3);
+    check_against_cpu(rows, 1024, params(0.7f, 40, 0.95f), 4);
+    check_against_cpu(rows, 1024, params(1.5f, 1, 1.0f), 5);
+    check_against_cpu(rows, 1000, params(1.0f, 0, 0.5f), 6);
+    check_against_cpu(rows, 10, params(1.0f, 3, 1.0f), 7);
     check_against_cpu(2, gpu::kMaxVocab, params(1.0f, 0, 0.9f), 8);
 }
 
 TEST_F(SamplingGpu, FlatAndPeakedLogits) {
     const int rows = rows_for_mode();
-    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 9, 0.01f);  // casi plana: muchos tokens quedan
-    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 10, 20.0f); // muy picuda: queda uno o dos
+    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 9, 0.01f);
+    check_against_cpu(rows, 1024, params(1.0f, 0, 0.9f), 10, 20.0f);
 }
 
 TEST_F(SamplingGpu, RejectsInvalidArguments) {
@@ -147,4 +136,4 @@ TEST_F(SamplingGpu, RejectsInvalidArguments) {
     EXPECT_THROW(gpu::sample_batch(d.get(), -1, 4, params(1, 0, 1), d.get(), t.get()), std::invalid_argument);
 }
 
-}  // namespace
+}

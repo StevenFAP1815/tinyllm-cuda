@@ -1,25 +1,3 @@
-// Genera con el motor en CPU o en GPU: valida contra PyTorch y sirve de demo.
-//
-//   tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens 50]
-//   tinyllm_generate --weights W.bin --tokenizer T.bpe --text "En un lugar" [--tokens 50]
-//   --threads N reparte las lineales y la atención entre N hilos (CPU-mt); el resultado no cambia.
-//   --device gpu usa GpuEngine (4.2); la salida tiene el mismo formato (por defecto, cpu).
-//   --temperature T [--top-k K] [--top-p P] [--seed S] muestrea en lugar de greedy (etapa 5):
-//   en la CPU con --device cpu y con el kernel de muestreo con --device gpu. La misma semilla da
-//   el mismo texto (salvo un sorteo justo en un límite, ADR-031). Sin --temperature: greedy.
-//
-// Modo validación (--prompts): un prompt por línea, ids separados por espacios. Para cada uno
-// escribe en --out cuatro líneas:
-//   prompt <índice> <tokens del prompt>
-//   logits <vocab_size valores %.9g>     logits de la última posición del prompt (prefill)
-//   greedy <ids>                         hasta --tokens, parando al llenarse el contexto
-//   time <prefill ms> <decode ms por token>   una sola corrida: orientativo, no una medición
-// %.9g basta para recuperar exactamente cada float32 al leerlo de nuevo.
-//
-// Modo demo (--text): codifica el texto con el tokenizer, genera y muestra el texto decodificado.
-// Errores: mensaje en stderr y código 1; uso incorrecto, código 2.
-
-// La biblioteca estándar y las cabeceras sin CUDA van antes que cuda_compat.h (ADR-019).
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -50,8 +28,8 @@ struct Args {
     std::string weights, prompts, out, tokenizer, text;
     std::string device = "cpu";
     int tokens = 50;
-    int threads = 1;  // 1 = CPU-seq; más = CPU-mt (mismo resultado, ADR-023)
-    sampling::SamplingParams sampling;  // temperatura 0 = greedy
+    int threads = 1;
+    sampling::SamplingParams sampling;
     std::uint64_t seed = 0;
 };
 
@@ -144,13 +122,11 @@ std::vector<std::vector<int>> read_prompts(const std::string& path) {
 }
 
 struct Generation {
-    std::vector<float> logits;  // de la última posición del prompt
-    std::vector<int> greedy;  // los tokens generados (greedy o muestreados)
+    std::vector<float> logits;
+    std::vector<int> greedy;
     double prefill_ms = 0, decode_ms_per_token = 0;
 };
 
-// El token del paso step con muestreo: en la CPU sobre los logits del host, o con el kernel sobre
-// los logits que GpuEngine deja en la GPU (solo baja un entero).
 template <typename Engine>
 int sample_token(Engine& engine, const float* host_logits, const Args& a, int step) {
     const int vocab = engine.config().vocab_size;
@@ -168,8 +144,6 @@ int sample_token(Engine& engine, const float* host_logits, const Args& a, int st
     }
 }
 
-// Engine: CpuEngine o GpuEngine (misma interfaz). Con GpuEngine los tiempos incluyen la copia de
-// los logits al host, que espera a la GPU: el reloj del host mide el trabajo terminado.
 template <typename Engine>
 Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new, const Args& a) {
     const ModelConfig& c = engine.config();
@@ -189,8 +163,6 @@ Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new, c
             logits = engine.decode_step(g.greedy.back(), cache);
         }
     }
-    // Pasos de decode = tokens generados menos el último, que no se vuelve a procesar
-    // (o que ya no cabe en la caché).
     const int steps = static_cast<int>(g.greedy.size()) - 1;
     g.decode_ms_per_token = steps > 0 ? sw.elapsed_ms() / steps : 0.0;
     return g;
@@ -233,7 +205,7 @@ int run_demo(const Args& a, Engine& engine) {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);

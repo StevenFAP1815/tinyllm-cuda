@@ -21,7 +21,7 @@ TEST(Stats, OddNumberOfSamples) {
     EXPECT_DOUBLE_EQ(s.min, 1);
     EXPECT_DOUBLE_EQ(s.max, 5);
     EXPECT_DOUBLE_EQ(s.mean, 3);
-    EXPECT_NEAR(s.stddev, 1.5811388, 1e-6);  // sqrt(2.5)
+    EXPECT_NEAR(s.stddev, 1.5811388, 1e-6);
 }
 
 TEST(Stats, EvenNumberOfSamplesInterpolates) {
@@ -31,7 +31,6 @@ TEST(Stats, EvenNumberOfSamplesInterpolates) {
 }
 
 TEST(Stats, MedianIsRobustToOutliers) {
-    // Una corrida interrumpida por el sistema no debe mover la mediana.
     const Stats s = summarize({10, 10, 10, 10, 10, 10, 10, 10, 10, 500});
     EXPECT_DOUBLE_EQ(s.median, 10);
     EXPECT_GT(s.mean, 50);
@@ -48,8 +47,8 @@ TEST(Measure, WarmupAndRunsAreCounted) {
 }
 
 TEST(Measure, DerivedThroughput) {
-    EXPECT_DOUBLE_EQ(gb_per_s(1e9, 1000.0), 1.0);   // 1 GB en 1 s
-    EXPECT_DOUBLE_EQ(gflop_per_s(2e9, 1.0), 2000.0);  // 2 GFLOP en 1 ms
+    EXPECT_DOUBLE_EQ(gb_per_s(1e9, 1000.0), 1.0);
+    EXPECT_DOUBLE_EQ(gflop_per_s(2e9, 1.0), 2000.0);
     EXPECT_EQ(gb_per_s(1e9, 0.0), 0.0);
 }
 
@@ -81,7 +80,7 @@ TEST(Results, CsvWriterCreatesDirectoriesAndRows) {
     EXPECT_FALSE(std::getline(in, extra));
     EXPECT_EQ(header, CsvWriter::header());
     EXPECT_EQ(row.rfind("memcpy,CPU-seq,bytes=4096;threads=1,4096,3,2,", 0), 0u) << row;
-    in.close();  // Windows no permite borrar un archivo abierto (Linux sí)
+    in.close();
     std::filesystem::remove_all(dir.parent_path());
 }
 

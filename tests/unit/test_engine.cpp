@@ -1,10 +1,3 @@
-// Pruebas del motor en CPU (3.3): consistencia entre prefill y decode, caché KV y greedy.
-//
-// Se usan modelos diminutos con pesos aleatorios (ModelWeights::from_data). La comparación con
-// PyTorch es la 3.4; aquí se comprueba que el motor es coherente consigo mismo: procesar un
-// prompt de una vez o un prefijo y luego token a token debe dar los mismos logits y la misma
-// caché. Tolerancia: la de compare() (atol 1e-5, rtol 1e-4), por el mismo motivo que en test_ops.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -61,10 +54,6 @@ void expect_close(const float* actual, const float* expected, std::size_t n, con
     EXPECT_TRUE(r.ok) << what << ": " << r.summary();
 }
 
-// Forward completo sin caché, escrito aquí con las operaciones de la 3.2: la atención lee K y V
-// directamente de la salida de qkv. Comparar el motor contra esto detecta errores de la caché
-// que la comparación del motor consigo mismo no ve (por ejemplo, no guardar V: los dos caminos
-// leerían los mismos ceros).
 std::vector<float> logits_without_cache(const ModelWeights& w, const std::vector<int>& tokens) {
     namespace ops = tinyllm::engine::cpu;
     const ModelConfig& c = w.config();
@@ -94,8 +83,6 @@ std::vector<float> logits_without_cache(const ModelWeights& w, const std::vector
     return logits;
 }
 
-// ---- Consistencia prefill / decode ----------------------------------------------------------
-
 TEST(Engine, PrefillAndDecodeMatchAForwardWithoutCache) {
     for (int window : {0, 3}) {
         SCOPED_TRACE("ventana " + std::to_string(window));
@@ -116,8 +103,6 @@ TEST(Engine, PrefillAndDecodeMatchAForwardWithoutCache) {
 }
 
 TEST(Engine, PrefillEqualsPrefixPrefillPlusDecodeSteps) {
-    // Si la caché (K, V e historia de la convolución) guarda bien el pasado, partir el prompt en
-    // cualquier punto no cambia nada. Los cortes 1 y 2 dejan la historia con ceros.
     for (int window : {0, 3}) {
         const ModelConfig c = tiny_config(window);
         const ModelWeights w = random_model(c);
@@ -174,8 +159,6 @@ TEST(Engine, ResetGivesTheSameResultAgain) {
 }
 
 TEST(Engine, OneEngineServesInterleavedSequences) {
-    // El estado vive en la caché, no en el motor: alternar dos secuencias con un mismo motor da
-    // lo mismo que procesarlas por separado (lo que necesitará el servidor de la etapa 6).
     const ModelConfig c = tiny_config();
     const ModelWeights w = random_model(c);
     const auto a = random_tokens(8, c.vocab_size, 3), b = random_tokens(8, c.vocab_size, 4);
@@ -200,8 +183,6 @@ TEST(Engine, OneEngineServesInterleavedSequences) {
     EXPECT_EQ(lb, alone(b));
 }
 
-// ---- Greedy ---------------------------------------------------------------------------------
-
 TEST(Engine, GreedyFollowsTheArgmaxOfEachStep) {
     const ModelConfig c = tiny_config();
     const ModelWeights w = random_model(c);
@@ -220,9 +201,7 @@ TEST(Engine, GreedyFollowsTheArgmaxOfEachStep) {
 }
 
 TEST(Engine, GreedyStopsWhenTheContextIsFull) {
-    // Como reference/model.py: con un prompt de N tokens y contexto C salen como máximo
-    // C − N + 1 tokens (el último se devuelve aunque ya no quepa en la caché).
-    const ModelConfig c = tiny_config();  // contexto 12
+    const ModelConfig c = tiny_config();
     const ModelWeights w = random_model(c);
     CpuEngine engine(w);
     EXPECT_EQ(engine.generate_greedy(random_tokens(5, c.vocab_size), 50).size(), 8u);
@@ -237,8 +216,6 @@ TEST(Engine, ArgmaxReturnsTheFirstOfTies) {
     EXPECT_THROW(argmax(v.data(), 0), std::invalid_argument);
 }
 
-// ---- Errores y memoria ----------------------------------------------------------------------
-
 TEST(Engine, RejectsInvalidPromptsAndCaches) {
     const ModelConfig c = tiny_config();
     const ModelWeights w = random_model(c);
@@ -252,7 +229,7 @@ TEST(Engine, RejectsInvalidPromptsAndCaches) {
     EXPECT_EQ(cache.pos(), 0) << "un error no debe avanzar la caché";
 
     engine.prefill(long_prompt.data(), 2, cache);
-    EXPECT_THROW(engine.prefill(long_prompt.data(), 2, cache), std::invalid_argument);  // no vacía
+    EXPECT_THROW(engine.prefill(long_prompt.data(), 2, cache), std::invalid_argument);
 
     ModelConfig other = c;
     other.max_seq_len = 16;
@@ -277,11 +254,7 @@ TEST(Engine, CacheMemoryMatchesTheConfigFormula) {
     EXPECT_EQ(cache.bytes(), c.kv_cache_bytes(1, c.max_seq_len) + sizeof(float) * c.n_layers * 3 * c.d_model);
 }
 
-// ---- CPU-mt ---------------------------------------------------------------------------------
-
 TEST(Engine, MultithreadedEngineIsBitIdenticalToSequential) {
-    // Cada salida de las lineales y cada par (consulta, cabeza) de la atención lo calcula un solo
-    // hilo en el mismo orden: logits, caché y greedy no dependen del número de hilos (ADR-023).
     for (int window : {0, 3}) {
         const ModelConfig c = tiny_config(window);
         const ModelWeights w = random_model(c);
@@ -306,4 +279,4 @@ TEST(Engine, MultithreadedEngineIsBitIdenticalToSequential) {
     }
 }
 
-}  // namespace
+}

@@ -34,7 +34,6 @@ class ReferenceIntegrityTest(unittest.TestCase):
                     self.assertEqual(actual, digest, f"{rel}/{name} cambió respecto del original")
 
     def test_no_unlisted_files(self):
-        # Un archivo nuevo dentro de una carpeta de referencia rompería la regla de "sin modificar".
         own = {"SHA256SUMS", "SOURCE.md"}
         for rel in FOLDERS:
             folder = REPO / rel

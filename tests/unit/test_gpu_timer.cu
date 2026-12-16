@@ -1,4 +1,3 @@
-// El cronómetro de GPU sigue el protocolo calentamiento + N corridas, emulado o en la T4.
 #include <gtest/gtest.h>
 
 #include "tinyllm/bench/gpu_timer.h"
@@ -9,7 +8,7 @@ __global__ void increment(int* counter) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *counter += 1;
 }
 
-}  // namespace
+}
 
 TEST(GpuTimer, CountsWarmupAndRuns) {
     if (!tinyllm::cuda_compat::device_available()) GTEST_SKIP() << "no hay GPU disponible";

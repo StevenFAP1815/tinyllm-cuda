@@ -1,16 +1,3 @@
-// Mide el muestreo (etapa 5, escenario S5 del marcador): CPU frente a GPU sobre un lote de filas
-// de logits, para greedy, top-p 0,9 y top-k 50 + top-p 0,9 con T = 0,8.
-//
-//   bench_sampling --out DIR [--warmup 3] [--runs 10] [--rows 1,4,16,64] [--vocab 1024]
-//
-// Tres implementaciones por caso:
-//   CPU-seq    sampling::sample_batch en el host (steady_clock).
-//   GPU        solo el kernel, con los logits ya en la GPU (como en el motor): eventos CUDA.
-//   GPU+copia  subir los logits, el kernel y bajar los tokens: lo que cuesta si los logits
-//              estuvieran en el host. Así se ve dónde cruza la GPU a la CPU con y sin copias.
-// Escribe DIR/sampling.csv y DIR/sampling.env.json. Sin GPU corre emulado: solo para comprobar
-// que funciona, nunca para medir (ADR-019).
-
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -81,7 +68,7 @@ struct Case {
     SamplingParams params;
 };
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
@@ -100,7 +87,6 @@ int main(int argc, char** argv) {
         const Case cases[] = {{"greedy", greedy}, {"top-p 0.9", top_p}, {"top-k 50 + top-p 0.9, T 0.8", combined}};
 
         for (int rows : a.rows) {
-            // Logits con la escala de los del modelo entrenado (desvío ~3).
             std::mt19937 rng(1);
             std::normal_distribution<float> dist(0.0f, 3.0f);
             std::vector<float> logits(static_cast<std::size_t>(rows) * a.vocab);

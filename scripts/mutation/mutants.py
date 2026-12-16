@@ -36,12 +36,11 @@ TARGETS = {
             ("multihilo: cada hilo salta su primer par de la atención",
              "for (std::size_t p = p0; p < p1; ++p) {", "for (std::size_t p = p0 + (p0 > 0); p < p1; ++p) {"),
             ("historia: se queda con las primeras filas",
-             "const int s = rows + r;  // posición en [history; x]", "const int s = r;  // posición en [history; x]"),
+             "const int s = rows + r;", "const int s = r;"),
             ("store_kv: K y V intercambiadas", "std::copy(row + d, row + 2 * d, k_cache + dst);",
              "std::copy(row + 2 * d, row + 3 * d, k_cache + dst);"),
         ],
     },
-    # Kernels naive (4.1): la cota de ADR-024 debe dejar pasar el redondeo pero no estos errores.
     "ops_gpu": {
         "source": "src/engine/ops_gpu.cu",
         "test": "test_ops_gpu",
@@ -93,7 +92,6 @@ TARGETS = {
              "const std::size_t dst = i * d + c;"),
         ],
     },
-    # Motor GPU (4.2): errores de encadenamiento que los kernels por separado no muestran.
     "engine_gpu": {
         "source": "src/engine/engine_gpu.cu",
         "test": "test_engine_gpu",

@@ -28,7 +28,9 @@
 //                                     softmax (reducciones del máximo y de la suma) y suma
 //                                     ponderada de V (los hilos se reparten las columnas). Las
 //                                     puntuaciones viven en memoria compartida: la matriz N × N
-//                                     no se guarda en memoria global.
+//                                     no se guarda en memoria global. Es la versión del prefill.
+//   attention (split-K, 4.3c)         para el decode: un warp por trozo de 32 claves con softmax en
+//                                     línea, y un kernel que une los trozos (ADR-029).
 //
 // Diferencias numéricas con la CPU (por eso las pruebas usan la cota de ADR-024, no igualdad):
 // las reducciones suman en otro orden, y nvcc fusiona `acc += a * b` en una FMA (un solo
@@ -413,6 +415,93 @@ __global__ void attention_kernel(const float* q, int q_stride, const float* k, c
     }
 }
 
+// --- Atención con las claves repartidas (split-K, 4.3c, ADR-029) ----------------------------------
+// Un warp (bloque de 32 hilos) por (trozo de kAttentionSplitKeys claves, consulta, cabeza):
+// blockIdx.x = trozo, blockIdx.y = i · n_heads + h. En el decode hay 1 consulta, así que el kernel
+// naive lanza solo n_heads bloques; repartir las claves multiplica los bloques por el número de
+// trozos (hasta 64 con 2048 claves).
+//
+// Softmax en línea: el warp recorre sus claves una a una llevando m (máximo visto), l (Σ exp(s − m))
+// y o (Σ exp(s − m) · v, sin normalizar). Si llega un máximo nuevo, lo acumulado se reescala por
+// exp(m_viejo − m_nuevo). Así no hace falta guardar las puntuaciones (no hay límite de claves).
+// Cada clave: los 32 carriles se reparten las columnas de q·k (lectura coalescente de la fila de K)
+// y la suman con shuffles en mariposa (__shfl_xor_sync deja la suma en todos los carriles).
+// Salida: un parcial (o[head_dim], m, l) por trozo en `partial`; attention_combine_kernel los une.
+constexpr int kMaxColsPerLane = 4;  // head_dim <= 128
+
+__global__ void attention_split_kernel(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
+                                       float* partial, int n_heads, int head_dim, int first_query_pos, int window,
+                                       float scale, int n_splits) {
+    const int split = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int i = qh / n_heads, h = qh % n_heads;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int pos = first_query_pos + i;
+    const int first_key = window > 0 ? max(0, pos - window + 1) : 0;
+    const int n_visible = pos - first_key + 1;
+    const int begin = split * kAttentionSplitKeys;
+    const int end = min(begin + kAttentionSplitKeys, n_visible);  // trozo vacío si begin >= n_visible
+
+    const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * head_dim;
+    float qr[kMaxColsPerLane], o[kMaxColsPerLane];
+    for (int c = 0; c < kMaxColsPerLane; ++c) {
+        const int e = lane + 32 * c;
+        qr[c] = e < head_dim ? qi[e] : 0.0f;
+        o[c] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (int s = begin; s < end; ++s) {
+        const std::size_t row = static_cast<std::size_t>(first_key + s) * kv_stride + h * head_dim;
+        float dot = 0.0f;
+        for (int c = 0; c < kMaxColsPerLane; ++c) {
+            const int e = lane + 32 * c;
+            if (e < head_dim) dot += qr[c] * k[row + e];
+        }
+        for (int offset = 16; offset > 0; offset /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+        const float score = dot * scale;
+        const float m_new = fmaxf(m, score);
+        const float corr = expf(m - m_new);  // la primera vez exp(−inf) = 0
+        const float p = expf(score - m_new);
+        l = l * corr + p;
+        for (int c = 0; c < kMaxColsPerLane; ++c) {
+            const int e = lane + 32 * c;
+            if (e < head_dim) o[c] = o[c] * corr + p * v[row + e];
+        }
+        m = m_new;
+    }
+    float* out = partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2);
+    for (int c = 0; c < kMaxColsPerLane; ++c) {
+        const int e = lane + 32 * c;
+        if (e < head_dim) out[e] = o[c];
+    }
+    if (lane == 0) {
+        out[head_dim] = m;
+        out[head_dim + 1] = l;
+    }
+}
+
+// Une los trozos de cada (consulta, cabeza): con M = max m_s, cada trozo pesa w_s = exp(m_s − M);
+// salida = Σ w_s · o_s / Σ w_s · l_s. Un bloque por (consulta, cabeza), un hilo por columna. Los
+// trozos vacíos (m = −inf, l = 0) pesan 0.
+__global__ void attention_combine_kernel(const float* partial, float* out, int out_stride, int n_heads, int head_dim,
+                                         int n_splits) {
+    const int qh = static_cast<int>(blockIdx.x);
+    const int i = qh / n_heads, h = qh % n_heads;
+    const float* base = partial + static_cast<std::size_t>(qh) * n_splits * (head_dim + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) M = fmaxf(M, base[s * (head_dim + 2) + head_dim]);
+    for (int e = static_cast<int>(threadIdx.x); e < head_dim; e += static_cast<int>(blockDim.x)) {
+        float L = 0.0f, acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float* ps = base + s * (head_dim + 2);
+            const float w = expf(ps[head_dim] - M);
+            L += w * ps[head_dim + 1];
+            acc += w * ps[e];
+        }
+        out[static_cast<std::size_t>(i) * out_stride + h * head_dim + e] = acc / L;
+    }
+}
+
 }  // namespace
 
 // --- Lanzadores: validan como la versión CPU y lanzan sin esperar ---------------------------------
@@ -560,8 +649,11 @@ void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache,
     check_launch("store_kv");
 }
 
-void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
-               int out_stride, const AttentionShape& s, cudaStream_t stream) {
+namespace {
+
+// Validación común de las versiones de la atención; devuelve las claves visibles de la última
+// consulta (la que más ve: todo el prefijo, o `window` claves).
+int validate_attention(const AttentionShape& s, int q_stride, int kv_stride, int out_stride) {
     require(s.n_queries >= 0 && s.n_heads > 0 && s.head_dim > 0 && s.first_query_pos >= 0 && s.window >= 0,
             "attention", "dimensiones inválidas");
     require(s.first_query_pos + s.n_queries <= s.n_keys, "attention",
@@ -570,8 +662,55 @@ void attention(const float* q, int q_stride, const float* k, const float* v, int
     const int width = s.n_heads * s.head_dim;
     require(q_stride >= width && kv_stride >= width && out_stride >= width, "attention",
             "un paso entre filas es menor que n_heads · head_dim");
-    // La consulta con más claves visibles es la última: ve todo el prefijo, o `window` claves.
-    const int max_visible = s.window > 0 ? std::min(s.window, s.n_keys) : s.n_keys;
+    return s.window > 0 ? std::min(s.window, s.n_keys) : s.n_keys;
+}
+
+int split_count(int max_visible) { return (max_visible + kAttentionSplitKeys - 1) / kAttentionSplitKeys; }
+
+}  // namespace
+
+std::size_t attention_split_workspace_floats(int n_queries, int n_heads, int head_dim, int max_visible_keys) {
+    return static_cast<std::size_t>(n_queries) * n_heads * split_count(max_visible_keys) * (head_dim + 2);
+}
+
+void attention_split(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+                     int out_stride, const AttentionShape& s, float* workspace, std::size_t workspace_floats,
+                     cudaStream_t stream) {
+    const int max_visible = validate_attention(s, q_stride, kv_stride, out_stride);
+    require(s.head_dim <= 32 * kMaxColsPerLane, "attention_split",
+            "head_dim " + std::to_string(s.head_dim) + " supera " + std::to_string(32 * kMaxColsPerLane));
+    const std::size_t needed = attention_split_workspace_floats(s.n_queries, s.n_heads, s.head_dim, max_visible);
+    require(workspace != nullptr && workspace_floats >= needed, "attention_split",
+            "el búfer de trabajo tiene " + std::to_string(workspace_floats) + " floats y hacen falta " +
+                std::to_string(needed));
+    if (s.n_queries == 0) return;
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(s.head_dim));
+    const int n_splits = split_count(max_visible);
+    const unsigned int pairs = static_cast<unsigned int>(s.n_queries) * static_cast<unsigned int>(s.n_heads);
+    TINYLLM_LAUNCH(attention_split_kernel, dim3(static_cast<unsigned int>(n_splits), pairs), dim3(32), 0, stream, q,
+                   q_stride, k, v, kv_stride, workspace, s.n_heads, s.head_dim, s.first_query_pos, s.window, scale,
+                   n_splits);
+    check_launch("attention_split");
+    const unsigned int combine_threads = static_cast<unsigned int>(std::min(128, (s.head_dim + 31) / 32 * 32));
+    TINYLLM_LAUNCH(attention_combine_kernel, dim3(pairs), dim3(combine_threads), 0, stream, workspace, out,
+                   out_stride, s.n_heads, s.head_dim, n_splits);
+    check_launch("attention_combine");
+}
+
+void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+               int out_stride, const AttentionShape& s, float* workspace, std::size_t workspace_floats,
+               cudaStream_t stream) {
+    if (attention_uses_split(s)) {
+        attention_split(q, q_stride, k, v, kv_stride, out, out_stride, s, workspace, workspace_floats, stream);
+    } else {
+        attention_naive(q, q_stride, k, v, kv_stride, out, out_stride, s, stream);
+    }
+}
+
+void attention_naive(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+                     int out_stride, const AttentionShape& s, cudaStream_t stream) {
+    const int max_visible = validate_attention(s, q_stride, kv_stride, out_stride);
     require(max_visible <= kMaxAttentionKeys, "attention",
             std::to_string(max_visible) + " claves visibles no caben en memoria compartida (máximo " +
                 std::to_string(kMaxAttentionKeys) + ")");

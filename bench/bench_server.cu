@@ -147,7 +147,13 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
         std::vector<float> u(slots.size());
         for (int i = 0; i < B; ++i) slots[i] = i;
         std::vector<double> samples;
-        for (int run = 0; run < a.warmup + a.runs; ++run) {
+        // Calentamiento: al menos --warmup corridas y 0,5 s, para que la T4 ya tenga el reloj alto (P-013;
+        // en EXP-023 el primer lote medido, sin esto, salía ~1,5x más lento).
+        const Clock::time_point warm_until = Clock::now() + std::chrono::milliseconds(500);
+        int warm = 0;
+        for (int run = 0; static_cast<int>(samples.size()) < a.runs; ++run) {
+            const bool measured = warm >= a.warmup && Clock::now() >= warm_until;
+            if (!measured) ++warm;
             for (int i = 0; i < B; ++i)
                 tokens[i] = engine->prefill(i, random_prompt(a.prompt, c.vocab_size, 1000u * run + i),
                                             sampling::uniform(static_cast<std::uint64_t>(i), 0));
@@ -157,7 +163,7 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
                 engine->decode(slots, tokens, u, next);
                 tokens = next;
             }
-            if (run >= a.warmup) samples.push_back(ms_since(t0) / a.steps);  // ms por paso
+            if (measured) samples.push_back(ms_since(t0) / a.steps);  // ms por paso
         }
         bench::Record r;
         r.benchmark = "server_batch";

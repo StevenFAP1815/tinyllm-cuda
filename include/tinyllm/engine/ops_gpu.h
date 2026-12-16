@@ -52,8 +52,9 @@ void linear_tiled4x4(const float* x, const float* W, const float* bias, float* y
                      cudaStream_t stream = nullptr);
 // ¿linear() usa los mosaicos con esta forma? Desde kTiledMinRowsSmallW filas si W (in · out floats)
 // ocupa como mucho la mitad de la caché L2, y desde kTiledMinRowsLargeW si ocupa más. Umbrales del
-// barrido de EXP-019.
-constexpr int kTiledMinRowsLargeW = 16;
+// barrido de EXP-019; el de W grande, recalibrado en EXP-023 (32 en lugar de 16) después de que
+// el warp por salida pasó a leer W una sola vez para todas las filas.
+constexpr int kTiledMinRowsLargeW = 32;
 constexpr int kTiledMinRowsSmallW = 128;
 bool linear_uses_tiles(int rows, int in, int out);
 // Tamaño de la caché L2 de la GPU actual (en la emulación, o si CUDA no lo informa: el de la T4).

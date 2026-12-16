@@ -3,14 +3,16 @@
 //   bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]
 //                    [--rows 1,2,4,...] [--linear naive,warp,tiled,tiled4x4] [--kernels naive,optimized]
 //                    [--profile prefill|decode]
-//                    [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]] ...
+//                    [--weights W.bin --name NOMBRE [--prefill 256[,512,...]] [--decode-from 128[,...]] [--decode 32]] ...
 //
 // 1. La lineal aislada, cada versión de --linear, con las formas de bench_engine_cpu y las filas de
 //    --rows (de 1, el decode, a 256, un prefill): solo el kernel, con los datos ya en la GPU. El
 //    barrido de filas dice desde cuántas filas conviene cada versión.
-// 2. Por cada --weights y cada modo de --kernels: prefill de --prefill tokens y decode de --decode
-//    tokens tras un prompt de --decode-from tokens, de punta a punta: subir los ids, todos los
-//    kernels y bajar los logits (en el decode, también el argmax en el host entre pasos).
+// 2. Por cada --weights y cada modo de --kernels: prefill de cada largo de --prefill y decode de
+//    --decode tokens tras un prompt de cada largo de --decode-from (el costo por token según crece
+//    el contexto), de punta a punta: subir los ids, todos los kernels y bajar los logits (en el
+//    decode, también el argmax en el host entre pasos). Los largos que no caben en el contexto
+//    del modelo se recortan a lo que cabe.
 //
 // Tiempos con eventos CUDA (bench/gpu_timer.h): mediana de --runs corridas tras --warmup.
 // Escribe DIR/engine_gpu.csv y DIR/engine_gpu.env.json. GFLOP/s cuenta solo las lineales, como
@@ -68,7 +70,8 @@ void profiler_stop() {
 
 struct ModelRun {
     std::string weights, name;
-    int prefill = 256, decode_from = 128, decode = 32;
+    std::vector<int> prefill = {256}, decode_from = {128};
+    int decode = 32;
     bench::MeasureConfig cfg;
 };
 
@@ -109,6 +112,12 @@ std::vector<std::string> split(const std::string& v) {
     return parts;
 }
 
+std::vector<int> to_ints(const std::string& k, const std::string& v) {
+    std::vector<int> out;
+    for (const auto& p : split(v)) out.push_back(to_int(k, p, 1));
+    return out;
+}
+
 Args parse(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -139,12 +148,12 @@ Args parse(int argc, char** argv) {
             a.profile = v;
         } else if (k == "--warmup") cfg.warmup = to_int(k, v, 0);
         else if (k == "--runs") cfg.runs = to_int(k, v, 1);
-        else if (k == "--weights") a.models.push_back({v, "", 256, 128, 32, a.cfg});
+        else if (k == "--weights") a.models.push_back({v, "", {256}, {128}, 32, a.cfg});
         else if (!m && (k == "--name" || k == "--prefill" || k == "--decode-from" || k == "--decode")) {
             usage(k + " va después de un --weights");
         } else if (k == "--name") m->name = v;
-        else if (k == "--prefill") m->prefill = to_int(k, v, 1);
-        else if (k == "--decode-from") m->decode_from = to_int(k, v, 1);
+        else if (k == "--prefill") m->prefill = to_ints(k, v);
+        else if (k == "--decode-from") m->decode_from = to_ints(k, v);
         else if (k == "--decode") m->decode = to_int(k, v, 1);
         else usage("opción desconocida: " + k);
     }
@@ -224,21 +233,27 @@ double linear_flops_per_token(const ModelConfig& c) {
 }
 
 struct ModelInputs {
-    int prefill, decode_from;
+    std::vector<int> prefill, decode_from;  // recortados al contexto, sin repetidos
     std::vector<int> prompt;
 };
 
 ModelInputs model_inputs(const ModelRun& m, const ModelConfig& c) {
     ModelInputs in;
-    in.prefill = std::min(m.prefill, c.max_seq_len);
-    in.decode_from = std::min(m.decode_from, c.max_seq_len - m.decode);
-    if (in.decode_from < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
+    if (c.max_seq_len - m.decode < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
+    auto add = [](std::vector<int>& list, int v) {
+        if (std::find(list.begin(), list.end(), v) == list.end()) list.push_back(v);
+    };
+    for (int p : m.prefill) add(in.prefill, std::min(p, c.max_seq_len));
+    for (int f : m.decode_from) add(in.decode_from, std::min(f, c.max_seq_len - m.decode));
     std::mt19937 rng(1);
     std::uniform_int_distribution<int> tok(0, c.vocab_size - 1);
-    in.prompt.resize(static_cast<std::size_t>(std::max(in.prefill, in.decode_from)));
+    in.prompt.resize(static_cast<std::size_t>(c.max_seq_len));
     for (auto& t : in.prompt) t = tok(rng);
     return in;
 }
+
+void bench_decode(const ModelRun& m, const ModelConfig& c, GpuEngine& engine, GpuKvCache& cache,
+                  const std::vector<int>& prompt, int from, GpuKernels kernels, bench::CsvWriter& csv);
 
 void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, bench::CsvWriter& csv) {
     const ModelConfig& c = w.config();
@@ -249,29 +264,36 @@ void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, b
     GpuKvCache cache(c);
     const std::string cfg = "model=" + m.name;
 
-    bench::Record r;
-    r.benchmark = "prefill";
-    r.impl = kernels_name(kernels);
-    r.config = cfg + ";tokens=" + std::to_string(in.prefill) + ";runs=" + std::to_string(m.cfg.runs);
-    r.size = in.prefill;
-    r.stats = bench::measure_gpu(
-        [&] {
-            cache.reset();
-            engine.prefill(in.prompt.data(), in.prefill, cache);
-        },
-        m.cfg);
-    r.gflops = bench::gflop_per_s(per_token * in.prefill + logits, r.stats.median);
-    report(csv, r);
+    for (int tokens : in.prefill) {
+        bench::Record r;
+        r.benchmark = "prefill";
+        r.impl = kernels_name(kernels);
+        r.config = cfg + ";tokens=" + std::to_string(tokens) + ";runs=" + std::to_string(m.cfg.runs);
+        r.size = tokens;
+        r.stats = bench::measure_gpu(
+            [&] {
+                cache.reset();
+                engine.prefill(in.prompt.data(), tokens, cache);
+            },
+            m.cfg);
+        r.gflops = bench::gflop_per_s(per_token * tokens + logits, r.stats.median);
+        report(csv, r);
+    }
+    for (int from : in.decode_from) bench_decode(m, c, engine, cache, in.prompt, from, kernels, csv);
+}
 
-    // Decode: el prefill de decode_from tokens va antes de cada medición y queda fuera; se mide
-    // el bloque de `decode` pasos (con un evento antes y otro después) y se informa por token.
+// Decode: el prefill de `from` tokens va antes de cada medición y queda fuera; se mide el bloque
+// de `decode` pasos (con un evento antes y otro después) y se informa por token.
+void bench_decode(const ModelRun& m, const ModelConfig& c, GpuEngine& engine, GpuKvCache& cache,
+                  const std::vector<int>& prompt, int from, GpuKernels kernels, bench::CsvWriter& csv) {
+    const double per_token = linear_flops_per_token(c), logits = 2.0 * c.d_model * c.vocab_size;
     std::vector<double> samples;
     cudaEvent_t start, stop;
     TINYLLM_CUDA_CHECK(cudaEventCreate(&start));
     TINYLLM_CUDA_CHECK(cudaEventCreate(&stop));
     for (int i = 0; i < m.cfg.warmup + m.cfg.runs; ++i) {
         cache.reset();
-        int next = argmax(engine.prefill(in.prompt.data(), in.decode_from, cache), c.vocab_size);
+        int next = argmax(engine.prefill(prompt.data(), from, cache), c.vocab_size);
         TINYLLM_CUDA_CHECK(cudaEventRecord(start));
         for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
         TINYLLM_CUDA_CHECK(cudaEventRecord(stop));
@@ -286,7 +308,7 @@ void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, b
     bench::Record d;
     d.benchmark = "decode";
     d.impl = kernels_name(kernels);
-    d.config = cfg + ";from=" + std::to_string(in.decode_from) + ";steps=" + std::to_string(m.decode) +
+    d.config = "model=" + m.name + ";from=" + std::to_string(from) + ";steps=" + std::to_string(m.decode) +
                ";runs=" + std::to_string(m.cfg.runs);
     d.size = 1;
     d.stats = bench::summarize(samples);
@@ -309,10 +331,10 @@ void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels,
         cache.reset();
         if (phase == "prefill") {
             if (profiled) profiler_start();
-            engine.prefill(in.prompt.data(), in.prefill, cache);
+            engine.prefill(in.prompt.data(), in.prefill.front(), cache);
             if (profiled) profiler_stop();
         } else {
-            int next = argmax(engine.prefill(in.prompt.data(), in.decode_from, cache), c.vocab_size);
+            int next = argmax(engine.prefill(in.prompt.data(), in.decode_from.front(), cache), c.vocab_size);
             if (profiled) profiler_start();
             for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
             if (profiled) profiler_stop();
@@ -320,7 +342,7 @@ void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels,
         if (profiled) break;
     }
     std::printf("perfilado: %s, %s, %s (%d %s)\n", m.name.c_str(), kernels_name(kernels), phase.c_str(),
-                phase == "prefill" ? in.prefill : m.decode, phase == "prefill" ? "tokens" : "pasos");
+                phase == "prefill" ? in.prefill.front() : m.decode, phase == "prefill" ? "tokens" : "pasos");
 }
 
 }  // namespace

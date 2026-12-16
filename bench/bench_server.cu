@@ -11,7 +11,7 @@
 //
 //   bench_server --weights W.bin --out DIR [--device gpu|cpu] [--threads 1] [--warmup 2] [--runs 10]
 //                [--batches 1,4,16,64] [--clients 1,4,16] [--requests 10] [--tokens 32] [--steps 16]
-//                [--prompt 16]
+//                [--prompt 16] [--sections batch,clients,metrics]
 //
 // Todo con steady_clock: cada paso de decode termina bajando los tokens de la GPU (una espera), así
 // que el reloj del host mide el paso completo. Escribe DIR/server-<dispositivo>.csv,
@@ -53,13 +53,15 @@ struct Args {
     std::string weights, out, device = "gpu";
     int threads = 1, warmup = 2, runs = 10, requests = 10, tokens = 32, steps = 16, prompt = 16;
     std::vector<int> batches = {1, 4, 16, 64}, clients = {1, 4, 16};
+    std::string sections = "batch,clients,metrics";
+    bool runs_section(const char* s) const { return ("," + sections + ",").find("," + std::string(s) + ",") != std::string::npos; }
 };
 
 [[noreturn]] void usage(const std::string& why) {
     std::fprintf(stderr,
                  "error: %s\nuso: bench_server --weights W.bin --out DIR [--device gpu|cpu] [--threads 1] [--warmup 2]\n"
                  "       [--runs 10] [--batches 1,4,16,64] [--clients 1,4,16] [--requests 10] [--tokens 32]\n"
-                 "       [--steps 16] [--prompt 16]\n",
+                 "       [--steps 16] [--prompt 16] [--sections batch,clients,metrics]\n",
                  why.c_str());
     std::exit(2);
 }
@@ -98,6 +100,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--prompt") a.prompt = to_int(k, v, 1);
         else if (k == "--batches") a.batches = to_list(k, v);
         else if (k == "--clients") a.clients = to_list(k, v);
+        else if (k == "--sections") a.sections = v;
         else usage("opción desconocida: " + k);
     }
     if (a.weights.empty() || a.out.empty()) usage("--weights y --out son obligatorios");
@@ -144,7 +147,13 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
         std::vector<float> u(slots.size());
         for (int i = 0; i < B; ++i) slots[i] = i;
         std::vector<double> samples;
-        for (int run = 0; run < a.warmup + a.runs; ++run) {
+        // Calentamiento: al menos --warmup corridas y 0,5 s, para que la T4 ya tenga el reloj alto (P-013;
+        // en EXP-023 el primer lote medido, sin esto, salía ~1,5x más lento).
+        const Clock::time_point warm_until = Clock::now() + std::chrono::milliseconds(500);
+        int warm = 0;
+        for (int run = 0; static_cast<int>(samples.size()) < a.runs; ++run) {
+            const bool measured = warm >= a.warmup && Clock::now() >= warm_until;
+            if (!measured) ++warm;
             for (int i = 0; i < B; ++i)
                 tokens[i] = engine->prefill(i, random_prompt(a.prompt, c.vocab_size, 1000u * run + i),
                                             sampling::uniform(static_cast<std::uint64_t>(i), 0));
@@ -154,7 +163,7 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
                 engine->decode(slots, tokens, u, next);
                 tokens = next;
             }
-            if (run >= a.warmup) samples.push_back(ms_since(t0) / a.steps);  // ms por paso
+            if (measured) samples.push_back(ms_since(t0) / a.steps);  // ms por paso
         }
         bench::Record r;
         r.benchmark = "server_batch";
@@ -292,9 +301,9 @@ int main(int argc, char** argv) {
         bench::write_environment(a.out + "/server-" + a.device + ".env.json");
         std::printf("modelo %s · dispositivo %s · hilos CPU %d\n\n", w.config().to_string().c_str(), a.device.c_str(),
                     a.threads);
-        bench_batches(a, w, p, csv);
-        bench_clients(a, w, p, a.out + "/server-" + a.device + "-latency.csv");
-        bench_metrics(a, csv);
+        if (a.runs_section("batch")) bench_batches(a, w, p, csv);
+        if (a.runs_section("clients")) bench_clients(a, w, p, a.out + "/server-" + a.device + "-latency.csv");
+        if (a.runs_section("metrics")) bench_metrics(a, csv);
         std::printf("\nresultados: %s\n", csv.path().c_str());
         return 0;
     } catch (const std::exception& e) {

@@ -1,5 +1,6 @@
 #include "tinyllm/tokenizer/tokenizer.h"
 
+#include <algorithm>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -29,6 +30,10 @@ Tokenizer::Tokenizer(std::vector<Pair> merges) : merges_(std::move(merges)) {
         if (r != -1) throw std::invalid_argument("Tokenizer: la fusión " + std::to_string(k) + " está repetida");
         r = static_cast<int>(k);
     }
+    inner_pair_.assign(256 * 256, 0);
+    for (const std::string& t : vocab_)
+        for (std::size_t i = 0; i + 1 < t.size(); ++i)
+            inner_pair_[static_cast<unsigned char>(t[i]) * 256 + static_cast<unsigned char>(t[i + 1])] = 1;
 }
 
 Tokenizer Tokenizer::from_training(const BpeTrainResult& result) {
@@ -82,6 +87,35 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
 
     std::vector<TokenId> out;
     for (std::size_t i = 0; i != kNone; i = next[i]) out.push_back(tok[i]);
+    return out;
+}
+
+std::vector<TokenId> Tokenizer::encode_mt(std::string_view text, ThreadPool& pool) const {
+    const std::size_t n = text.size(), T = pool.num_threads();
+    if (T <= 1 || n < 2 * T) return encode(text);
+
+    // Bordes: desde el corte n·k/T, la primera posición i cuyo par (text[i-1], text[i]) no
+    // aparece dentro de ningún token. Ahí ninguna fusión puede unir los dos lados.
+    std::vector<std::size_t> cuts = {0};
+    for (std::size_t k = 1; k < T; ++k) {
+        std::size_t i = std::max(n * k / T, cuts.back() + 1);
+        while (i < n && inner_pair_[static_cast<unsigned char>(text[i - 1]) * 256 + static_cast<unsigned char>(text[i])])
+            ++i;
+        if (i >= n) break;
+        cuts.push_back(i);
+    }
+    cuts.push_back(n);
+
+    const std::size_t chunks = cuts.size() - 1;
+    std::vector<std::vector<TokenId>> parts(chunks);
+    pool.parallel_for(0, chunks, [&](std::size_t b, std::size_t e) {
+        for (std::size_t k = b; k < e; ++k) parts[k] = encode(text.substr(cuts[k], cuts[k + 1] - cuts[k]));
+    });
+    std::size_t total = 0;
+    for (const auto& p : parts) total += p.size();
+    std::vector<TokenId> out;
+    out.reserve(total);
+    for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
     return out;
 }
 

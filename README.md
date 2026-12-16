@@ -4,8 +4,8 @@ Motor de inferencia de un modelo de lenguaje pequeño escrito en C++ y CUDA: tok
 entrenado en GPU, forward pass de un transformer solo-decoder con caché KV, muestreo y un
 servidor concurrente con batching continuo, medido contra CPU y PyTorch en una Tesla T4.
 
-> Proyecto final académico. Estado: **Etapa 6** (servidor): tokenizer BPE completo
-> (CPU-seq, CPU-mt y GPU, codificar/decodificar y formato `.bpe`); materiales de referencia
+> Proyecto final académico. Estado: **Etapa 7** (benchmarking): tokenizer BPE completo
+> (entrenar y codificar en CPU-seq, CPU-mt y GPU, formato `.bpe`); materiales de referencia
 > integrados, modelo entrenado (1000 pasos, perplejidad de validación 38,2) y exportado para el
 > motor junto con 4 configuraciones de escala (hasta 154 M de parámetros); motor en CPU con
 > caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
@@ -14,7 +14,18 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > atención del decode con las claves repartidas) y la línea de tiempo con nsys y NVTX; muestreo del
 > siguiente token (greedy, temperatura, top-k y top-p) en CPU y GPU, reproducible con una semilla;
 > servidor concurrente con batching continuo: un hilo planificador dueño de la GPU y un paso de
-> decode en lote para todas las peticiones activas.
+> decode en lote para todas las peticiones activas; mediciones del informe y marcador S1–S7 contra
+> PyTorch en una sola sesión (notebook `12_benchmarks`, EXP-023).
+
+| Marcador en la T4 (EXP-023) | Nuestro | PyTorch GPU (eager) | Torch / nuestro |
+| --- | --- | --- | --- |
+| S1 decode del entrenado, contexto 256 | 0,50 ms | 6,65 ms | 13× |
+| S2 decode del 154 M, lote 16, contexto 2048 | 33,9 ms | 47,5 ms | 1,4× |
+| S3 prefill del 154 M, 2048 tokens | 1 938 ms | 305 ms | 0,16× |
+| S4 atención causal, N = 2048 | 119 ms | 2,98 ms | 0,025× |
+| S5 top-p 0,9, lote 64 | 0,065 ms | 0,58 ms | 8,9× |
+| S6 entrenar 768 fusiones (frente a Hugging Face en CPU) | 147 ms | 1 036 ms | 7,1× |
+| S7 servidor, 16 clientes (tokens/s) | 10 140 | 2 716 | 3,7× |
 
 ## Requisitos
 

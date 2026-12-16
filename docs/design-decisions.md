@@ -488,7 +488,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Prueba nueva con formas que no son múltiplos de ningún mosaico, otra justo en el umbral y una del motor con un prompt de `kTiledMinRows` + 4 tokens, que pasa por los mosaicos en el prefill y vuelve al warp en el decode.
   - Mutantes de los mosaicos: W con la fila de x, x sin la guarda de k, k que avanza dos trozos, filas de x equivocadas en los registros, trozo de W desde la fila del mosaico, sesgo de la primera salida. Falta una barrera no se incluye como mutante: en la emulación el error depende del orden de los hilos y no siempre aparece; lo cubren racecheck y synccheck en la T4. La regla es una función pública (`linear_uses_tiles`) con su propia prueba en los dos umbrales, así que sus mutantes sí se detectan (umbrales intercambiados, W que cabe si ocupa toda la L2, una fila de más). Con ellos, `ops_gpu` suma 28 mutantes y las pruebas detectan los 28; el de las filas de x equivocadas solo lo detecta la prueba de bordes nueva, porque con 5 filas o menos la fila equivocada también es un relleno de ceros.
   - La prueba del motor con prompt largo usa 132 tokens: las W del modelo diminuto caben en L2.
-
+- **Actualización (16 dic, EXP-023):** desde EXP-022 el warp por salida agrupa los warps de una misma salida y lee W una vez para todas las filas, así que aguanta más filas. Nuevo barrido en la T4 (warp frente a `tiled4x4`): los mosaicos ganan desde **32 filas** en qkv de d = 1024 y desde **48** en fc2 y en la proyección de salida; con 16 filas el warp es 1,7–2,5× más rápido. El umbral de W grande pasa de 16 a **32** filas (con 32, la suma de las tres formas empata entre las dos versiones). El de W chica (128) no cambia. Con pocas filas, `tiled4x4` pierde por lanzar pocos bloques (fc2: 16 bloques de 64 × 64 para 40 SM, 0,77 ms con 1 fila o con 128); split-K sigue siendo la solución de fondo.
 ## ADR-029: Atención del decode con las claves repartidas (split-K)
 
 - **Fecha:** 16 dic 2026 · **Estado:** Aceptado
@@ -549,3 +549,18 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Un lote con relleno (todas las secuencias alineadas a la misma posición, con máscara): evita las tablas de punteros, pero gasta cómputo en el relleno y obliga a mover las cachés cuando una secuencia termina.
   - Un mutex para las métricas: correcto, pero el lector bloquearía al planificador; con contadores independientes, los atomics bastan (se mide el costo de los dos en `bench_server`).
 - **Consecuencias:** nueva biblioteca `tinyllm_serving` (`src/server/`), app `tinyllm_server` (demo con métricas en vivo), `bench_server` (lote 1/4/16/64, latencia p50/p95 con 1/4/16 clientes, atomic frente a mutex) y el notebook `11_server` (pruebas en la T4, compute-sanitizer, ThreadSanitizer, nsys). Rango NVTX `tokenize` en el planificador. El lote máximo está limitado por la memoria de las cachés: 3 MB por lugar en el modelo entrenado y 201 MB en el de 154 M. Todas las peticiones de un servidor comparten los parámetros de muestreo.
+
+## ADR-033: encode multihilo por bordes seguros y encode en GPU por fusiones en orden de rango
+
+- **Fecha:** 16 dic 2026 · **Estado:** Aceptado
+- **Contexto:** la medición del tokenizer compara la codificación de todo el corpus en CPU-seq, CPU-mt y GPU, con el mismo resultado que `encode` (montículo de candidatos, O(n log n), ADR-014). El BPE no tiene pretokenización: cualquier fusión puede cruzar cualquier posición del texto, así que partirlo en trozos fijos cambiaría los tokens.
+- **Decisión:**
+  - **CPU-mt (`Tokenizer::encode_mt`):** el texto se parte solo entre dos bytes (x, y) que no aparecen juntos **dentro de ningún token del vocabulario** (una tabla de 256 × 256 calculada al construir el tokenizer). Una fusión que cruzara ese borde crearía un token que contiene x·y, y no existe ninguno: cada trozo se codifica con `encode` por su cuenta y se concatenan. Cada corte se busca desde n·k/T hacia adelante; si no aparece un borde seguro, ese trozo queda más largo (con un texto que el vocabulario puede fusionar entero, no se parte).
+  - **GPU (`encode_gpu`):** las fusiones se aplican en orden de rango, cada una sobre toda la secuencia, con los tres kernels de fusión del entrenamiento (contar → prefijo → escribir, ADR-017). Equivale al montículo porque fusionar el par de rango r solo crea pares que contienen el token nuevo (256 + r), y todo par que lo contiene tiene un rango mayor que r: ningún candidato de rango menor aparece después. Tras contar y hacer el prefijo se lee la nueva longitud (4 bytes); si no cambió, el par no aparece y se salta la escritura.
+- **Alternativas:**
+  - Partir por tamaño fijo y corregir los bordes después: hay que re-codificar una zona alrededor de cada borde de largo no acotado (una racha puede seguir fusionándose); más código para el mismo resultado.
+  - Montículo en la GPU: secuencial por naturaleza (un candidato por vez), sin paralelismo que aprovechar.
+  - Pretokenizar (como los tokenizers de Hugging Face) para paralelizar por palabras: cambia las reglas del BPE y el tokenizer ya entrenado (ADR-013).
+- **Consecuencias:**
+  - Las dos versiones dan exactamente los tokens de `encode` (pruebas con 1, 2, 3 y 7 hilos, un texto sin bordes seguros, rachas y bytes no vistos; la GPU en la emulación y en la T4).
+  - La GPU hace O(fusiones · n) trabajo en paralelo con una espera por fusión (768 lecturas de 4 bytes): pierde con textos chicos por los lanzamientos y gana con el corpus entero (EXP-023).

@@ -31,3 +31,14 @@ add_executable(bench_server)
 tinyllm_target_cuda_sources(bench_server bench_server.cu)
 target_link_libraries(bench_server PRIVATE tinyllm_bench tinyllm_serving)
 tinyllm_configure_target(bench_server)
+
+# Etapa 7: cada operación del motor por separado (CPU-seq, CPU-mt, GPU, GPU+copia) y el tokenizer.
+add_executable(bench_ops)
+tinyllm_target_cuda_sources(bench_ops bench_ops.cu)
+target_link_libraries(bench_ops PRIVATE tinyllm_bench tinyllm_engine)
+tinyllm_configure_target(bench_ops)
+
+add_executable(bench_tokenizer)
+tinyllm_target_cuda_sources(bench_tokenizer bench_tokenizer.cu)
+target_link_libraries(bench_tokenizer PRIVATE tinyllm_bench tinyllm_tokenizer)
+tinyllm_configure_target(bench_tokenizer)

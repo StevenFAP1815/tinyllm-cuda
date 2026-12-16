@@ -72,6 +72,44 @@ TEST(Tokenizer, EncodeMatchesReferenceOnUnseenText) {
     }
 }
 
+// encode_mt da lo mismo que encode con cualquier número de hilos, también cuando un borde cae
+// dentro de una racha o cerca del final.
+TEST(Tokenizer, EncodeMtMatchesEncode) {
+    std::mt19937 rng(13);
+    const auto tok = Tokenizer::from_training(train_bpe(random_text(rng, 8000, kAlphabet), {256 + 200, 2}));
+    for (std::size_t threads : {1u, 2u, 3u, 7u}) {
+        tinyllm::ThreadPool pool(threads);
+        for (std::size_t n : {0u, 1u, 5u, 13u, 4000u}) {
+            const auto text = random_text(rng, n, kAlphabet + "xyz");
+            EXPECT_EQ(tok.encode_mt(text, pool), tok.encode(text)) << "hilos=" << threads << " n=" << n;
+        }
+    }
+}
+
+// Sin ningún borde seguro (todo el texto es una racha que el vocabulario puede fusionar), encode_mt
+// no parte el texto y sigue dando lo mismo.
+TEST(Tokenizer, EncodeMtWithoutSafeBoundaries) {
+    const std::string text(1000, 'a');
+    const auto tok = Tokenizer::from_training(train_bpe(text, {256 + 6, 2}));
+    tinyllm::ThreadPool pool(4);
+    EXPECT_EQ(tok.encode_mt(text, pool), tok.encode(text));
+}
+
+// encode_gpu (emulado sin nvcc) da lo mismo que encode, con rachas y bytes no vistos.
+TEST(Tokenizer, EncodeGpuMatchesEncode) {
+    if (!bpe_gpu_available()) GTEST_SKIP() << "sin GPU";
+    std::mt19937 rng(14);
+    const auto tok = Tokenizer::from_training(train_bpe(random_text(rng, 3000, kAlphabet), {256 + 60, 2}));
+    for (std::size_t n : {0u, 1u, 2u, 700u}) {
+        const auto text = random_text(rng, n, kAlphabet + "xyz");
+        EncodeGpuTimings t;
+        EXPECT_EQ(encode_gpu(tok, text, &t), tok.encode(text)) << "n=" << n;
+    }
+    const std::string runs = "aaaaaaa baaab aa";
+    const auto run_tok = Tokenizer::from_training(train_bpe(runs + runs, {256 + 4, 2}));
+    EXPECT_EQ(encode_gpu(run_tok, runs), run_tok.encode(runs));
+}
+
 TEST(Tokenizer, OverlappingRunsMergeLeftToRight) {
     const Tokenizer tok({{'a', 'a'}});
     EXPECT_EQ(tok.encode("aaa"), (std::vector<TokenId>{256, 'a'}));

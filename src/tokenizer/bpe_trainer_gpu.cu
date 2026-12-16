@@ -12,6 +12,7 @@
 // Compila con nvcc (GPU) o con g++ a través de cuda_compat.h (emulado, solo para probar).
 
 #include "tinyllm/tokenizer/bpe_trainer.h"
+#include "tinyllm/tokenizer/tokenizer.h"
 
 #include <cstdint>
 #include <limits>
@@ -323,6 +324,63 @@ BpeTrainResult train_bpe_gpu(std::string_view text, const BpeTrainConfig& config
     result.tokens = std::move(host_seq);
     if (timings) *timings = local_timings;
     return result;
+}
+
+// encode en la GPU (etapa 7, ADR-033): las fusiones del tokenizer en orden de rango, cada una con
+// los tres kernels de fusión del entrenamiento. Tras contar y hacer el prefijo se lee la nueva
+// longitud (4 bytes); si no cambió, la fusión no aparece en el texto y se salta la escritura.
+std::vector<TokenId> encode_gpu(const Tokenizer& tokenizer, std::string_view text, EncodeGpuTimings* timings) {
+    if (text.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("encode_gpu: el texto supera los 4 GiB que admiten los índices de 32 bits");
+    }
+    std::vector<TokenId> host_seq(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) host_seq[i] = static_cast<unsigned char>(text[i]);
+    EncodeGpuTimings local;
+    if (text.size() < 2 || tokenizer.merges().empty()) {
+        if (timings) *timings = local;
+        return host_seq;
+    }
+
+    std::size_t n = text.size();
+    const std::size_t max_blocks = (n + kBlock - 1) / kBlock;
+    DeviceBuffer<std::uint32_t> d_seq(n), d_next(n), d_block_sums(max_blocks), d_length(1);
+    std::uint32_t* seq = d_seq.get();
+    std::uint32_t* next = d_next.get();
+
+    PhaseTimer timer(timings != nullptr);
+    timer.mark(0);
+    TINYLLM_CUDA_CHECK(cudaMemcpy(seq, host_seq.data(), n * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+    timer.mark(1);
+    const auto& merges = tokenizer.merges();
+    for (std::size_t k = 0; k < merges.size() && n >= 2; ++k) {
+        const TokenId a = merges[k].first, b = merges[k].second;
+        const auto id = static_cast<TokenId>(kNumByteTokens + k);
+        const auto blocks = static_cast<std::uint32_t>((n + kBlock - 1) / kBlock);
+        TINYLLM_LAUNCH(merge_count_kernel, dim3(blocks), dim3(kBlock), 0, nullptr, seq, n, a, b, d_block_sums.get());
+        TINYLLM_CUDA_CHECK(cudaGetLastError());
+        TINYLLM_LAUNCH(scan_block_sums_kernel, dim3(1), dim3(kBlock), 0, nullptr, d_block_sums.get(), blocks,
+                       d_length.get());
+        TINYLLM_CUDA_CHECK(cudaGetLastError());
+        std::uint32_t new_length = 0;
+        TINYLLM_CUDA_CHECK(cudaMemcpy(&new_length, d_length.get(), sizeof new_length, cudaMemcpyDeviceToHost));
+        if (new_length == n) continue;  // el par no aparece
+        TINYLLM_LAUNCH(merge_write_kernel, dim3(blocks), dim3(kBlock), 0, nullptr, seq, n, a, b, id,
+                       d_block_sums.get(), next);
+        TINYLLM_CUDA_CHECK(cudaGetLastError());
+        std::swap(seq, next);
+        n = new_length;
+    }
+    timer.mark(2);
+    host_seq.resize(n);
+    TINYLLM_CUDA_CHECK(cudaMemcpy(host_seq.data(), seq, n * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
+    timer.mark(3);
+    if (timings) {
+        local.upload_ms = timer.elapsed(0, 1);
+        local.merge_ms = timer.elapsed(1, 2);
+        local.download_ms = timer.elapsed(2, 3);
+        *timings = local;
+    }
+    return host_seq;
 }
 
 }  // namespace tinyllm::tokenizer

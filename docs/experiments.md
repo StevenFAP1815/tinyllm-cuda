@@ -738,3 +738,74 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **Hallazgo de la primera corrida (predicción 4, se cumple):** con el 154 M, 4 filas costaban 3× una. `linear_warp_kernel` ordenaba los warps por fila: cada fila recorría W entera y, como W (12–17 MB) no cabe en la L2 de 4 MB, la releía de la DRAM. Con los warps de una misma salida juntos, W baja una vez por paso: 9,40 → 3,35 ms (2,8×), el lote de 4 cuesta un 7 % más que el de 1.
   - **Lo que queda:** con el 154 M, 16 filas cuestan 4,5× que 4: desde 16 filas la lineal cambia a los mosaicos (`linear_uses_tiles`, ADR-028), regla medida en EXP-019 con el orden de warps anterior. Hay que volver a medir el umbral (etapa 7). Y los prefill de las admisiones van de a uno (20 % de la línea de tiempo con 16 clientes): un prefill en lote bajaría la espera del primer token.
 - **Qué probar después:** el barrido de la lineal de 1 a 256 filas con el nuevo orden de warps para recalibrar ADR-028; prefill en lote al admitir varias peticiones.
+
+## EXP-023: Mediciones del informe y marcador S1–S7 en una sola sesión
+- **Fecha · subetapa · máquina:** 16 dic 2026 · 7 · Colab: Tesla T4 (driver 580.82.07, CUDA 13.0, reloj máx. 1590 MHz), Intel Xeon @ 2,00 GHz con 2 vCPU (1 núcleo físico con 2 hilos), PyTorch 2.14.1+cu130. Notebook `12_benchmarks`, resultados en `MyDrive/tinyllm/results/raw/20261216-210149/bench/`.
+- **Pregunta y lo que esperaba:** las mediciones obligatorias del informe y el marcador contra PyTorch, en la misma sesión para poder compararlas. Cada sección del notebook tiene su predicción escrita antes de medir; las principales: la lineal en GPU gana desde 1 fila aun con copias; LayerNorm/GELU/convolución con copias cruzan entre 64 y 256 filas; la atención entre 16 y 64; el umbral de los mosaicos sube de 16 a 32–64 filas; el encode en GPU, sin ventaja clara sobre CPU-seq; ganamos S1 (2–4×), S5 y S7, perdemos S3 (0,3–0,6×) y S4.
+- **Qué cambié:** nada del motor durante la medición; las mediciones nuevas usan `bench_ops`, `bench_tokenizer` y el encode CPU-mt/GPU de ADR-033.
+- **Cómo lo medí:** mediana de 10 corridas tras el calentamiento (CPU-seq del 154 M y entrenar el BPE en CPU: 3 corridas tras 1, indicado en el CSV); GPU con eventos CUDA, CPU con `steady_clock`. Corrección en la misma sesión: motor GPU contra PyTorch 10/10 (peor error 7,6e-6, mismos 50 tokens greedy) y encode CPU-mt/GPU iguales a `encode`.
+- **Resultado:**
+
+  *Cada operación* (d = 1024; ms; "cruce" = filas desde las que la GPU gana siempre a la mejor CPU):
+
+  | Operación | 1 fila: CPU-seq / GPU / GPU+copia | 2048 filas: mejor CPU / GPU | Cruce GPU | Cruce GPU+copia |
+  | --- | --- | --- | --- | --- |
+  | layernorm | 0,0033 / 0,0081 / 0,031 | 8,1 / 0,092 (88×) | 16 | 64 |
+  | gelu (4d) | 0,039 / 0,0051 / 0,030 | 143 / 0,28 (507×) | 1 | 1 |
+  | conv1d | 0,0070 / 0,0056 / 0,022 | 8,7 / 0,100 (87×) | 1 | 16 |
+  | linear qkv | 1,30 / 0,053 / 0,073 | 2 172 / 11,5 (189×) | 1 | 1 |
+  | linear fc2 | 1,60 / 0,069 / 0,092 | 3 513 / 15,3 (230×) | 1 | 1 |
+  | atención causal | 0,0030 / 0,0095 / 0,029 | 4 189 / 119 (35×) | 16 | 16 |
+  | atención ventana 128 | 0,0031 / 0,0089 / 0,029 | 404 / 25,1 (16×) | 16 | 16 |
+  | muestreo top-p (V = 1024) | 0,087 / 0,054 / 0,074 | 64 filas: 6,5 / 0,065 (99×) | 1 | 1 |
+
+  *Lineal, warp frente a `tiled4x4`* (los mosaicos ganan desde): qkv d1024 **32** filas, fc2 d1024 **48**, o d1024 **48**. Con 16 filas, fc2: warp 0,34 ms, mosaicos 0,77. `tiled4x4` tarda lo mismo con 1 que con 128 filas (0,77 ms en fc2). Servidor, 154 M, ms por paso: B1 3,17 · B4 3,49 · B8 6,83 · B16 16,1 · B32 17,0.
+
+  *Prefill* (ms hasta el primer token):
+
+  | Modelo · tokens | CPU-seq | CPU-mt | GPU-naive | GPU-opt | CPU-mt / GPU-opt |
+  | --- | --- | --- | --- | --- | --- |
+  | entrenado · 32 / 128 / 256 | 57 / 239 / 510 | 54 / 339 / 486 | 6,1 / 21,8 / 43,8 | 0,94 / 2,54 / 4,45 | 57 / 134 / 109 |
+  | 154 M · 32 / 128 / 512 | 1 728 / 6 932 / 33 510 | 1 589 / 7 931 / 31 730 | 184 / 728 / 3 272 | 17,4 / 31,3 / 162 | 92 / 254 / 196 |
+  | 154 M · 2048 | — | — | 15 130 | 1 938 | — |
+  | 512 × 6 sin / con ventana · 512 | | | 344 / 340 | 28,4 / 19,0 | |
+
+  *Decode* (GPU-opt, ms por token según el contexto): entrenado 0,390 (1) → 0,432 (224); 154 M 3,06 (1) → 3,39 (512) → 3,66 (1024) → 4,33 (2040); 512 × 6 a 480 tokens: 0,741 sin ventana, 0,734 con ventana. CPU: entrenado 3,3 ms (CPU-seq), 154 M 70–89 ms. **Sin caché KV** (un prefill de n tokens por token) frente a con caché: entrenado 2,2× (32) → 10× (256); 154 M 5,7× (32) → 48× (512) → **448× (2048)**.
+
+  *Tokenizer* (ms; corpus de 1,95 MB):
+
+  | | CPU-seq | CPU-mt | GPU | CPU-seq / GPU |
+  | --- | --- | --- | --- | --- |
+  | entrenar 256 / 512 / 768 fusiones | 2 079 / 3 523 / 5 884 | 1 905 / 3 596 / 7 870 | 53,6 / 98,9 / 146,5 | 39 / 36 / 40 |
+  | encode 16 KB / 128 KB / 1 MB / todo | 2,8 / 28,1 / 344 / 720 | 1,8 / 18,9 / 213 / 468 | 12,9 / 17,3 / 39,4 / 65,6 | 0,22 / 1,6 / 8,7 / 11,0 |
+
+  Hugging Face (768 fusiones, CPU): 1 036 ms.
+
+  *Servidor* (entrenado): GPU 7 869 tokens/s con lote 4, 19 890 con 16 y 31 480 con 64; CPU-mt 259–354 tokens/s con cualquier lote. Latencia GPU (32 tokens): 1 cliente p50 16,0 ms, 4 → 19,3 / 20,4, 16 → 37,5 / 41,2 (13 490 tokens/s); CPU-mt: 116 ms, 16 → 1 841 / 2 652. Métricas: atomic 6,7–7,2 ns con 1–16 hilos; mutex 27 → 85 ns con 16.
+
+  *Marcador* (ms; S7 en tokens/s; cociente = Torch-GPU eager / nuestro, > 1 el nuestro es más rápido):
+
+  | Escenario | Nuestro | Torch-GPU | Torch-compiled | Torch-CPU (2 hilos) | Cociente |
+  | --- | --- | --- | --- | --- | --- |
+  | S1 decode entrenado, contexto 32 / 256 | 0,825 / 0,504 | 5,31 / 6,65 | 2,88 / 2,27 | 6,03 / 6,35 | **6,4 / 13,2** |
+  | S2 decode 154 M, lote 1 / 16, contexto 2048 | 4,20 / 33,9 | 9,72 / 47,5 | 15,0 / 46,8 | — | **2,3 / 1,4** |
+  | S3 prefill 154 M, 512 / 2048 | 162 / 1 938 | 63,2 / 305 | 64,4 / 303 | — | 0,39 / 0,16 |
+  | S4 atención causal, N 512 / 1024 / 2048 | 12,1 / 26,7 / 119 | 0,48 / 0,73 / 2,98 | 0,45 / 0,99 / 3,96 | 14,8 / 42,8 / 217 | 0,040 / 0,027 / 0,025 |
+  | S4 ventana 128, N 512 / 1024 / 2048 | 5,74 / 11,5 / 25,1 | 0,46 / 1,49 / 7,20 | 0,61 / 1,63 / 7,27 | 16,0 / 61,1 / 378 | 0,080 / 0,13 / 0,29 |
+  | S5 top-p 0,9, lote 1 / 64 | 0,054 / 0,065 | 0,42 / 0,58 | 0,33 / 0,47 | 0,33 / 57,9 | **7,8 / 8,9** |
+  | S6 entrenar 768 fusiones | 146,5 | — | — | HF 1 036 | **7,1** (frente a HF) |
+  | S7 16 clientes, prompt 64, 64 tokens (tokens/s) | 10 140 | 2 716 | — | 781 | **3,7** |
+
+  *Perfilado:* suma de los kernels con nsys frente al bench: entrenado prefill 92 %, decode 85 %; 154 M prefill 92 %, decode 88 %. Servidor (1 petición / lote de 16): kernels 62 / 72 %, copias 11 / 6 %, GPU sin trabajo 28 / 22 % del tiempo.
+- **Conclusión:**
+  - **La lineal gana en GPU desde 1 fila, aun con copias** (predicción cumplida): leer 12–16 MB de pesos cuesta ~1,3–1,6 ms en la CPU y ~0,06 ms en la GPU; las activaciones que se copian son pocos KB. LayerNorm cruza con copias en 64 filas y la convolución en 16 (predicción: 64–256). **GELU gana desde 1 fila**, contra lo previsto: `erf` cuesta ~10 ns por valor en la CPU y con 4 096 valores ya supera a las dos copias. La atención cruza en 16 filas (previsto 16–64).
+  - **Umbral de los mosaicos:** previsto 32–64 filas, medido 32–48: se cambia a 32 (ADR-028). La otra predicción falló: el paso de 16 filas del 154 M no costó 1,5× el de 4 sino 4,6×. Desde 8 filas el warp ya no es plano (8 filas: 2,2× el tiempo de 4), porque cada warp hace un producto de 1 024–4 096 términos por fila y la reducción con shuffles pesa. Con el umbral nuevo, el lote de 16 usa el warp (0,34 ms frente a 0,77 en fc2); se mide en la corrida del notebook maestro.
+  - **El prefill del 154 M con 2048 tokens tarda 1,94 s, 12× el de 512, y PyTorch 0,31 s.** La causa es la atención naive del prefill: 119 ms por capa con N = 2048, es decir el ~74 % del prefill, y 40× más lenta que `scaled_dot_product_attention` (S4). Cada bloque (consulta, cabeza) relee todas sus claves y valores; FlashAttention carga trozos de K y V en memoria compartida y los reutiliza entre muchas consultas. El prefill fusionado se recortó de la 4.3c; queda como limitación principal. La ventana de 128 la abarata 4,7× con N = 2048 (25 ms), menos que las ~8× de trabajo, porque el kernel naive lanza un bloque por consulta aunque vea solo 128 claves.
+  - **Sin caché KV** el costo por token crece con el contexto: 448× con 2048 tokens en el 154 M (previsto ~100×; el prefill crece más que lineal por la atención). La caché KV del decode cuesta 3,06 → 4,33 ms de 1 a 2040 tokens (+41 %, la atención split-K).
+  - **Ventana en el decode:** 1 % con 480 tokens en el 512 × 6 (previsto "poco"); la atención es una parte chica del paso.
+  - **Encode en GPU: 11× más rápido que CPU-seq con el corpus entero** (65,6 frente a 720 ms), contra lo previsto ("sin ventaja clara"). El montículo de CPU-seq tarda más de lo estimado (~370 ns por byte: muchos candidatos obsoletos y accesos dispersos en memoria). La GPU aplica las 768 fusiones, pero cada una sobre una secuencia que se va acortando (de 1,95 M a ~0,63 M tokens) y en ~85 µs de media, casi todo latencia de lanzamiento y de la lectura de la longitud. Cruza entre 16 y 128 KB. CPU-mt: 1,5× con 2 hilos de un mismo núcleo. **Entrenar:** GPU 40× CPU-seq (previsto 30–40×) y 7× Hugging Face; CPU-mt no gana entrenando (un solo núcleo físico).
+  - **Marcador:** ganamos S1 (6–13×, previsto 2–4×), S2 (1,4–2,3×), S5 (8–9×), S6 y S7 (3,7×); PyTorch gana S3 (0,16–0,39×) y S4 (0,03–0,3×). Patrón: con poco trabajo por kernel, PyTorch paga su despacho desde Python (~5 ms por token en S1, frente a 0,5 ms nuestros); con mucho trabajo, manda la atención de FlashAttention y las GEMM de cuBLAS. `torch.compile` reduce el despacho (S1: 5,3 → 2,3–2,9 ms) pero no lo elimina.
+  - **P-013 cerrado:** con 0,5 s de calentamiento, los kernels suman 85–92 % del bench en todas las fases.
+  - **Servidor:** la GPU pasa el 22–28 % del tiempo sin trabajo (previsto 40–60 %), esperando al host entre pasos.
+  - **Una anomalía de medición:** el primer caso de cada proceso de `bench_server` salió lento (lote 1: 0,754 ms por paso, frente a 0,508 con lote 4 en el mismo proceso y 0,474 en EXP-022; S1 con contexto 32: 0,825 frente a 0,504 con 256). Es la subida del reloj de P-013: 2 corridas de calentamiento de 16 pasos son ~15 ms. `bench_server` ahora calienta al menos 0,5 s; S1 se vuelve a medir en el notebook maestro. Otra: la atención con ventana y 2048 filas dio 25 ms solo el kernel y 17,8 con copias; una medición con copias no puede ser más rápida, así que alguno de los dos números tiene ruido (a revisar en la corrida maestra).
+- **Qué probar después:** prefill de la atención con mosaicos de K y V en memoria compartida (FlashAttention) para S3/S4; prefill en lote en el servidor (EXP-022); split-K en la lineal con pocas filas; repetir S1 y el lote 1 con el calentamiento nuevo.

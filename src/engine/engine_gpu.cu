@@ -69,6 +69,12 @@ struct GpuEngine::Buffers {
     DeviceBuffer<int> tokens;
     DeviceBuffer<float> x, normed, tmp, qkv, attn, hidden, logits;
     DeviceBuffer<float> attn_workspace;  // parciales de la atención split-K (ADR-029)
+    // Decode en lote (ADR-032): posiciones, tablas de punteros por capa y fila, logits [filas, V] y
+    // parciales de la atención. Crecen solo cuando llega un lote más grande que los anteriores.
+    DeviceBuffer<int> batch_pos;
+    DeviceBuffer<float*> batch_ptrs;
+    DeviceBuffer<float> batch_logits, batch_workspace;
+    int batch_capacity = 0;
 };
 
 GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
@@ -200,6 +206,92 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     linear(normed, W + layout_.tok_emb(), nullptr, b.logits.get(), 1, d, c.vocab_size);
     b.logits.download(host_logits_.data(), host_logits_.size());  // espera a toda la cadena
     return host_logits_.data();
+}
+
+const float* GpuEngine::decode_batch(const int* tokens, GpuKvCache* const* caches, int rows) {
+    TINYLLM_NVTX_RANGE("decode");
+    const ModelConfig& c = config_;
+    const int d = c.d_model, L = c.n_layers;
+    if (rows < 1 || rows > c.max_seq_len) {
+        throw std::invalid_argument("decode_batch: " + std::to_string(rows) + " filas; se admiten 1.." +
+                                    std::to_string(c.max_seq_len));
+    }
+    std::vector<int> pos(static_cast<std::size_t>(rows));
+    int max_pos = 0;
+    for (int i = 0; i < rows; ++i) {
+        check_cache(*caches[i]);
+        if (caches[i]->full()) throw std::runtime_error("decode_batch: la caché de la fila " + std::to_string(i) + " está llena");
+        if (tokens[i] < 0 || tokens[i] >= c.vocab_size) {
+            throw std::invalid_argument("token " + std::to_string(tokens[i]) + " fuera del vocabulario");
+        }
+        pos[i] = caches[i]->pos();
+        max_pos = std::max(max_pos, pos[i]);
+    }
+    Buffers& b = *buffers_;
+    if (rows > b.batch_capacity) {  // reservar para este tamaño de lote y el contexto completo
+        b.batch_pos = DeviceBuffer<int>(static_cast<std::size_t>(rows));
+        b.batch_ptrs = DeviceBuffer<float*>(static_cast<std::size_t>(L) * 3 * rows);
+        b.batch_logits = DeviceBuffer<float>(rows_of(rows, c.vocab_size));
+        b.batch_workspace = DeviceBuffer<float>(
+            gpu::attention_split_workspace_floats(rows, c.n_heads, c.head_dim, c.max_seq_len));
+        b.batch_capacity = rows;
+    }
+    // Tabla de punteros: para la capa l, [K de cada fila][V de cada fila][historia de cada fila].
+    std::vector<float*> table(static_cast<std::size_t>(L) * 3 * rows);
+    for (int l = 0; l < L; ++l)
+        for (int i = 0; i < rows; ++i) {
+            table[(static_cast<std::size_t>(l) * 3 + 0) * rows + i] = caches[i]->k(l);
+            table[(static_cast<std::size_t>(l) * 3 + 1) * rows + i] = caches[i]->v(l);
+            table[(static_cast<std::size_t>(l) * 3 + 2) * rows + i] = caches[i]->conv_history(l);
+        }
+    b.tokens.upload(tokens, static_cast<std::size_t>(rows));
+    b.batch_pos.upload(pos.data(), pos.size());
+    b.batch_ptrs.upload(table.data(), table.size());
+
+    const float* W = b.weights.get();
+    float *x = b.x.get(), *normed = b.normed.get(), *tmp = b.tmp.get();
+    float *qkv = b.qkv.get(), *attn = b.attn.get(), *hidden = b.hidden.get();
+    const std::size_t nd = rows_of(rows, d);
+    const bool naive = kernels_ == GpuKernels::naive;
+    auto linear = [naive](const float* in_x, const float* w_, const float* bias, float* y, int n_rows, int in, int out) {
+        if (naive) gpu::linear_naive(in_x, w_, bias, y, n_rows, in, out);
+        else gpu::linear(in_x, w_, bias, y, n_rows, in, out);
+    };
+
+    gpu::embed_rows(b.tokens.get(), b.batch_pos.get(), rows, W + layout_.tok_emb(), c.vocab_size, W + layout_.pos_emb(),
+                    d, x);
+    for (int l = 0; l < L; ++l) {
+        TINYLLM_NVTX_RANGE("capa");
+        const LayerWeights w = layer_weights(layout_, W, l);
+        float* const* k_rows = b.batch_ptrs.get() + (static_cast<std::size_t>(l) * 3 + 0) * rows;
+        float* const* v_rows = b.batch_ptrs.get() + (static_cast<std::size_t>(l) * 3 + 1) * rows;
+        float* const* h_rows = b.batch_ptrs.get() + (static_cast<std::size_t>(l) * 3 + 2) * rows;
+
+        gpu::layernorm(x, w.ln1_w, w.ln1_b, normed, rows, d, c.layernorm_eps);
+        gpu::causal_conv1d_rows(normed, h_rows, w.conv_w, w.conv_b, tmp, rows, d, c.conv_width);
+        gpu::update_conv_history_rows(h_rows, normed, rows, d, c.conv_width);
+        gpu::add(x, tmp, nd);
+
+        gpu::layernorm(x, w.ln2_w, w.ln2_b, normed, rows, d, c.layernorm_eps);
+        linear(normed, w.qkv_w, w.qkv_b, qkv, rows, d, 3 * d);
+        gpu::store_kv_rows(qkv, rows, d, k_rows, v_rows, b.batch_pos.get());
+        gpu::attention_rows(qkv, 3 * d, k_rows, v_rows, d, attn, d, b.batch_pos.get(), rows, c.n_heads, c.head_dim,
+                            c.window, max_pos, b.batch_workspace.get(), b.batch_workspace.size());
+        linear(attn, w.proj_w, w.proj_b, tmp, rows, d, d);
+        gpu::add(x, tmp, nd);
+
+        gpu::layernorm(x, w.ln3_w, w.ln3_b, normed, rows, d, c.layernorm_eps);
+        linear(normed, w.fc1_w, w.fc1_b, hidden, rows, d, c.d_ff());
+        gpu::gelu(hidden, rows_of(rows, c.d_ff()));
+        linear(hidden, w.fc2_w, w.fc2_b, tmp, rows, c.d_ff(), d);
+        gpu::add(x, tmp, nd);
+    }
+    for (int i = 0; i < rows; ++i) caches[i]->advance(1);
+
+    TINYLLM_NVTX_RANGE("logits");
+    gpu::layernorm(x, W + layout_.ln_f_w(), W + layout_.ln_f_b(), normed, rows, d, c.layernorm_eps);
+    linear(normed, W + layout_.tok_emb(), nullptr, b.batch_logits.get(), rows, d, c.vocab_size);
+    return b.batch_logits.get();
 }
 
 }  // namespace tinyllm::engine

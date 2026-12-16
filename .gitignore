@@ -43,4 +43,4 @@ CLAUDE.md
 
 # Informe: en el repositorio solo va el PDF; las fuentes de LaTeX quedan en la máquina local
 report/*
-!report/Informe_TinyLLM_GPU.pdf
+!report/report.pdf

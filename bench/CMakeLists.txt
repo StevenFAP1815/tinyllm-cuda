@@ -25,3 +25,9 @@ add_executable(bench_sampling)
 tinyllm_target_cuda_sources(bench_sampling bench_sampling.cu)
 target_link_libraries(bench_sampling PRIVATE tinyllm_bench tinyllm_sampling)
 tinyllm_configure_target(bench_sampling)
+
+# Servidor (etapa 6): decode en lote, latencia con varios clientes y costo de las métricas.
+add_executable(bench_server)
+tinyllm_target_cuda_sources(bench_server bench_server.cu)
+target_link_libraries(bench_server PRIVATE tinyllm_bench tinyllm_serving)
+tinyllm_configure_target(bench_server)

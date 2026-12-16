@@ -248,4 +248,35 @@ void attention(const float* q, int q_stride, const float* k, const float* v, int
     }
 }
 
+// ---- Decode en lote: las funciones de arriba, fila por fila (etapa 6) ----------------------------
+
+void embed_rows(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size,
+                const float* pos_emb, int max_positions, int d, float* x) {
+    for (int i = 0; i < rows; ++i)
+        embed(tokens + i, 1, pos[i], tok_emb, vocab_size, pos_emb, max_positions, d, x + static_cast<std::size_t>(i) * d);
+}
+
+void causal_conv1d_rows(const float* x, const float* const* history, const float* w, const float* b, float* y,
+                        int rows, int d, int width) {
+    for (int i = 0; i < rows; ++i) {
+        const std::size_t off = static_cast<std::size_t>(i) * d;
+        causal_conv1d(x + off, history[i], w, b, y + off, 1, d, width);
+    }
+}
+
+void update_conv_history_rows(float* const* history, const float* x, int rows, int d, int width) {
+    for (int i = 0; i < rows; ++i) update_conv_history(history[i], x + static_cast<std::size_t>(i) * d, 1, d, width);
+}
+
+void store_kv_rows(const float* qkv, int rows, int d, float* const* k_cache, float* const* v_cache, const int* pos) {
+    for (int i = 0; i < rows; ++i) store_kv(qkv + static_cast<std::size_t>(i) * 3 * d, 1, d, k_cache[i], v_cache[i], pos[i]);
+}
+
+void attention_rows(const float* q, int q_stride, const float* const* k, const float* const* v, int kv_stride,
+                    float* out, int out_stride, const int* pos, int rows, int n_heads, int head_dim, int window) {
+    for (int i = 0; i < rows; ++i)
+        attention(q + static_cast<std::size_t>(i) * q_stride, q_stride, k[i], v[i], kv_stride,
+                  out + static_cast<std::size_t>(i) * out_stride, out_stride, {1, pos[i] + 1, pos[i], n_heads, head_dim, window});
+}
+
 }  // namespace tinyllm::engine::cpu

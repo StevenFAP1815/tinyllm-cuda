@@ -524,8 +524,129 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
                  std::invalid_argument);
 }
 
-// ---- Tamaños del modelo (solo en la T4) ------------------------------------------------------------------
-// Entrenado: d = 256, 4 cabezas × 64, contexto 256. Escala más grande: d = 1024, 16 cabezas × 64,
+// ---- Decode en lote (etapa 6): cada fila es otra secuencia, con su caché y su posición ----------------
+
+TEST_F(OpsGpu, DecodeRowsMatchCpu) {
+    const int heads = 2, hd = 16, d = heads * hd, width = 4, cap = 48, V = 20;
+    const std::vector<int> pos = {0, 3, 40, 7, 33};
+    const int rows = static_cast<int>(pos.size());
+    std::vector<std::vector<float>> k, v, hist;
+    for (int i = 0; i < rows; ++i) {
+        k.push_back(random_vector(static_cast<std::size_t>(cap) * d, 100 + i));
+        v.push_back(random_vector(static_cast<std::size_t>(cap) * d, 200 + i));
+        hist.push_back(random_vector(static_cast<std::size_t>(width - 1) * d, 300 + i));
+    }
+    const auto qkv = random_vector(static_cast<std::size_t>(rows) * 3 * d, 400);
+    const auto x = random_vector(static_cast<std::size_t>(rows) * d, 401);
+    const auto w = random_vector(static_cast<std::size_t>(d) * width, 402, 0.5f);
+    const auto b = random_vector(d, 403, 0.1f);
+    const auto tok_emb = random_vector(static_cast<std::size_t>(V) * d, 404);
+    const auto pos_emb = random_vector(static_cast<std::size_t>(cap) * d, 405);
+    const std::vector<int> tokens = {3, 0, 19, 7, 7};
+
+    // Copias en la GPU y tablas de punteros (una entrada por fila).
+    std::vector<DeviceBuffer<float>> dk, dv, dh;
+    std::vector<float*> pk, pv, ph;
+    for (int i = 0; i < rows; ++i) {
+        dk.push_back(to_device(k[i]));
+        dv.push_back(to_device(v[i]));
+        dh.push_back(to_device(hist[i]));
+        pk.push_back(dk.back().get());
+        pv.push_back(dv.back().get());
+        ph.push_back(dh.back().get());
+    }
+    DeviceBuffer<float*> tk(rows), tv(rows), th(rows);
+    tk.upload(pk.data(), pk.size());
+    tv.upload(pv.data(), pv.size());
+    th.upload(ph.data(), ph.size());
+    auto dpos = to_device(pos), dtok = to_device(tokens);
+    auto dqkv = to_device(qkv), dx = to_device(x), dw = to_device(w), db = to_device(b);
+    auto dte = to_device(tok_emb), dpe = to_device(pos_emb);
+    std::vector<const float*> ck, cv, chc;
+    std::vector<float*> mk, mv, mh;
+    for (int i = 0; i < rows; ++i) {
+        ck.push_back(k[i].data());
+        cv.push_back(v[i].data());
+        chc.push_back(hist[i].data());
+    }
+
+    // embed: una suma por elemento, exacta.
+    std::vector<float> e_cpu(static_cast<std::size_t>(rows) * d);
+    cpu::embed_rows(tokens.data(), pos.data(), rows, tok_emb.data(), V, pos_emb.data(), cap, d, e_cpu.data());
+    DeviceBuffer<float> de(e_cpu.size());
+    gpu::embed_rows(dtok.get(), dpos.get(), rows, dte.get(), V, dpe.get(), d, de.get());
+    EXPECT_EQ(to_host(de), e_cpu);
+
+    // conv: cota de ADR-024 con k = width + 1 términos.
+    std::vector<float> y_cpu(static_cast<std::size_t>(rows) * d);
+    cpu::causal_conv1d_rows(x.data(), chc.data(), w.data(), b.data(), y_cpu.data(), rows, d, width);
+    DeviceBuffer<float> dy(y_cpu.size());
+    gpu::causal_conv1d_rows(dx.get(), reinterpret_cast<const float* const*>(th.get()), dw.get(), db.get(), dy.get(), rows,
+                            d, width);
+    std::vector<double> conv_bounds(y_cpu.size());
+    for (int i = 0; i < rows; ++i)
+        for (int c = 0; c < d; ++c) {
+            double mag = std::fabs(b[c]);
+            for (int j = 0; j < width; ++j) {
+                const float val = j < width - 1 ? hist[i][static_cast<std::size_t>(j) * d + c] : x[static_cast<std::size_t>(i) * d + c];
+                mag += std::fabs(static_cast<double>(w[static_cast<std::size_t>(c) * width + j]) * val);
+            }
+            conv_bounds[static_cast<std::size_t>(i) * d + c] = rounding_bound(width + 1, mag);
+        }
+    expect_within("conv_rows", to_host(dy), y_cpu, conv_bounds);
+
+    // attention: con y sin ventana, contra la CPU fila por fila (las mismas cotas que attention).
+    for (int window : {0, 8}) {
+        std::vector<float> a_cpu(static_cast<std::size_t>(rows) * d);
+        cpu::attention_rows(qkv.data(), 3 * d, ck.data(), cv.data(), d, a_cpu.data(), d, pos.data(), rows, heads, hd,
+                            window);
+        const int max_pos = *std::max_element(pos.begin(), pos.end());
+        const int max_visible = window > 0 ? std::min(window, max_pos + 1) : max_pos + 1;
+        const std::size_t ws = gpu::attention_split_workspace_floats(rows, heads, hd, max_visible);
+        DeviceBuffer<float> dws(ws), da(a_cpu.size());
+        gpu::attention_rows(dqkv.get(), 3 * d, reinterpret_cast<const float* const*>(tk.get()),
+                            reinterpret_cast<const float* const*>(tv.get()), d, da.get(), d, dpos.get(), rows, heads, hd,
+                            window, max_pos, dws.get(), ws);
+        // Cota: la de check_attention, con |v| ≤ máx y puntuaciones acotadas por Σ|q·k|.
+        std::vector<double> bounds(a_cpu.size());
+        for (int i = 0; i < rows; ++i)
+            for (int h = 0; h < heads; ++h) {
+                const float* qi = qkv.data() + static_cast<std::size_t>(i) * 3 * d + h * hd;
+                const int first_key = window > 0 ? std::max(0, pos[i] - window + 1) : 0;
+                double s_abs_max = 0, v_abs_max = 0;
+                for (int j = first_key; j <= pos[i]; ++j) {
+                    double dot_abs = 0;
+                    for (int e = 0; e < hd; ++e) {
+                        dot_abs += std::fabs(static_cast<double>(qi[e]) * k[i][static_cast<std::size_t>(j) * d + h * hd + e]);
+                        v_abs_max = std::max(v_abs_max, static_cast<double>(std::fabs(v[i][static_cast<std::size_t>(j) * d + h * hd + e])));
+                    }
+                    s_abs_max = std::max(s_abs_max, dot_abs / std::sqrt(static_cast<double>(hd)));
+                }
+                for (int e = 0; e < hd; ++e)
+                    bounds[static_cast<std::size_t>(i) * d + h * hd + e] =
+                        rounding_bound(hd + pos[i] - first_key + 1, v_abs_max * (1.0 + 2.0 * s_abs_max));
+            }
+        expect_within("attention_rows w=" + std::to_string(window), to_host(da), a_cpu, bounds);
+    }
+
+    // store_kv y la historia: copias, exactas. Se comparan las cachés y las historias completas.
+    for (int i = 0; i < rows; ++i) {
+        mk.push_back(k[i].data());
+        mv.push_back(v[i].data());
+        mh.push_back(hist[i].data());
+    }
+    cpu::store_kv_rows(qkv.data(), rows, d, mk.data(), mv.data(), pos.data());
+    cpu::update_conv_history_rows(mh.data(), x.data(), rows, d, width);
+    gpu::store_kv_rows(dqkv.get(), rows, d, tk.get(), tv.get(), dpos.get());
+    gpu::update_conv_history_rows(th.get(), dx.get(), rows, d, width);
+    for (int i = 0; i < rows; ++i) {
+        EXPECT_EQ(to_host(dk[i]), k[i]) << "K de la fila " << i;
+        EXPECT_EQ(to_host(dv[i]), v[i]) << "V de la fila " << i;
+        EXPECT_EQ(to_host(dh[i]), hist[i]) << "historia de la fila " << i;
+    }
+}
+
+// ---- Tamaños del modelo (solo en la T4) ------------------------------------------------------------------// Entrenado: d = 256, 4 cabezas × 64, contexto 256. Escala más grande: d = 1024, 16 cabezas × 64,
 // d_ff = 4096, contexto 2048 (las formas de reference/model.py exportadas en la 2.3).
 
 TEST_F(OpsGpuRealSizes, LinearModelShapes) {

@@ -24,3 +24,8 @@ add_executable(tinyllm_generate)
 tinyllm_target_cuda_sources(tinyllm_generate tinyllm_generate.cu)
 target_link_libraries(tinyllm_generate PRIVATE tinyllm_engine tinyllm_tokenizer tinyllm_sampling)
 tinyllm_configure_target(tinyllm_generate)
+
+# Demo del servidor concurrente con batching continuo y métricas en vivo (etapa 6).
+add_executable(tinyllm_server tinyllm_server.cpp)
+target_link_libraries(tinyllm_server PRIVATE tinyllm_serving)
+tinyllm_configure_target(tinyllm_server)

@@ -100,6 +100,22 @@ void attention_split(const float* q, int q_stride, const float* k, const float* 
                      int out_stride, const AttentionShape& shape, float* workspace, std::size_t workspace_floats,
                      cudaStream_t stream = nullptr);
 
+// ---- Decode en lote (etapa 6, ADR-032): gemelos de las funciones *_rows de ops.h -----------------
+// tokens, pos y las tablas de punteros (history, k_cache, v_cache, k, v) viven en la GPU: la fila i
+// usa history[i], k[i], ... de su propia caché. max_pos (en el host) es el mayor de pos: fija
+// cuántos trozos de claves lanza la atención; las filas con menos claves dejan trozos vacíos.
+void embed_rows(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size, const float* pos_emb,
+                int d, float* x, cudaStream_t stream = nullptr);
+void causal_conv1d_rows(const float* x, const float* const* history, const float* w, const float* b, float* y, int rows,
+                        int d, int width, cudaStream_t stream = nullptr);
+void update_conv_history_rows(float* const* history, const float* x, int rows, int d, int width,
+                              cudaStream_t stream = nullptr);
+void store_kv_rows(const float* qkv, int rows, int d, float* const* k_cache, float* const* v_cache, const int* pos,
+                   cudaStream_t stream = nullptr);
+void attention_rows(const float* q, int q_stride, const float* const* k, const float* const* v, int kv_stride,
+                    float* out, int out_stride, const int* pos, int rows, int n_heads, int head_dim, int window,
+                    int max_pos, float* workspace, std::size_t workspace_floats, cudaStream_t stream = nullptr);
+
 // ¿Hay una GPU (o la emulación) para ejecutar estas funciones?
 bool available();
 

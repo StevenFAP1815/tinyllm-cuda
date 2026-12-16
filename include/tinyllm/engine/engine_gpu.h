@@ -79,6 +79,14 @@ public:
     std::vector<int> continue_greedy(GpuKvCache& cache, const float* logits, int n_new);
     const float* device_logits() const;
 
+    // Decode en lote (etapa 6, ADR-032): un token nuevo por secuencia, todas en un solo forward.
+    // caches[i] recibe tokens[i] en su posición; las lineales procesan las `rows` filas juntas (W se
+    // lee una vez por paso, no una por secuencia) y la atención, la convolución y la caché usan los
+    // kernels *_rows. Devuelve los logits [rows, vocab_size] en la GPU, sin copiarlos.
+    // std::invalid_argument si rows no está en 1..max_seq_len, un token está fuera del vocabulario o
+    // una caché es de otra configuración; std::runtime_error si una caché está llena.
+    const float* decode_batch(const int* tokens, GpuKvCache* const* caches, int rows);
+
 private:
     struct Buffers;
     const float* forward(const int* tokens, int n, GpuKvCache& cache);

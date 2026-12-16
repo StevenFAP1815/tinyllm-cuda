@@ -23,6 +23,7 @@
 #include "tinyllm/engine/engine.h"
 #include "tinyllm/engine/engine_gpu.h"
 #include "tinyllm/engine/ops_gpu.h"
+#include "tinyllm/common/cuda_compat.h"
 
 namespace {
 
@@ -187,4 +188,69 @@ TEST_F(EngineGpu, RejectsInvalidInputs) {
     EXPECT_THROW(gpu.prefill(full.data(), 1, wrong), std::invalid_argument);
 }
 
+// Decode en lote (etapa 6): 4 secuencias con prompts de largos distintos avanzan juntas con
+// decode_batch; cada paso debe dar, fila por fila, los logits de CpuEngine::decode_step sobre su
+// propia caché. Cuando una secuencia llena su caché sale del lote (el lote se achica).
+void check_batch_against_cpu(const ModelConfig& c, const std::string& what) {
+    const ModelWeights w = random_model(c);
+    CpuEngine cpu(w);
+    GpuEngine gpu(w);
+    const std::vector<int> lens = {1, 3, 6, 9};
+    std::vector<KvCache> cpu_caches;
+    std::vector<GpuKvCache> gpu_caches;
+    std::vector<int> next;
+    for (std::size_t s = 0; s < lens.size(); ++s) {
+        cpu_caches.emplace_back(c);
+        gpu_caches.emplace_back(c);
+        const auto prompt = random_tokens(lens[s], c.vocab_size, 10 + static_cast<unsigned>(s));
+        next.push_back(argmax(cpu.prefill(prompt.data(), lens[s], cpu_caches[s]), c.vocab_size));
+        gpu.prefill(prompt.data(), lens[s], gpu_caches[s]);
+    }
+    double worst = 0;
+    int steps = 0;
+    for (;;) {
+        std::vector<int> active, tokens;
+        std::vector<GpuKvCache*> caches;
+        for (std::size_t s = 0; s < lens.size(); ++s)
+            if (!cpu_caches[s].full()) {
+                active.push_back(static_cast<int>(s));
+                tokens.push_back(next[s]);
+                caches.push_back(&gpu_caches[s]);
+            }
+        if (active.empty()) break;
+        const int rows = static_cast<int>(active.size());
+        const float* dl = gpu.decode_batch(tokens.data(), caches.data(), rows);
+        std::vector<float> lg(static_cast<std::size_t>(rows) * c.vocab_size);
+        cudaMemcpy(lg.data(), dl, lg.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int r = 0; r < rows; ++r) {
+            const int s = active[r];
+            const float* lc = cpu.decode_step(next[s], cpu_caches[s]);
+            const double e = max_abs_diff(lg.data() + static_cast<std::size_t>(r) * c.vocab_size, lc, c.vocab_size);
+            EXPECT_LE(e, kTolerance) << what << ", secuencia " << s << " en la posición " << cpu_caches[s].pos() - 1;
+            worst = std::max(worst, e);
+            next[s] = argmax(lc, c.vocab_size);  // teacher forcing con el token de la CPU
+            EXPECT_EQ(gpu_caches[s].pos(), cpu_caches[s].pos());
+        }
+        ++steps;
+    }
+    std::printf("[motor] %-28s lote de 4, %2d pasos: error abs. máx. %.3g\n", what.c_str(), steps, worst);
+}
+
+TEST_F(EngineGpu, DecodeBatchMatchesCpuPerSequence) {
+    check_batch_against_cpu(tiny_config(), "lote, causal");
+    check_batch_against_cpu(tiny_config(3), "lote, ventana 3");
+}
+
+TEST_F(EngineGpu, DecodeBatchRejectsFullCachesAndBadSizes) {
+    const ModelConfig c = tiny_config();
+    const ModelWeights w = random_model(c);
+    GpuEngine gpu(w);
+    GpuKvCache cache(c);
+    GpuKvCache* caches[] = {&cache};
+    const int token = 1;
+    EXPECT_THROW(gpu.decode_batch(&token, caches, 0), std::invalid_argument);
+    const auto prompt = random_tokens(c.max_seq_len, c.vocab_size);
+    gpu.prefill(prompt.data(), c.max_seq_len, cache);
+    EXPECT_THROW(gpu.decode_batch(&token, caches, 1), std::runtime_error);
+}
 }  // namespace

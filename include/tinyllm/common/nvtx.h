@@ -5,12 +5,13 @@
 // encima de los kernels: así se ve qué parte del forward lanzó cada kernel. NVTX3 viene con el
 // CUDA Toolkit y es solo cabeceras; sin un perfilador conectado, cada marca cuesta unos pocos ns.
 //
-// En la emulación (sin nvcc) no hay NVTX: TINYLLM_NVTX_RANGE no hace nada y el código compila igual.
+// Se activa al compilar con CUDA (nvcc, o C++ normal en un build con USE_CUDA=ON, que define
+// TINYLLM_USE_CUDA y agrega las cabeceras de CUDA); en la emulación no hace nada y compila igual.
 //
 // Uso: TINYLLM_NVTX_RANGE("prefill"); abre un rango que se cierra al salir del bloque (RAII: el
 // destructor de un objeto local hace el pop, también si hay una excepción).
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(TINYLLM_USE_CUDA)
 #include <nvtx3/nvToolsExt.h>
 
 namespace tinyllm {

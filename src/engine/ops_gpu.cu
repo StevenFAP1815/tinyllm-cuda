@@ -216,14 +216,21 @@ __global__ void linear_naive_kernel(const float* x, const float* W, const float*
 // registros, sin memoria compartida ni barreras de bloque. Un warp sin salida (el último bloque)
 // suma 0 y también hace los shuffles, porque los 32 carriles deben participar (regla 5 de
 // cuda_compat.h).
+//
+// Orden de los warps (etapa 6, EXP-022): los warps consecutivos son las filas de una misma salida
+// (o = warp / rows, r = warp % rows), no las salidas de una misma fila. Así, en el decode en lote,
+// los warps que leen la fila o de W corren a la vez en el mismo bloque y W baja de la DRAM una vez
+// por paso; con el orden anterior, cada fila del lote recorría W entera y, si W no cabe en L2,
+// la releía de la DRAM: con 4 filas el paso del 154 M costaba 3× el de 1 fila. La suma de cada
+// salida no cambia (mismo resultado bit a bit).
 constexpr unsigned int kWarpsPerBlock = kBlock / 32;
 __global__ void linear_warp_kernel(const float* x, const float* W, const float* bias, float* y, int rows, int in,
                                    int out) {
     const unsigned int lane = threadIdx.x % 32;
     const std::size_t warp = static_cast<std::size_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
     const bool valid = warp < static_cast<std::size_t>(rows) * out;
-    const std::size_t r = valid ? warp / out : 0;
-    const std::size_t o = valid ? warp % out : 0;
+    const std::size_t r = valid ? warp % rows : 0;
+    const std::size_t o = valid ? warp / rows : 0;
     float acc = 0.0f;
     if (valid) {
         const float* xr = x + r * in;
@@ -231,7 +238,7 @@ __global__ void linear_warp_kernel(const float* x, const float* W, const float* 
         for (int k = static_cast<int>(lane); k < in; k += 32) acc += xr[k] * wo[k];
     }
     for (int offset = 16; offset > 0; offset /= 2) acc += __shfl_down_sync(0xffffffffu, acc, offset);
-    if (valid && lane == 0) y[warp] = bias != nullptr ? acc + bias[o] : acc;
+    if (valid && lane == 0) y[r * out + o] = bias != nullptr ? acc + bias[o] : acc;
 }
 
 // --- Lineal con mosaicos en memoria compartida (4.3b, ADR-028) -----------------------------------
@@ -429,24 +436,18 @@ __global__ void attention_kernel(const float* q, int q_stride, const float* k, c
 // Salida: un parcial (o[head_dim], m, l) por trozo en `partial`; attention_combine_kernel los une.
 constexpr int kMaxColsPerLane = 4;  // head_dim <= 128
 
-__global__ void attention_split_kernel(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
-                                       float* partial, int n_heads, int head_dim, int first_query_pos, int window,
-                                       float scale, int n_splits) {
-    const int split = static_cast<int>(blockIdx.x);
-    const int qh = static_cast<int>(blockIdx.y);
-    const int i = qh / n_heads, h = qh % n_heads;
+// El trabajo de un warp: el trozo `split` de las claves visibles de la consulta qi y la cabeza h,
+// sobre k y v (paso kv_stride); escribe (o[head_dim], m, l) en out. Lo usan la atención de una
+// secuencia y la del decode en lote.
+__device__ void attention_split_chunk(const float* qi, const float* k, const float* v, int kv_stride, int h,
+                                      int head_dim, int first_key, int n_visible, int split, float scale, float* out) {
     const int lane = static_cast<int>(threadIdx.x);
-    const int pos = first_query_pos + i;
-    const int first_key = window > 0 ? max(0, pos - window + 1) : 0;
-    const int n_visible = pos - first_key + 1;
     const int begin = split * kAttentionSplitKeys;
     const int end = min(begin + kAttentionSplitKeys, n_visible);  // trozo vacío si begin >= n_visible
-
-    const float* qi = q + static_cast<std::size_t>(i) * q_stride + h * head_dim;
     float qr[kMaxColsPerLane], o[kMaxColsPerLane];
     for (int c = 0; c < kMaxColsPerLane; ++c) {
         const int e = lane + 32 * c;
-        qr[c] = e < head_dim ? qi[e] : 0.0f;
+        qr[c] = e < head_dim ? qi[h * head_dim + e] : 0.0f;
         o[c] = 0.0f;
     }
     float m = -INFINITY, l = 0.0f;
@@ -469,7 +470,6 @@ __global__ void attention_split_kernel(const float* q, int q_stride, const float
         }
         m = m_new;
     }
-    float* out = partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2);
     for (int c = 0; c < kMaxColsPerLane; ++c) {
         const int e = lane + 32 * c;
         if (e < head_dim) out[e] = o[c];
@@ -480,6 +480,86 @@ __global__ void attention_split_kernel(const float* q, int q_stride, const float
     }
 }
 
+__global__ void attention_split_kernel(const float* q, int q_stride, const float* k, const float* v, int kv_stride,
+                                       float* partial, int n_heads, int head_dim, int first_query_pos, int window,
+                                       float scale, int n_splits) {
+    const int split = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int i = qh / n_heads, h = qh % n_heads;
+    const int pos = first_query_pos + i;
+    const int first_key = window > 0 ? max(0, pos - window + 1) : 0;
+    attention_split_chunk(q + static_cast<std::size_t>(i) * q_stride, k, v, kv_stride, h, head_dim, first_key,
+                          pos - first_key + 1, split, scale,
+                          partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2));
+}
+
+// Decode en lote (etapa 6): la fila i tiene su propia caché (k[i], v[i]) y su posición pos[i].
+__global__ void attention_rows_split_kernel(const float* q, int q_stride, const float* const* k,
+                                            const float* const* v, int kv_stride, const int* pos, float* partial,
+                                            int n_heads, int head_dim, int window, float scale, int n_splits) {
+    const int split = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int i = qh / n_heads, h = qh % n_heads;
+    const int p = pos[i];
+    const int first_key = window > 0 ? max(0, p - window + 1) : 0;
+    attention_split_chunk(q + static_cast<std::size_t>(i) * q_stride, k[i], v[i], kv_stride, h, head_dim, first_key,
+                          p - first_key + 1, split, scale,
+                          partial + (static_cast<std::size_t>(qh) * n_splits + split) * (head_dim + 2));
+}
+
+// ---- Decode en lote: un hilo por elemento (fila i, columna c) -----------------------------------
+
+__global__ void embed_rows_kernel(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size,
+                                  const float* pos_emb, int d, float* x) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d) {
+        const std::size_t i = idx / d, c = idx % d;
+        const int t = tokens[i];
+        x[idx] = (t >= 0 && t < vocab_size) ? tok_emb[static_cast<std::size_t>(t) * d + c] +
+                                                   pos_emb[static_cast<std::size_t>(pos[i]) * d + c]
+                                             : NAN;
+    }
+}
+
+// Mismo orden de suma que cpu::causal_conv1d con rows = 1: sesgo, historia (de la más antigua a
+// la más reciente) y la fila actual.
+__global__ void conv_rows_kernel(const float* x, const float* const* history, const float* w, const float* b,
+                                 float* y, int rows, int d, int width) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d) {
+        const std::size_t i = idx / d;
+        const int c = static_cast<int>(idx % d);
+        float acc = b[c];
+        for (int j = 0; j < width; ++j) {
+            const float val = j < width - 1 ? history[i][static_cast<std::size_t>(j) * d + c] : x[idx];
+            acc += w[static_cast<std::size_t>(c) * width + j] * val;
+        }
+        y[idx] = acc;
+    }
+}
+
+// Corre la historia una fila y agrega x al final; un hilo por columna recorre las filas en orden.
+__global__ void update_history_rows_kernel(float* const* history, const float* x, int rows, int d, int width) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d && width > 1) {
+        const std::size_t i = idx / d, c = idx % d;
+        float* h = history[i];
+        for (int r = 0; r + 1 < width - 1; ++r) h[static_cast<std::size_t>(r) * d + c] = h[static_cast<std::size_t>(r + 1) * d + c];
+        h[static_cast<std::size_t>(width - 2) * d + c] = x[idx];
+    }
+}
+
+__global__ void store_kv_rows_kernel(const float* qkv, int rows, int d, float* const* k_cache, float* const* v_cache,
+                                     const int* pos) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<std::size_t>(rows) * d) {
+        const std::size_t i = idx / d, c = idx % d;
+        const float* row = qkv + i * 3 * d;
+        const std::size_t dst = static_cast<std::size_t>(pos[i]) * d + c;
+        k_cache[i][dst] = row[d + c];
+        v_cache[i][dst] = row[2 * d + c];
+    }
+}
 // Une los trozos de cada (consulta, cabeza): con M = max m_s, cada trozo pesa w_s = exp(m_s − M);
 // salida = Σ w_s · o_s / Σ w_s · l_s. Un bloque por (consulta, cabeza), un hilo por columna. Los
 // trozos vacíos (m = −inf, l = 0) pesan 0.
@@ -722,6 +802,74 @@ void attention_naive(const float* q, int q_stride, const float* k, const float* 
     TINYLLM_LAUNCH(attention_kernel, dim3(blocks), dim3(kAttentionBlock), shared_bytes, stream, q, q_stride, k, v,
                    kv_stride, out, out_stride, s.n_heads, s.head_dim, s.first_query_pos, s.window, scale);
     check_launch("attention");
+}
+
+// ---- Decode en lote (etapa 6, ADR-032) ------------------------------------------------------------
+
+void embed_rows(const int* tokens, const int* pos, int rows, const float* tok_emb, int vocab_size, const float* pos_emb,
+                int d, float* x, cudaStream_t stream) {
+    require(rows >= 0 && d > 0 && vocab_size > 0, "embed_rows", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(embed_rows_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, tokens, pos, rows,
+                   tok_emb, vocab_size, pos_emb, d, x);
+    check_launch("embed_rows");
+}
+
+void causal_conv1d_rows(const float* x, const float* const* history, const float* w, const float* b, float* y, int rows,
+                        int d, int width, cudaStream_t stream) {
+    require(rows >= 0 && d > 0 && width > 0, "causal_conv1d_rows", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(conv_rows_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, x, history, w, b, y,
+                   rows, d, width);
+    check_launch("causal_conv1d_rows");
+}
+
+void update_conv_history_rows(float* const* history, const float* x, int rows, int d, int width, cudaStream_t stream) {
+    require(rows >= 0 && d > 0 && width > 0, "update_conv_history_rows", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0 || width == 1) return;
+    TINYLLM_LAUNCH(update_history_rows_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, history, x,
+                   rows, d, width);
+    check_launch("update_conv_history_rows");
+}
+
+void store_kv_rows(const float* qkv, int rows, int d, float* const* k_cache, float* const* v_cache, const int* pos,
+                   cudaStream_t stream) {
+    require(rows >= 0 && d > 0, "store_kv_rows", "dimensiones inválidas");
+    const std::size_t total = static_cast<std::size_t>(rows) * d;
+    if (total == 0) return;
+    TINYLLM_LAUNCH(store_kv_rows_kernel, dim3(blocks_for(total, kBlock)), dim3(kBlock), 0, stream, qkv, rows, d,
+                   k_cache, v_cache, pos);
+    check_launch("store_kv_rows");
+}
+
+void attention_rows(const float* q, int q_stride, const float* const* k, const float* const* v, int kv_stride,
+                    float* out, int out_stride, const int* pos, int rows, int n_heads, int head_dim, int window,
+                    int max_pos, float* workspace, std::size_t workspace_floats, cudaStream_t stream) {
+    require(rows >= 0 && n_heads > 0 && head_dim > 0 && window >= 0 && max_pos >= 0, "attention_rows",
+            "dimensiones inválidas");
+    require(head_dim <= 32 * kMaxColsPerLane, "attention_rows", "head_dim supera " + std::to_string(32 * kMaxColsPerLane));
+    const int width = n_heads * head_dim;
+    require(q_stride >= width && kv_stride >= width && out_stride >= width, "attention_rows",
+            "un paso entre filas es menor que n_heads · head_dim");
+    const int max_visible = window > 0 ? std::min(window, max_pos + 1) : max_pos + 1;
+    const std::size_t needed = attention_split_workspace_floats(rows, n_heads, head_dim, max_visible);
+    require(workspace != nullptr && workspace_floats >= needed, "attention_rows",
+            "el búfer de trabajo tiene " + std::to_string(workspace_floats) + " floats y hacen falta " +
+                std::to_string(needed));
+    if (rows == 0) return;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int n_splits = split_count(max_visible);
+    const unsigned int pairs = static_cast<unsigned int>(rows) * static_cast<unsigned int>(n_heads);
+    TINYLLM_LAUNCH(attention_rows_split_kernel, dim3(static_cast<unsigned int>(n_splits), pairs), dim3(32), 0, stream,
+                   q, q_stride, k, v, kv_stride, pos, workspace, n_heads, head_dim, window, scale, n_splits);
+    check_launch("attention_rows");
+    const unsigned int combine_threads = static_cast<unsigned int>(std::min(128, (head_dim + 31) / 32 * 32));
+    TINYLLM_LAUNCH(attention_combine_kernel, dim3(pairs), dim3(combine_threads), 0, stream, workspace, out, out_stride,
+                   n_heads, head_dim, n_splits);
+    check_launch("attention_combine");
 }
 
 bool available() { return cuda_compat::device_available(); }

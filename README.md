@@ -132,18 +132,18 @@ Para generar con el motor en CPU o en GPU:
 ```
 
 Motor GPU en la T4, kernels naive (4.2) frente a optimizados (4.3), mediana de 10 corridas con
-eventos CUDA ([EXP-016 y EXP-018](docs/experiments.md)). La CPU-seq es de otra sesión de Colab
-([EXP-012](docs/experiments.md)), solo como referencia:
+eventos CUDA ([EXP-016, EXP-019 y EXP-020](docs/experiments.md)). La CPU-seq es de otra sesión de
+Colab ([EXP-012](docs/experiments.md)), solo como referencia:
 
 | Caso | CPU-seq | GPU-naive | GPU optimizado |
 | --- | --- | --- | --- |
-| `trained`, prefill de 256 tokens | 520 ms | 43,8 ms | 9,82 ms |
-| `trained`, decode tras 128 tokens | 5,11 ms/token | 2,63 ms/token | 0,676 ms/token |
-| `scale_1024x12_c2048`, prefill de 64 tokens | 4,32 s | 339 ms | 138 ms |
-| `scale_1024x12_c2048`, decode tras 128 tokens | 85,4 ms/token | 17,6 ms/token | 3,84 ms/token |
+| `trained`, prefill de 256 tokens | 520 ms | 43,9 ms | 4,16 ms |
+| `trained`, decode tras 128 tokens | 5,11 ms/token | 2,62 ms/token | 0,431 ms/token |
+| `scale_1024x12_c2048`, prefill de 64 tokens | 4,32 s | 338 ms | 17,1 ms |
+| `scale_1024x12_c2048`, decode tras 128 tokens | 85,4 ms/token | 17,6 ms/token | 3,20 ms/token |
+| `scale_1024x12_c2048`, decode tras 1900 tokens | — | 26,4 ms/token | 4,23 ms/token |
 
-Optimizado hoy: la lineal con un warp por salida ([ADR-026](docs/design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive)); en curso, mosaicos en memoria compartida para el prefill ([ADR-028](docs/design-decisions.md#adr-028-lineal-con-mosaicos-en-memoria-compartida-para-el-prefill)).
-
+Optimizaciones: la lineal con un warp por salida en el decode ([ADR-026](docs/design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive)) y con mosaicos en memoria compartida en el prefill ([ADR-028](docs/design-decisions.md#adr-028-lineal-con-mosaicos-en-memoria-compartida-para-el-prefill)); la atención del decode con las claves repartidas entre warps ([ADR-029](docs/design-decisions.md#adr-029-atención-del-decode-con-las-claves-repartidas-split-k)).
 En una laptop con Windows y núcleos reales (tabla aparte de las de Colab, ADR-016), el mismo
 benchmark con 1, 2, 4 y 8 hilos y el entorno de la máquina (CPU, energía, plan de energía,
 compilador y commit) en `results/raw/<sello>/engine_cpu_laptop/`. Se niega a medir con batería:

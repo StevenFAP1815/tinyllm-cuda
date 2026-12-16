@@ -135,7 +135,8 @@ for attempt in range(1, 41):
     r = subprocess.run(TEST, capture_output=True, text=True)
     if "unexpected memory mapping" not in r.stderr:
         break
-how = f"intento {attempt}: {attempt - 1} arranques abortados por la dirección de carga"open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
+how = f"intento {attempt}: {attempt - 1} arranques abortados por la dirección de carga"
+open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
 races = r.stderr.count("WARNING: ThreadSanitizer")
 print(f"test_server × 100 con TSan ({how}): código {r.returncode}, avisos de ThreadSanitizer: {races}")
 lines = r.stdout.splitlines()

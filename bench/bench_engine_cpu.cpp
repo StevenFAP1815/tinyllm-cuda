@@ -1,13 +1,13 @@
 // Mide el motor en CPU: la lineal aislada y el prefill y el decode de punta a punta (ADR-009).
 //
-//   bench_engine_cpu --out DIR [--threads 1,2] [--warmup 3] [--runs 10]
-//                    [--weights W.bin --name NOMBRE [--prefill 256] [--decode-from 128] [--decode 32]] ...
+//   bench_engine_cpu --out DIR [--threads 1,2] [--warmup 3] [--runs 10] [--skip-linear 1]
+//                    [--weights W.bin --name NOMBRE [--prefill 256[,...]] [--decode-from 128[,...]] [--decode 32]] ...
 //
 // 1. Lineal (pesos aleatorios, formas reales del modelo entrenado y del de 154 M, con 1 fila como
 //    en el decode y 256 como en un prefill): linear_reference ("CPU-ref"), linear con tiling en un
 //    hilo ("CPU-seq") y con N hilos ("CPU-mt"). Separa el efecto del tiling del de los hilos.
-// 2. Por cada --weights: prefill de --prefill tokens y decode de --decode tokens tras un prompt de
-//    --decode-from tokens, con CPU-seq y CPU-mt. Las opciones --warmup/--runs/--prefill que siguen
+// 2. Por cada --weights: prefill de cada largo de --prefill y decode de --decode tokens tras un
+//    prompt de cada largo de --decode-from, con CPU-seq y CPU-mt. Las opciones --warmup/--runs/--prefill que siguen
 //    a un --weights valen solo para ese modelo (para reducir las corridas del modelo grande).
 //
 // Escribe DIR/engine_cpu.csv (formato de bench/results.h) y DIR/engine_cpu.env.json, e imprime
@@ -38,13 +38,15 @@ namespace {
 
 struct ModelRun {
     std::string weights, name;
-    int prefill = 256, decode_from = 128, decode = 32;
+    std::vector<int> prefill = {256}, decode_from = {128};
+    int decode = 32;
     bench::MeasureConfig cfg;
 };
 
 struct Args {
     std::string out;
     std::vector<int> threads = {1, 2};
+    bool skip_linear = false;
     bench::MeasureConfig cfg;
     std::vector<ModelRun> models;
 };
@@ -67,6 +69,13 @@ int to_int(const std::string& k, const std::string& v, int min) {
     usage(k + " debe ser un entero >= " + std::to_string(min));
 }
 
+std::vector<int> to_ints(const std::string& k, const std::string& v) {
+    std::vector<int> out;
+    std::stringstream ss(v);
+    for (std::string p; std::getline(ss, p, ',');) out.push_back(to_int(k, p, 1));
+    return out;
+}
+
 Args parse(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -83,12 +92,13 @@ Args parse(int argc, char** argv) {
         } else if (k == "--warmup") cfg.warmup = to_int(k, v, 0);
         else if (k == "--runs") cfg.runs = to_int(k, v, 1);
         else if (k == "--weights") {
-            a.models.push_back({v, "", 256, 128, 32, a.cfg});
-        } else if (!m && (k == "--name" || k == "--prefill" || k == "--decode-from" || k == "--decode")) {
+            a.models.push_back({v, "", {256}, {128}, 32, a.cfg});
+        } else if (k == "--skip-linear") a.skip_linear = to_int(k, v, 0) != 0;
+        else if (!m && (k == "--name" || k == "--prefill" || k == "--decode-from" || k == "--decode")) {
             usage(k + " va después de un --weights");
         } else if (k == "--name") m->name = v;
-        else if (k == "--prefill") m->prefill = to_int(k, v, 1);
-        else if (k == "--decode-from") m->decode_from = to_int(k, v, 1);
+        else if (k == "--prefill") m->prefill = to_ints(k, v);
+        else if (k == "--decode-from") m->decode_from = to_ints(k, v);
         else if (k == "--decode") m->decode = to_int(k, v, 1);
         else usage("opción desconocida: " + k);
     }
@@ -155,12 +165,10 @@ double linear_flops_per_token(const ModelConfig& c) {
 void bench_model(const Args& a, const ModelRun& m, bench::CsvWriter& csv) {
     const ModelWeights w = ModelWeights::load(m.weights);
     const ModelConfig& c = w.config();
-    const int prefill = std::min(m.prefill, c.max_seq_len);
-    const int decode_from = std::min(m.decode_from, c.max_seq_len - m.decode);
-    if (decode_from < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
+    if (c.max_seq_len - m.decode < 1) throw std::runtime_error(m.name + ": el contexto no admite --decode tokens de decode");
     std::mt19937 rng(1);
     std::uniform_int_distribution<int> tok(0, c.vocab_size - 1);
-    std::vector<int> prompt(static_cast<std::size_t>(std::max(prefill, decode_from)));
+    std::vector<int> prompt(static_cast<std::size_t>(c.max_seq_len));
     for (auto& t : prompt) t = tok(rng);
     const double per_token = linear_flops_per_token(c), logits = 2.0 * c.d_model * c.vocab_size;
 
@@ -170,40 +178,46 @@ void bench_model(const Args& a, const ModelRun& m, bench::CsvWriter& csv) {
         KvCache cache(c);
         const std::string cfg = "model=" + m.name + ";threads=" + std::to_string(t);
 
-        bench::Record r;
-        r.benchmark = "prefill";
-        r.impl = impl_name(t);
-        r.config = cfg + ";tokens=" + std::to_string(prefill) + ";runs=" + std::to_string(m.cfg.runs);
-        r.size = prefill;
-        r.stats = bench::measure_cpu(
-            [&] {
-                cache.reset();
-                engine.prefill(prompt.data(), prefill, cache);
-            },
-            m.cfg);
-        r.gflops = bench::gflop_per_s(per_token * prefill + logits, r.stats.median);
-        report(csv, r);
+        for (int requested : m.prefill) {
+            const int prefill = std::min(requested, c.max_seq_len);
+            bench::Record r;
+            r.benchmark = "prefill";
+            r.impl = impl_name(t);
+            r.config = cfg + ";tokens=" + std::to_string(prefill) + ";runs=" + std::to_string(m.cfg.runs);
+            r.size = prefill;
+            r.stats = bench::measure_cpu(
+                [&] {
+                    cache.reset();
+                    engine.prefill(prompt.data(), prefill, cache);
+                },
+                m.cfg);
+            r.gflops = bench::gflop_per_s(per_token * prefill + logits, r.stats.median);
+            report(csv, r);
+        }
 
         // Decode: el prefill de decode_from tokens queda fuera del tiempo; se mide el bloque de
         // `decode` pasos y se informa por token.
-        std::vector<double> samples;
-        for (int i = 0; i < m.cfg.warmup + m.cfg.runs; ++i) {
-            cache.reset();
-            const float* l = engine.prefill(prompt.data(), decode_from, cache);
-            int next = argmax(l, c.vocab_size);
-            Stopwatch sw;
-            for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
-            if (i >= m.cfg.warmup) samples.push_back(sw.elapsed_ms() / m.decode);
+        for (int requested : m.decode_from) {
+            const int decode_from = std::min(requested, c.max_seq_len - m.decode);
+            std::vector<double> samples;
+            for (int i = 0; i < m.cfg.warmup + m.cfg.runs; ++i) {
+                cache.reset();
+                const float* l = engine.prefill(prompt.data(), decode_from, cache);
+                int next = argmax(l, c.vocab_size);
+                Stopwatch sw;
+                for (int s = 0; s < m.decode; ++s) next = argmax(engine.decode_step(next, cache), c.vocab_size);
+                if (i >= m.cfg.warmup) samples.push_back(sw.elapsed_ms() / m.decode);
+            }
+            bench::Record d;
+            d.benchmark = "decode";
+            d.impl = impl_name(t);
+            d.config = cfg + ";from=" + std::to_string(decode_from) + ";steps=" + std::to_string(m.decode) +
+                       ";runs=" + std::to_string(m.cfg.runs);
+            d.size = 1;
+            d.stats = bench::summarize(samples);
+            d.gflops = bench::gflop_per_s(per_token + logits, d.stats.median);
+            report(csv, d);
         }
-        bench::Record d;
-        d.benchmark = "decode";
-        d.impl = impl_name(t);
-        d.config = cfg + ";from=" + std::to_string(decode_from) + ";steps=" + std::to_string(m.decode) +
-                   ";runs=" + std::to_string(m.cfg.runs);
-        d.size = 1;
-        d.stats = bench::summarize(samples);
-        d.gflops = bench::gflop_per_s(per_token + logits, d.stats.median);
-        report(csv, d);
     }
 }
 
@@ -214,7 +228,7 @@ int main(int argc, char** argv) {
     try {
         bench::CsvWriter csv(a.out + "/engine_cpu.csv");  // crea DIR si no existe
         bench::write_environment(a.out + "/engine_cpu.env.json");
-        bench_linear(a, csv);
+        if (!a.skip_linear) bench_linear(a, csv);
         for (const ModelRun& m : a.models) bench_model(a, m, csv);
         std::printf("\nresultados: %s\n", csv.path().c_str());
         return 0;

@@ -145,6 +145,12 @@ if tsan_broken(r):
 open(f"{OUT_DIR}/tsan_test_server.txt", "w").write(r.stdout + r.stderr)
 races = r.stderr.count("WARNING: ThreadSanitizer")
 print(f"test_server × 20 con TSan ({how}): código {r.returncode}, avisos de ThreadSanitizer: {races}")
+lines = r.stdout.splitlines()
+failed = [l for l in lines if l.startswith("[  FAILED  ]") and "listed below" not in l]
+print(f"repeticiones con fallos: {len(failed)}")
+first = next((i for i, l in enumerate(lines) if "Failure" in l), None)
+if first is not None:   # la primera prueba que falló, con su mensaje
+    print("\\n".join(lines[first:first + 12]))
 print((r.stdout.strip().splitlines() or ["(sin salida)"])[-1])
 if races or r.returncode:
     print(r.stderr[-6000:])

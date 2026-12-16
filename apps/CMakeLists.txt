@@ -19,6 +19,8 @@ target_link_libraries(tinyllm_weights PRIVATE tinyllm_engine)
 tinyllm_configure_target(tinyllm_weights)
 
 # Genera con el motor en CPU: validación contra PyTorch y demo (subetapa 3.4).
-add_executable(tinyllm_generate tinyllm_generate.cpp)
-target_link_libraries(tinyllm_generate PRIVATE tinyllm_engine tinyllm_tokenizer)
+# .cu: con --device gpu muestrea con el kernel y usa DeviceBuffer (tipos de CUDA, ADR-019).
+add_executable(tinyllm_generate)
+tinyllm_target_cuda_sources(tinyllm_generate tinyllm_generate.cu)
+target_link_libraries(tinyllm_generate PRIVATE tinyllm_engine tinyllm_tokenizer tinyllm_sampling)
 tinyllm_configure_target(tinyllm_generate)

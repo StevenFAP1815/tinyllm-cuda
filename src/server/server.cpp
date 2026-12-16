@@ -138,8 +138,9 @@ void Server::admit(std::unique_ptr<Request> request, std::vector<Sequence>& acti
         s.first_token = Clock::now();
     } catch (...) {
         // Una petición mala no detiene al servidor: el cliente recibe la excepción en future.get().
-        request->done.set_exception(std::current_exception());
+        // Las métricas, antes de cumplir la promesa (ver finish).
         metrics_.requests_done.fetch_add(1);
+        request->done.set_exception(std::current_exception());
         return;
     }
     s.request = std::move(request);
@@ -168,9 +169,13 @@ void Server::finish(std::vector<Sequence>& active, std::vector<int>& free_slots)
         c.first_token_ms = ms_between(it->request->submitted, it->first_token);
         c.total_ms = ms_between(it->request->submitted, now);
         free_slots.push_back(it->slot);
-        it->request->done.set_value(std::move(c));
+        // Primero las métricas y después la promesa. set_value despierta al cliente, y todo lo que
+        // este hilo escribió antes de set_value es visible para quien vuelve de future.get(). En el
+        // orden inverso, un cliente podía recibir su respuesta y leer requests_done sin contarla
+        // todavía (EXP-022: falló 1 de 20 repeticiones bajo ThreadSanitizer, que agranda esa ventana).
         metrics_.in_flight.fetch_sub(1);
         metrics_.requests_done.fetch_add(1);
+        it->request->done.set_value(std::move(c));
     }
     active.erase(first_done, active.end());
 }
@@ -202,14 +207,15 @@ void Server::scheduler_loop() {
         } catch (...) {
             // Un error del motor (por ejemplo, de CUDA) termina las peticiones del lote, no el proceso.
             for (Sequence& s : active) {
-                s.request->done.set_exception(std::current_exception());
                 free_slots.push_back(s.slot);
-                metrics_.in_flight.fetch_sub(1);
+                metrics_.in_flight.fetch_sub(1);  // las métricas, antes de cumplir la promesa (ver finish)
                 metrics_.requests_done.fetch_add(1);
+                s.request->done.set_exception(std::current_exception());
             }
             active.clear();
             continue;
-        }        for (std::size_t i = 0; i < active.size(); ++i) active[i].generated.push_back(next[i]);
+        }
+        for (std::size_t i = 0; i < active.size(); ++i) active[i].generated.push_back(next[i]);
         metrics_.tokens_generated.fetch_add(static_cast<long>(active.size()));
         metrics_.decode_steps.fetch_add(1);
         metrics_.batch_rows.fetch_add(static_cast<long>(active.size()));

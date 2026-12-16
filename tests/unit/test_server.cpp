@@ -171,6 +171,19 @@ TEST(Server, ShutdownFinishesPendingRequestsAndRejectsNewOnes) {
     server.shutdown();  // una segunda vez no hace nada
 }
 
+// Cuando future.get() vuelve, las métricas ya cuentan esa respuesta: el servidor las actualiza
+// antes de cumplir la promesa (EXP-022; en el orden inverso, fallaba de vez en cuando bajo TSan).
+TEST(Server, MetricsCountAnAnswerBeforeTheClientGetsIt) {
+    const auto w = random_model(tiny_config());
+    CpuBatchEngine engine(w, 1, sampling::SamplingParams{});
+    Server server(engine, nullptr, 1);
+    for (int i = 0; i < 300; ++i) {
+        server.submit_tokens(prompt_of(1, i), 1, 0).get();
+        ASSERT_EQ(server.metrics().requests_done.load(), i + 1) << "respuesta " << i;
+        ASSERT_EQ(server.metrics().in_flight.load(), 0) << "respuesta " << i;
+    }
+}
+
 TEST(Server, RejectsAMaxBatchLargerThanTheEngine) {
     const auto w = random_model(tiny_config());
     CpuBatchEngine engine(w, 2, sampling::SamplingParams{});

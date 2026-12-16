@@ -691,3 +691,50 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **La 4 falla:** las copias de 64 filas cuestan ~90 µs, no 20–40 (256 KB desde memoria paginable, ~5 GB/s según EXP-001, más la bajada de los tokens y la espera). Por eso el muestreo se hace donde ya están los logits: en el motor GPU, por el bus solo baja un entero por fila.
   - **Frente a PyTorch (S5), 5–7× más rápido en la GPU.** PyTorch lanza varios kernels por paso (softmax, `sort`, `cumsum`, máscara, `multinomial`), y con 1024 elementos el tiempo es casi todo lanzamientos y esperas: 0,34–0,42 ms con cualquier lote. El kernel propio hace todo en un bloque por fila, sin salir de la memoria compartida.
 - **Qué probar después:** con 1 fila, el orden bitónico completo es lo que domina: un top-k con selección (sin ordenar todo) bajaría el costo fijo, a cambio de complicar top-p (ADR-031, alternativas).
+
+## EXP-022: Servidor con decode en lote: rendimiento, latencia y concurrencia
+- **Fecha · subetapa · máquina:** 16 dic 2026 · 6 · Colab, Tesla T4, 2 vCPU (`nproc` = 2). Dos corridas del notebook 11 en la misma tarde: la primera mostró el problema de la lineal en lote; la segunda es con el arreglo. Resultados en `MyDrive/tinyllm/results/raw/<sello>/server/`.
+- **Pregunta y lo que esperaba:** ¿cuánto rinde el decode en lote y cuánto espera una petición con varios clientes? Predicciones escritas antes de medir (notebook 11, sección 4):
+  1. con el entrenado, los tokens/s crecen casi en proporción al lote hasta 16 (~1500 → ~15 000) y menos con 64; la CPU no gana con el lote (~100–200 tokens/s);
+  2. con 16 clientes y lote 16, una petición de 32 tokens tarda ~25–40 ms, cerca de 1 cliente;
+  3. un `fetch_add` sin competencia, ~5–20 ns; con 16 hilos, el mutex varias veces más caro que el atomic;
+  4. (segunda corrida) el paso de 4 filas del 154 M baja de 9,4 a 3,3–4 ms al leer W una vez.
+- **Qué cambié:** el tamaño del lote (1, 4, 16, 64; el 154 M hasta 32 por la memoria de la caché), el número de clientes (1, 4, 16) y el dispositivo; entre corridas, el orden de los warps de `linear_warp_kernel` (los de una misma salida juntos).
+- **Cómo lo medí:** `bench_server` con `steady_clock` (cada paso termina bajando los tokens: el reloj del host mide el paso completo), mediana de 10 corridas tras 2 de calentamiento; latencias con clientes en lazo cerrado (10 peticiones de 32 tokens por cliente, prompts de 16 tokens, lote máx. 16), p50 y p95 de todas las peticiones; métricas con 10⁶ actualizaciones por hilo. Corrección: pruebas en la T4, compute-sanitizer y ThreadSanitizer (100 repeticiones).
+- **Resultado:**
+
+  | Entrenado, lote | GPU ms/paso | GPU tokens/s | CPU tokens/s | GPU / CPU | Caché KV |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 | 0,474 | 2 110 | 366 | 5,8× | 3,0 MB |
+  | 4 | 0,501 | 7 989 | 340 | 23× | 12,1 MB |
+  | 16 | 0,787 | 20 340 | 414 | 49× | 48,3 MB |
+  | 64 | 1,986 | **32 230** | 401 | **80×** | 193 MB |
+
+  | 154 M (GPU), lote | 1 | 4 | 16 | 32 |
+  | --- | --- | --- | --- | --- |
+  | ms/paso, 1.ª corrida | 3,12 | 9,40 | 14,88 | 15,56 |
+  | ms/paso, con el arreglo | 3,13 | **3,35** | 14,98 | 15,62 |
+  | tokens/s, con el arreglo | 319 | 1 195 | 1 068 | 2 048 |
+  | caché KV | 192 MB | 769 MB | 3,1 GB | 6,1 GB |
+
+  | Latencia (32 tokens, lote máx. 16) | p50 total | p95 total | p50 1.er token | tokens/s |
+  | --- | --- | --- | --- | --- |
+  | GPU entrenado, 1 cliente | 16,9 ms | 17,4 | 0,70 | 1 880 |
+  | GPU entrenado, 4 clientes | 19,9 | 27,8 | 1,05 | 5 912 |
+  | GPU entrenado, 16 clientes | 36,6 | 38,7 | 4,97 | 13 785 |
+  | CPU entrenado, 1 / 16 clientes | 103 / 1 874 | 112 / 2 575 | 26 / 228 | 303 / 263 |
+  | GPU 154 M, 1 / 4 / 16 clientes | 112 / 182 / 713 | 112 / 183 / 723 | 15 / 49 / 120 | 285 / 700 / 716 |
+
+  | Actualizar una métrica | 1 hilo | 4 hilos | 16 hilos |
+  | --- | --- | --- | --- |
+  | `std::atomic` (`fetch_add`) | 6,3 ns | 6,6 | 6,5 |
+  | contador con `std::mutex` | 26,2 | 26,7 | 85,8 |
+
+  Demo (4 clientes × 3 peticiones de 60 tokens, lote máx. 4): 5 329 tokens/s, lote medio 4,00, cada petición respondida una vez. Línea de tiempo (nsys, lote de 16): `capa` 44 %, `decode` 31 %, `prefill` 20 % (16 prefill de ~1 ms, de a uno), `logits` 3 %, `sample` 1 %, `tokenize` 8 µs por petición. Corrección: kernels por filas ≤ 5,5 % de su cota, `decode_batch` contra la CPU 6e-7, servidor GPU = CPU, compute-sanitizer sin errores, ThreadSanitizer 0 avisos en 100 repeticiones (tras P-014).
+- **Conclusión:**
+  - **Predicción 1 se cumple (y la supera):** 16 filas cuestan 1,7× una, y dan 9,6× los tokens/s; con 64, 15×. La CPU se queda en ~400 tokens/s con cualquier lote.
+  - **Predicción 2 se cumple:** con 16 clientes una petición tarda 36,6 ms, 2,2× la de 1 cliente, atendiendo 7,3× los tokens/s.
+  - **Predicción 3 se cumple:** el atomic cuesta lo mismo con 1 que con 16 hilos; el mutex se triplica con 16 hilos sobre 2 vCPU. El servidor actualiza ~3 métricas por paso de ~500 µs: con cualquiera de los dos el costo es despreciable; el atomic se eligió porque el lector nunca bloquea al planificador.
+  - **Hallazgo de la primera corrida (predicción 4, se cumple):** con el 154 M, 4 filas costaban 3× una. `linear_warp_kernel` ordenaba los warps por fila: cada fila recorría W entera y, como W (12–17 MB) no cabe en la L2 de 4 MB, la releía de la DRAM. Con los warps de una misma salida juntos, W baja una vez por paso: 9,40 → 3,35 ms (2,8×), el lote de 4 cuesta un 7 % más que el de 1.
+  - **Lo que queda:** con el 154 M, 16 filas cuestan 4,5× que 4: desde 16 filas la lineal cambia a los mosaicos (`linear_uses_tiles`, ADR-028), regla medida en EXP-019 con el orden de warps anterior. Hay que volver a medir el umbral (etapa 7). Y los prefill de las admisiones van de a uno (20 % de la línea de tiempo con 16 clientes): un prefill en lote bajaría la espera del primer token.
+- **Qué probar después:** el barrido de la lineal de 1 a 256 filas con el nuevo orden de warps para recalibrar ADR-028; prefill en lote al admitir varias peticiones.

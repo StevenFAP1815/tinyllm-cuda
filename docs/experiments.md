@@ -617,3 +617,40 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
 - **Corrida de verificación de la regla (sello `20261215-005532`):** con el límite en la L2 entera, el prefill del 154 M empeoró de 16,9 a 20,0 ms; `linear_warp_kernel` pasó de 0,02 a 3,69 ms en esa fase. La causa: la proyección de salida de d = 1024 tiene W de exactamente 4 MB, la regla la contó como "cabe" y con 64 filas eligió el warp. Se corrigió a "cabe si ocupa como mucho la mitad de la L2" (ADR-028) y se agregó la forma `o d1024` al barrido. El resto de la corrida repite lo medido (prefill del entrenado 4,16 ms, decode 0,675 y 3,61 ms/token).
 - **Corrida final (sello `20261215-011203`, código del PR):** con el límite en la mitad de la L2, el prefill del 154 M vuelve a 16,9 ms (`linear_warp_kernel` 0,02 ms en esa fase); prefill del entrenado 4,16 ms; decode 0,673 y 3,62 ms/token. La forma de 4 MB (`o d1024`) medida aislada: el warp lee W con 96 % de aciertos en L2 (con 256 filas), y `tiled4x4` gana desde 64 filas (2,3 TFLOP/s con 256). Dentro del motor, en cambio, esa W en el warp costó un 18 % del prefill: el bench aislado tiene la L2 para él solo, el motor la comparte. Por eso la regla se queda en la mitad de la L2 (ADR-028).
 - **Qué probar después:** 4.3c, la atención; *split-K* para los mosaicos con pocos bloques (ADR-028, alternativas); la hipótesis del reloj de P-013.
+
+## EXP-020: Atención del decode con split-K y tiempos por kernel con nsys
+- **Fecha · subetapa · máquina:** 16 dic 2026 · 4.3c y 4.4 · Colab, Tesla T4. Resultados en `MyDrive/tinyllm/results/raw/20261216-192019/`.
+- **Pregunta y lo que esperaba:** ¿cuánto acelera el decode repartir las claves entre warps (split-K con softmax en línea, ADR-029)? ¿Cuadra la suma de los kernels de nsys con el bench (P-013)? Predicciones escritas antes de medir (notebook 09, sección 5):
+  1. decode del entrenado tras 128 tokens: de 0,68 a 0,40–0,55 ms/token;
+  2. decode del 154 M tras 128 tokens: de 3,84 a 3,4–3,7 ms/token (domina la lineal);
+  3. decode con el contexto casi lleno: 1,3–2× de punta a punta;
+  4. el kernel de atención solo: 5× o más con el contexto largo;
+  5. prefill sin cambios (sigue la atención naive).
+- **Qué cambié:** la atención del decode (naive: un bloque por consulta y cabeza; split-K: un warp por trozo de 32 claves y un kernel que une los parciales). Dos casos nuevos con el contexto casi lleno: entrenado tras 224 tokens y 154 M tras 1900.
+- **Cómo lo medí:** `bench_engine_gpu` (eventos CUDA, mediana de 10 tras 3 de calentamiento), naive frente a optimizado en la misma sesión; nsys (`--trace cuda,nvtx`, una corrida de cada fase entre `cudaProfilerStart` y `cudaProfilerStop`) para el tiempo por kernel. Corrección: kernels contra la CPU, compute-sanitizer (4 herramientas), motor contra la CPU, PyTorch con las 5 exportaciones.
+- **Resultado:**
+
+  | De punta a punta | GPU-naive | GPU-opt (4.3b, EXP-019) | GPU-opt (4.3c) | naive / opt |
+  | --- | --- | --- | --- | --- |
+  | `trained`, decode tras 128 | 2,62 ms/token | 0,673 | **0,431** | 6,1× |
+  | `trained`, decode tras 224 | 2,84 | — | **0,431** | 6,6× |
+  | 154 M, decode tras 128 | 17,6 | 3,62 | **3,20** | 5,5× |
+  | 154 M, decode tras 1900 | 26,4 | (~12, estimado) | **4,23** | 6,3× |
+  | `trained`, prefill de 256 | 43,9 ms | 4,16 | 4,16 | 10,6× |
+  | 154 M, prefill de 64 | 338 | 16,9 | 17,1 | 19,7× |
+
+  | Atención del decode (nsys, µs por capa y token) | naive | split-K + combine | × |
+  | --- | --- | --- | --- |
+  | `trained`, 128 claves | 61,7 | 36,9 | 1,7 |
+  | `trained`, 224 claves | 95,3 | 39,7 | 2,4 |
+  | 154 M, 128 claves | 56,2 | 30,4 | 1,9 |
+  | 154 M, 1900 claves | 733 | 75,7 | **9,7** |
+
+  El "~12 ms" del 154 M largo con la 4.3b es una estimación: el tiempo actual más lo que ahorra la atención según nsys, 12 capas × (733 − 76) µs. Corrección: la atención usa como mucho el 1,05 % de su cota (41 casos); compute-sanitizer sin errores ni conflictos; el motor contra la CPU, peor 6,6e-7; PyTorch 25/25 (peor 7,6e-6, relativo 1,6e-6). La demo genera a 0,45 ms/token.
+- **Conclusión:**
+  - **Predicciones 1, 4 (en el contexto largo) y 5 se cumplen.** El decode del entrenado baja a 0,431 ms/token y ya **no crece con el contexto** (igual tras 128 que tras 224 tokens): el trabajo de la atención se reparte en más warps a medida que hay más claves.
+  - **La 2 falla por conservadora:** el 154 M bajó a 3,20, más que lo previsto (3,4–3,7).
+  - **La 3 se supera en el 154 M:** de ~12 a 4,23 ms/token (~2,9×, estimado). Con 1900 claves, la naive lanzaba 16 bloques por capa (uno por cabeza) que recorrían las 1900 claves cada uno, para 40 SM; split-K lanza 60 trozos por cabeza, 960 warps.
+  - **La 4 falla con el contexto corto:** con 128–224 claves el kernel solo gana 1,7–2,4×. Con pocas claves hay pocos trozos (4–7 por cabeza) y el segundo kernel (combine) agrega un lanzamiento: el costo fijo pesa tanto como el trabajo.
+  - **P-013 sigue abierto, con una explicación nueva** (journal): nsys no se detiene entre kernels y aun así la suma de los kernels supera al bench en las fases optimizadas (86–206 %), no en las naive (96–106 %).
+- **Qué probar después:** repetir la sección 7 con el calentamiento de 0,5 s (en la 7.3); el prefill con mosaicos en la atención (FlashAttention, ADR-029, trabajo futuro).

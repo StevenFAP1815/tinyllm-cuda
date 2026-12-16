@@ -32,7 +32,8 @@ Comprueba en la T4 las operaciones del motor en GPU. Crece con la etapa 4:
 | 3 | 4.2 | el motor completo (`GpuEngine`) contra `CpuEngine` en modelos diminutos, y `compute-sanitizer` sobre él |
 | 4 | 4.2 | el motor GPU contra PyTorch con las 5 exportaciones: logits y 50 tokens greedy |
 | 5 | 4.2, 4.3a, 4.3b | `bench_engine_gpu`: kernels naive frente a optimizados (4 versiones de la lineal de 1 a 256 filas, prefill y decode) |
-| 6 | 4.3a, 4.3b | ncu: contadores de la lineal (coalescencia, DRAM, conflictos de banco, uso de las unidades FMA) y tiempo por kernel del prefill y el decode |
+| 6 | 4.3a, 4.3b | ncu: contadores de la lineal (opcional: ya medido en EXP-017 y EXP-019) |
+| 7 | 4.3c, 4.4 | nsys: línea de tiempo con marcas NVTX y tiempo por kernel con el reloj real (atención split-K frente a naive; cierra P-013) |
 
 **Autocontenido.** Necesita un entorno con GPU (Entorno de ejecución → T4). Compila con
 `-DUSE_CUDA=ON` y solo los objetivos que usa.
@@ -40,7 +41,7 @@ Comprueba en la T4 las operaciones del motor en GPU. Crece con la etapa 4:
 
 code("""
 REPO_URL   = "https://github.com/StevenFAP1815/tinyllm-cuda.git"
-BRANCH     = "main"          # antes del merge: la rama del PR (P-008)
+BRANCH     = "etapa-4/4.3c-4.4-atencion-nvtx"   # antes del merge: la rama del PR (P-008)
 REPO_DIR   = "/content/tinyllm-cuda"
 DRIVE_ROOT = "/content/drive/MyDrive/tinyllm"
 EXPORT_DIR = f"{DRIVE_ROOT}/export"
@@ -301,7 +302,7 @@ code("""
 """)
 
 md("""
-## 5. Medición: kernels naive frente a optimizados (4.2, 4.3a, 4.3b)
+## 5. Medición: kernels naive frente a optimizados (4.2, 4.3a, 4.3b, 4.3c)
 
 `bench_engine_gpu` mide con eventos CUDA (mediana de 10 corridas tras 3 de calentamiento), todas
 las versiones en la misma sesión:
@@ -326,6 +327,18 @@ sirve a 32 o 64 salidas.
   fc2 de d = 1024 lanza solo 16 bloques para 40 SM.
 - *Decode:* sin cambios (1 fila: sigue el warp por salida).
 
+La lineal aislada ya se midió en EXP-019: desde la 4.3c el bench la omite (`--skip-linear 1`) y agrega
+un decode con el contexto casi lleno (`largo`), donde la atención lee más claves.
+
+**Predicción de la 4.3c (atención split-K, ADR-029; escrita antes de medir).** En el decode, la
+atención naive lanza 4 bloques (entrenado) o 16 (154 M) para 40 SM; split-K lanza un warp por trozo
+de 32 claves (16–64 veces más bloques).
+- *Decode del entrenado tras 128 tokens:* de 0,68 a **0,40–0,55 ms/token** (la atención era ~55 %).
+- *Decode del 154 M tras 128 tokens:* de 3,84 a **3,4–3,7 ms/token** (la lineal domina).
+- *Decode largo (entrenado tras 224, 154 M tras 1900):* la mayor ganancia, **1,3–2×** de punta a
+  punta; el kernel de atención solo, **5× o más** (sección 7).
+- *Prefill:* sin cambios (sigue la atención naive).
+
 """)
 
 code("""
@@ -334,7 +347,13 @@ cmd = [BENCH_APP, "--out", BENCH_DIR,
        "--weights", f"{EXPORT_DIR}/trained/weights.bin", "--name", "trained",
        "--prefill", "256", "--decode-from", "128", "--decode", "32",
        "--weights", f"{EXPORT_DIR}/scale_1024x12_c2048/weights.bin", "--name", "scale_1024x12_c2048",
-       "--prefill", "64", "--decode-from", "128", "--decode", "8"]
+       "--prefill", "64", "--decode-from", "128", "--decode", "8",
+       # Decode con el contexto casi lleno (4.3c): la atención lee 224 y 1900 claves.
+       "--weights", f"{EXPORT_DIR}/trained/weights.bin", "--name", "trained-largo",
+       "--prefill", "16", "--decode-from", "224", "--decode", "32",
+       "--weights", f"{EXPORT_DIR}/scale_1024x12_c2048/weights.bin", "--name", "154M-largo",
+       "--prefill", "16", "--decode-from", "1900", "--decode", "8",
+       "--skip-linear", "1"]
 proc = subprocess.run(cmd, capture_output=True, text=True)
 open(f"{BENCH_DIR}/stdout.txt", "w").write(proc.stdout) if os.path.isdir(BENCH_DIR) else None
 if proc.returncode != 0:   # mostrar el error del programa, no solo el código de salida
@@ -343,18 +362,20 @@ print(next((l for l in proc.stdout.splitlines() if l.startswith("caché L2")), "
 b = pd.read_csv(f"{BENCH_DIR}/engine_gpu.csv")
 b["caso"] = b["config"].str.replace(r";runs=\\d+", "", regex=True)
 
-lin = b[b.benchmark == "linear"].pivot_table(index="caso", columns="impl", values="median_ms", sort=False)
-versions = [c for c in ["GPU-naive", "GPU-warp", "GPU-tiled", "GPU-tiled4x4"] if c in lin]
-lin["mejor"] = lin[versions].idxmin(axis=1).str.replace("GPU-", "")
-lin["mejor / warp ×"] = lin["GPU-warp"] / lin[versions].min(axis=1)
-print("Lineal aislada (ms; mejor / warp × = cuántas veces más rápida que el warp por salida es la mejor):")
-print(lin.to_string(float_format=lambda v: f"{v:.4g}"))
+HAS_LINEAR = (b.benchmark == "linear").any()   # desde la 4.3c el bench omite la lineal aislada
+if HAS_LINEAR:
+    lin = b[b.benchmark == "linear"].pivot_table(index="caso", columns="impl", values="median_ms", sort=False)
+    versions = [c for c in ["GPU-naive", "GPU-warp", "GPU-tiled", "GPU-tiled4x4"] if c in lin]
+    lin["mejor"] = lin[versions].idxmin(axis=1).str.replace("GPU-", "")
+    lin["mejor / warp ×"] = lin["GPU-warp"] / lin[versions].min(axis=1)
+    print("Lineal aislada (ms; mejor / warp × = cuántas veces más rápida que el warp por salida es la mejor):")
+    print(lin.to_string(float_format=lambda v: f"{v:.4g}"))
+    lin.to_csv(f"{BENCH_DIR}/linear_summary.csv")
 
 e2e = b[b.benchmark != "linear"].pivot_table(index=["benchmark", "caso"], columns="impl", values="median_ms", sort=False)
 e2e["opt ×"] = e2e["GPU-naive"] / e2e["GPU-opt"]
 print("\\nDe punta a punta (ms; decode por token):")
 print(e2e.to_string(float_format=lambda v: f"{v:.4g}"))
-lin.to_csv(f"{BENCH_DIR}/linear_summary.csv")   # las tablas impresas, para el informe
 e2e.to_csv(f"{BENCH_DIR}/end_to_end_summary.csv")
 print("\\nresultados en", BENCH_DIR)
 """)
@@ -367,18 +388,19 @@ md("""
 
 code("""
 import matplotlib.pyplot as plt
-lin2 = b[b.benchmark == "linear"].copy()
-lin2["forma"] = lin2["config"].str.split(";").str[0]
-pv = lin2.pivot_table(index=["forma", "size"], columns="impl", values="median_ms").reset_index()
-pv["x"] = pv["GPU-warp"] / pv["GPU-tiled4x4"]
-fig, ax = plt.subplots(figsize=(7, 4))
-for forma, g in pv.groupby("forma", sort=False):
-    ax.plot(g["size"], g["x"], marker="o", label=forma)
-ax.set_xscale("log", base=2); ax.set_yscale("log"); ax.axhline(1, color="gray", lw=1, ls="--")
-ax.set_xlabel("filas"); ax.set_ylabel("warp / tiled4x4 (×)"); ax.legend(); ax.grid(alpha=.3)
-fig.tight_layout(); fig.savefig(f"{BENCH_DIR}/linear_tiled_vs_warp.png", dpi=150); plt.show()
-cross = pv[pv["x"] > 1].groupby("forma", sort=False)["size"].min()
-print("menos filas con las que tiled4x4 gana al warp, por forma:"); print(cross.to_string())
+if HAS_LINEAR:   # omitida con --skip-linear: ver EXP-019
+    lin2 = b[b.benchmark == "linear"].copy()
+    lin2["forma"] = lin2["config"].str.split(";").str[0]
+    pv = lin2.pivot_table(index=["forma", "size"], columns="impl", values="median_ms").reset_index()
+    pv["x"] = pv["GPU-warp"] / pv["GPU-tiled4x4"]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for forma, g in pv.groupby("forma", sort=False):
+        ax.plot(g["size"], g["x"], marker="o", label=forma)
+    ax.set_xscale("log", base=2); ax.set_yscale("log"); ax.axhline(1, color="gray", lw=1, ls="--")
+    ax.set_xlabel("filas"); ax.set_ylabel("warp / tiled4x4 (×)"); ax.legend(); ax.grid(alpha=.3)
+    fig.tight_layout(); fig.savefig(f"{BENCH_DIR}/linear_tiled_vs_warp.png", dpi=150); plt.show()
+    cross = pv[pv["x"] > 1].groupby("forma", sort=False)["size"].min()
+    print("menos filas con las que tiled4x4 gana al warp, por forma:"); print(cross.to_string())
 """)
 
 md("""
@@ -412,153 +434,203 @@ GFLOP/s se calcula con la duración: 2 · filas · in · out operaciones.
 - *Conflictos de banco:* cerca de 0 en las dos, por el relleno de las matrices compartidas.
 - *Con 1 fila:* los mosaicos pierden contra el warp (calculan 63 filas vacías de cada 64).
 
+**Opcional desde la 4.3c** (`RUN_NCU_LINEAR = False`): ya está medido en EXP-017 y EXP-019.
+
 ncu repite cada kernel varias veces para leer todos los contadores, así que sus duraciones no son
 las del bench; `--clock-control none` deja los relojes como en el bench (por defecto ncu los fija
 en su frecuencia base).
 """)
 
 code("""
-NCU_DIR = f"{DRIVE_ROOT}/results/raw/{STAMP}/ncu"
-os.makedirs(NCU_DIR, exist_ok=True)
-!ncu --version | tail -n 1 | tee {NCU_DIR}/ncu_version.txt
+RUN_NCU_LINEAR = False   # True para repetir la tabla de EXP-019 (~5 min)
+if RUN_NCU_LINEAR:
+    NCU_DIR = f"{DRIVE_ROOT}/results/raw/{STAMP}/ncu"
+    os.makedirs(NCU_DIR, exist_ok=True)
+    !ncu --version | tail -n 1 | tee {NCU_DIR}/ncu_version.txt
 
-METRICS = ["gpu__time_duration.sum", "sm__cycles_active.avg", "sm__cycles_elapsed.avg",
-           "sm__warps_active.avg.pct_of_peak_sustained_active",
-           "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum", "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
-           "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
-           "dram__bytes_read.sum", "dram__throughput.avg.pct_of_peak_sustained_elapsed",
-           "lts__t_sector_hit_rate.pct", "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
-           "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active"]
+    METRICS = ["gpu__time_duration.sum", "sm__cycles_active.avg", "sm__cycles_elapsed.avg",
+               "sm__warps_active.avg.pct_of_peak_sustained_active",
+               "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum", "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+               "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
+               "dram__bytes_read.sum", "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+               "lts__t_sector_hit_rate.pct", "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+               "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active"]
 
-def run_ncu(metrics, args, extra=()):
-    # Si una métrica no existe en esta versión de ncu, se informa, se quita y se reintenta.
-    metrics = list(metrics)
-    while True:
-        cmd = ["ncu", "--csv", "--clock-control", "none", "--metrics", ",".join(metrics), *extra, BENCH_APP, *args]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        errors = [l for l in (r.stdout + r.stderr).splitlines() if "==ERROR==" in l]
-        missing = [m for m in metrics if any(m in l for l in errors)]
-        if r.returncode == 0 or not missing:
-            break
-        print("métrica no disponible, se quita:", missing[0]); metrics.remove(missing[0])
-    if r.returncode != 0:
-        raise RuntimeError(r.stdout[-4000:] + r.stderr[-4000:])
-    lines = r.stdout.splitlines()
-    start = next(i for i, l in enumerate(lines) if l.startswith('"ID"'))
-    import io
-    return pd.read_csv(io.StringIO("\\n".join(lines[start:])))
+    def run_ncu(metrics, args, extra=()):
+        # Si una métrica no existe en esta versión de ncu, se informa, se quita y se reintenta.
+        metrics = list(metrics)
+        while True:
+            cmd = ["ncu", "--csv", "--clock-control", "none", "--metrics", ",".join(metrics), *extra, BENCH_APP, *args]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            errors = [l for l in (r.stdout + r.stderr).splitlines() if "==ERROR==" in l]
+            missing = [m for m in metrics if any(m in l for l in errors)]
+            if r.returncode == 0 or not missing:
+                break
+            print("métrica no disponible, se quita:", missing[0]); metrics.remove(missing[0])
+        if r.returncode != 0:
+            raise RuntimeError(r.stdout[-4000:] + r.stderr[-4000:])
+        lines = r.stdout.splitlines()
+        start = next(i for i, l in enumerate(lines) if l.startswith('"ID"'))
+        import io
+        return pd.read_csv(io.StringIO("\\n".join(lines[start:])))
 
-# Una corrida por (forma, filas, versión), en el orden en que bench_engine_gpu las lanza.
-SHAPES = {"qkv d256": (256, 768), "fc1 d256": (256, 1024), "fc2 d256": (1024, 256),
-          "qkv d1024": (1024, 3072), "fc2 d1024": (4096, 1024), "o d1024": (1024, 1024)}   # (in, out)
-ROWS, VERSIONS = [1, 256], ["naive", "warp", "tiled", "tiled4x4"]
-raw = run_ncu(METRICS, ["--out", "/tmp/ncu_lin", "--warmup", "0", "--runs", "1", "--rows", "1,256"],
-              extra=["--kernel-name", "regex:linear"])
-raw.to_csv(f"{NCU_DIR}/linear_raw.csv", index=False)
-labels = [(s, r, v) for s in SHAPES for r in ROWS for v in VERSIONS]
-ids = sorted(raw["ID"].unique())
-assert len(ids) == len(labels), (len(ids), len(labels))
-val = raw.assign(Metric_Value=pd.to_numeric(raw["Metric Value"].astype(str).str.replace(",", ""), errors="coerce"))
-wide = val.pivot_table(index="ID", columns="Metric Name", values="Metric_Value")
-wide.index = pd.MultiIndex.from_tuples([labels[ids.index(i)] for i in wide.index], names=["forma", "filas", "versión"])
-t = pd.DataFrame(index=wide.index)
-col = lambda m: wide[m] if m in wide else float("nan")
-t["µs"] = col("gpu__time_duration.sum") / 1e3
-t["SM activo %"] = 100 * col("sm__cycles_active.avg") / col("sm__cycles_elapsed.avg")
-t["ocupación %"] = col("sm__warps_active.avg.pct_of_peak_sustained_active")
-t["sectores/pedido"] = col("l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum") / col("l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
-t["B útiles/sector %"] = col("smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct")
-t["DRAM MB"] = col("dram__bytes_read.sum") / 1e6
-t["DRAM % pico"] = col("dram__throughput.avg.pct_of_peak_sustained_elapsed")
-t["L2 aciertos %"] = col("lts__t_sector_hit_rate.pct")
-t["conflictos de banco"] = col("l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum")
-t["FMA % activo"] = col("sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active")
-flops = [2.0 * r * SHAPES[s][0] * SHAPES[s][1] for s, r, v in t.index]
-t["GFLOP/s"] = [f / (us * 1e3) for f, us in zip(flops, t["µs"])]
-t.to_csv(f"{NCU_DIR}/linear_metrics.csv")
-pd.set_option("display.width", 250)
-print(t.to_string(float_format=lambda v: f"{v:.3g}"))
+    # Una corrida por (forma, filas, versión), en el orden en que bench_engine_gpu las lanza.
+    SHAPES = {"qkv d256": (256, 768), "fc1 d256": (256, 1024), "fc2 d256": (1024, 256),
+              "qkv d1024": (1024, 3072), "fc2 d1024": (4096, 1024), "o d1024": (1024, 1024)}   # (in, out)
+    ROWS, VERSIONS = [1, 256], ["naive", "warp", "tiled", "tiled4x4"]
+    raw = run_ncu(METRICS, ["--out", "/tmp/ncu_lin", "--warmup", "0", "--runs", "1", "--rows", "1,256"],
+                  extra=["--kernel-name", "regex:linear"])
+    raw.to_csv(f"{NCU_DIR}/linear_raw.csv", index=False)
+    labels = [(s, r, v) for s in SHAPES for r in ROWS for v in VERSIONS]
+    ids = sorted(raw["ID"].unique())
+    assert len(ids) == len(labels), (len(ids), len(labels))
+    val = raw.assign(Metric_Value=pd.to_numeric(raw["Metric Value"].astype(str).str.replace(",", ""), errors="coerce"))
+    wide = val.pivot_table(index="ID", columns="Metric Name", values="Metric_Value")
+    wide.index = pd.MultiIndex.from_tuples([labels[ids.index(i)] for i in wide.index], names=["forma", "filas", "versión"])
+    t = pd.DataFrame(index=wide.index)
+    col = lambda m: wide[m] if m in wide else float("nan")
+    t["µs"] = col("gpu__time_duration.sum") / 1e3
+    t["SM activo %"] = 100 * col("sm__cycles_active.avg") / col("sm__cycles_elapsed.avg")
+    t["ocupación %"] = col("sm__warps_active.avg.pct_of_peak_sustained_active")
+    t["sectores/pedido"] = col("l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum") / col("l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
+    t["B útiles/sector %"] = col("smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct")
+    t["DRAM MB"] = col("dram__bytes_read.sum") / 1e6
+    t["DRAM % pico"] = col("dram__throughput.avg.pct_of_peak_sustained_elapsed")
+    t["L2 aciertos %"] = col("lts__t_sector_hit_rate.pct")
+    t["conflictos de banco"] = col("l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum")
+    t["FMA % activo"] = col("sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active")
+    flops = [2.0 * r * SHAPES[s][0] * SHAPES[s][1] for s, r, v in t.index]
+    t["GFLOP/s"] = [f / (us * 1e3) for f, us in zip(flops, t["µs"])]
+    t.to_csv(f"{NCU_DIR}/linear_metrics.csv")
+    pd.set_option("display.width", 250)
+    print(t.to_string(float_format=lambda v: f"{v:.3g}"))
 """)
 
 md("""
-**6.2 Tiempo por kernel** del prefill y del decode, con los kernels naive y los optimizados:
-`bench_engine_gpu --profile` deja una sola corrida de la fase entre `cudaProfilerStart` y
-`cudaProfilerStop`, y `ncu --profile-from-start off` mide solo esa región, con una sola métrica
-(la duración) para que cada kernel se ejecute una vez, y `--cache-control none`: por defecto ncu vacía
-las cachés antes de cada kernel, y en la cadena del motor cada kernel lee lo que el anterior dejó en
-L2 (P-013). La suma por tipo de kernel dice qué
-optimizar después; la diferencia con el tiempo del bench es lo que no es kernel (lanzar, copiar,
-el argmax en el host).
+## 7. nsys: línea de tiempo y tiempo por kernel con el reloj real (4.3c, 4.4)
 
-Casos: el modelo entrenado (prefill de 256, decode de 32 pasos tras 128), el de 154 M (prefill de
-64, decode de 8 tras 128) y el de 154 M con un prefill largo (1024 tokens), donde la atención crece
-con el cuadrado del largo: decide si la atención fusionada (4.3c) vale la pena.
+**Por qué nsys y no ncu (P-013).** ncu mide cada kernel por separado, con pausas entre medio: la T4
+baja el reloj (~800 MHz en el decode, frente a 1590) y la suma de los kernels supera al bench. nsys
+(Nsight Systems) solo registra cuándo empieza y termina cada kernel, sin detener la GPU, así que
+sus tiempos son los de una corrida normal.
+
+`bench_engine_gpu --profile` deja una sola corrida de la fase entre `cudaProfilerStart` y
+`cudaProfilerStop`; `nsys --capture-range=cudaProfilerApi` graba solo esa región, con las marcas
+NVTX del motor (`prefill`, `decode`, `capa`, `logits`). El archivo `.nsys-rep` queda en Drive y se
+abre en Nsight Systems para ver la línea de tiempo.
+
+**Predicción (escrita antes de medir).**
+- *P-013:* con nsys, la suma de los kernels de cada fase **cabe** en el tiempo del bench (≤ 100 %).
+- *Atención del decode (split + combine frente a naive):* **5× o más** en el 154 M tras 1900
+  tokens; **2–4×** en el entrenado.
+- *Huecos entre kernels:* en el decode del entrenado, el tiempo de lanzar (~80 kernels por token)
+  pesa tanto como los kernels: kernels / bench de **40–70 %**.
 """)
 
 code("""
-import re
+# nsys: viene con algunos CUDA Toolkit; si no está, se instala nsight-systems-cli del repositorio
+# de NVIDIA (método de su documentación).
+import glob, shutil
+NSYS = shutil.which("nsys") or next(iter(sorted(glob.glob("/usr/local/cuda*/bin/nsys") +
+                                                glob.glob("/opt/nvidia/nsight-systems*/bin/nsys"))), None)
+if NSYS is None:
+    r = subprocess.run(\"\"\"set -e
+apt-get install -y -qq gnupg > /dev/null
+REL=$(. /etc/lsb-release; echo "$DISTRIB_RELEASE" | tr -d .)
+echo "deb [trusted=yes] https://developer.download.nvidia.com/devtools/repos/ubuntu$REL/$(dpkg --print-architecture) /" > /etc/apt/sources.list.d/nvidia-devtools.list
+apt-get update -qq > /dev/null
+apt-get install -y -qq nsight-systems-cli > /dev/null\"\"\", shell=True, capture_output=True, text=True, executable="/bin/bash")
+    if r.returncode != 0:
+        raise RuntimeError("no se pudo instalar nsys:\\n" + r.stdout[-3000:] + r.stderr[-3000:])
+    NSYS = shutil.which("nsys")
+NSYS_DIR = f"{DRIVE_ROOT}/results/raw/{STAMP}/nsys"
+os.makedirs(NSYS_DIR, exist_ok=True)
+v = subprocess.run([NSYS, "--version"], capture_output=True, text=True).stdout.strip()
+open(f"{NSYS_DIR}/nsys_version.txt", "w").write(v + "\\n")
+print(NSYS, "·", v)
+""")
+
+code("""
+import io
 CASES = [("trained", "trained", ["--prefill", "256", "--decode-from", "128", "--decode", "32"], ["prefill", "decode"]),
+         ("trained-largo", "trained", ["--prefill", "16", "--decode-from", "224", "--decode", "32"], ["decode"]),
          ("154M", "scale_1024x12_c2048", ["--prefill", "64", "--decode-from", "128", "--decode", "8"], ["prefill", "decode"]),
-         ("154M largo", "scale_1024x12_c2048", ["--prefill", "1024"], ["prefill"])]
-STEPS = {"trained": 32, "154M": 8}   # pasos de decode de cada caso
-CLOCK = "gpc__cycles_elapsed.avg.per_second"   # reloj durante cada kernel (P-013)
+         ("154M-largo", "scale_1024x12_c2048", ["--prefill", "1024", "--decode-from", "1900", "--decode", "8"],
+          ["prefill", "decode"])]
+STEPS = {"trained": 32, "trained-largo": 32, "154M": 8, "154M-largo": 8}
 
-def to_mhz(value, unit):
-    unit = str(unit).lower()
-    scale = {"ghz": 1e3, "cycle/nsecond": 1e3, "mhz": 1.0, "cycle/usecond": 1.0, "khz": 1e-3,
-             "hz": 1e-6, "cycle/second": 1e-6}
-    return value * scale.get(unit, float("nan"))
+def nsys_report(rep, names):
+    # El nombre del informe cambió entre versiones de nsys (cuda_gpu_kern_sum / gpukernsum).
+    for name in names:
+        r = subprocess.run([NSYS, "stats", "--report", name, "--format", "csv", "--output", "-", rep],
+                           capture_output=True, text=True)
+        lines = r.stdout.splitlines()
+        start = next((i for i, l in enumerate(lines) if l.startswith('"Time') or l.startswith("Time")), None)
+        if r.returncode == 0 and start is not None:
+            return pd.read_csv(io.StringIO("\\n".join(lines[start:])))
+    raise RuntimeError(f"nsys stats {names} falló:\\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
 
-rows, clocks = [], []
+rows = []
 for label, export, opts, phases in CASES:
     for phase in phases:
         for kernels in ["naive", "optimized"]:
-            args = ["--out", "/tmp/ncu_prof", "--profile", phase, "--kernels", kernels,
+            rep = f"{NSYS_DIR}/{label}_{phase}_{kernels}"
+            args = [BENCH_APP, "--out", "/tmp/nsys_prof", "--profile", phase, "--kernels", kernels,
                     "--weights", f"{EXPORT_DIR}/{export}/weights.bin", "--name", label, *opts]
-            t0 = time.perf_counter()
-            raw = run_ncu(["gpu__time_duration.sum", CLOCK], args,
-                          extra=["--profile-from-start", "off", "--cache-control", "none"])
-            raw.to_csv(f"{NCU_DIR}/kernels_{label.replace(' ', '_')}_{phase}_{kernels}.csv", index=False)
-            value = pd.to_numeric(raw["Metric Value"].astype(str).str.replace(",", ""), errors="coerce")
-            clk = raw[raw["Metric Name"] == CLOCK]
-            if len(clk):
-                mhz = [to_mhz(v, u) for v, u in zip(value[clk.index], clk["Metric Unit"])]
-                clocks.append({"caso": label, "fase": phase, "kernels": kernels,
-                               "reloj mediano MHz": pd.Series(mhz).median(), "reloj mínimo MHz": min(mhz)})
-            raw = raw[raw["Metric Name"] == "gpu__time_duration.sum"]
-            value = value[raw.index]
-            name = raw["Kernel Name"].str.replace(r"\\(.*", "", regex=True).str.split("::").str[-1]
-            dur = value / 1e6
-            for k, ms in dur.groupby(name).sum().items():
-                rows.append({"caso": label, "fase": phase, "kernels": kernels, "kernel": k, "ms": ms,
-                             "lanzamientos": int((name == k).sum())})
-            print(f"{label} {phase} {kernels}: {len(raw)} kernels · {time.perf_counter() - t0:.0f} s")
-per_kernel = pd.DataFrame(rows)
+            r = subprocess.run([NSYS, "profile", "--trace=cuda,nvtx", "--capture-range=cudaProfilerApi",
+                                "--capture-range-end=stop", "--force-overwrite=true", "-o", rep, *args],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(r.stdout[-3000:] + r.stderr[-3000:])
+            k = nsys_report(f"{rep}.nsys-rep", ["cuda_gpu_kern_sum", "gpukernsum"])
+            k.to_csv(f"{rep}_kernels.csv", index=False)
+            total_col = next(c for c in k.columns if c.startswith("Total Time"))
+            for _, row in k.iterrows():
+                name = str(row["Name"]).replace("(anonymous namespace)::", "")   # nombre completo de nsys
+                name = re.sub(r"\\(.*", "", name).split("::")[-1].split("<")[0].replace("void ", "").strip()
+                rows.append({"caso": label, "fase": phase, "kernels": kernels, "kernel": name,
+                             "ms": row[total_col] / 1e6, "lanzamientos": int(row["Instances"])})
+            print(f"{label} {phase} {kernels}: listo")
+per_kernel = pd.DataFrame(rows).groupby(["caso", "fase", "kernels", "kernel"], sort=False, as_index=False).sum()
+per_kernel.to_csv(f"{NSYS_DIR}/per_kernel.csv", index=False)
+
 summary = []
-if clocks:   # P-013: reloj de la GPU mientras ncu mide (la T4 llega a 1590 MHz)
-    clock_table = pd.DataFrame(clocks)
-    clock_table.to_csv(f"{NCU_DIR}/ncu_clocks.csv", index=False)
-    print("\\nReloj durante los kernels medidos por ncu (P-013):")
-    print(clock_table.to_string(index=False, float_format=lambda v: f"{v:.0f}"))
-per_kernel.to_csv(f"{NCU_DIR}/per_kernel.csv", index=False)
 for (label, phase), g in per_kernel.groupby(["caso", "fase"], sort=False):
     pv = g.pivot_table(index="kernel", columns="kernels", values="ms", aggfunc="sum").fillna(0)
+    if phase == "decode":   # por token
+        pv = pv / STEPS[label]
     for k in ["naive", "optimized"]:
         pv[f"% {k}"] = 100 * pv[k] / pv[k].sum()
     pv = pv.sort_values("naive", ascending=False)
-    print(f"\\n== {label}, {phase} (ms de kernel, suma de la corrida; el decode suma todos sus pasos)")
-    print(pv.to_string(float_format=lambda v: f"{v:.3g}"))
-    print("total:", {k: round(pv[k].sum(), 3) for k in ["naive", "optimized"]})
-    summary.append(f"== {label}, {phase}\\n" + pv.to_string(float_format=lambda v: f"{v:.3g}"))
-with open(f"{NCU_DIR}/per_kernel_summary.txt", "w") as f:   # con `with`: sin imprimir el número de caracteres
+    unit = "ms por token" if phase == "decode" else "ms"
+    text = f"== {label}, {phase} ({unit} de kernel)\\n" + pv.to_string(float_format=lambda v: f"{v:.3g}")
+    text += "\\ntotal: " + str({k: round(pv[k].sum(), 4) for k in ["naive", "optimized"]})
+    print(text + "\\n"); summary.append(text)
+with open(f"{NSYS_DIR}/per_kernel_summary.txt", "w") as f:
     f.write("\\n\\n".join(summary))
 """)
 
 md("""
-**¿Cuadran ncu y el bench?** El tiempo de los kernels de una fase no puede superar al de la fase
-entera medida por el bench (sección 5), que además incluye las copias y el costo de lanzar. Si la
-suma lo supera, ncu está midiendo otra cosa que el bench (P-013) y las proporciones de arriba no
-son confiables. El caso de 1024 tokens no tiene medición del bench y no se compara.
+**La atención sola**, naive frente a split-K (+ combinación), por paso de decode y capa: aquí se
+ve la predicción de la 4.3c sin el resto del forward.
+""")
+
+code("""
+dec = per_kernel[per_kernel.fase == "decode"].copy()
+dec["atención"] = dec["kernel"].str.startswith("attention")
+att = dec[dec["atención"]].groupby(["caso", "kernels"])["ms"].sum().unstack()
+layers = {"trained": 6, "trained-largo": 6, "154M": 12, "154M-largo": 12}
+att = att.div([STEPS[c] * layers[c] for c in att.index], axis=0) * 1e3   # µs por capa y token
+att["split ×"] = att["naive"] / att["optimized"]
+att.to_csv(f"{NSYS_DIR}/attention_decode.csv")
+print("Atención del decode (µs por capa y token):")
+print(att.to_string(float_format=lambda v: f"{v:.3g}"))
+""")
+
+md("""
+**¿Cuadran nsys y el bench? (cierra P-013).** La suma de los kernels de una fase debe caber en el
+tiempo de la fase medido por el bench (sección 5). La diferencia es lo que no es kernel: lanzar,
+copiar los logits y el argmax en el host.
 """)
 
 code("""
@@ -566,8 +638,10 @@ bench = pd.read_csv(f"{BENCH_DIR}/engine_gpu.csv")
 bench["caso"] = bench["config"].str.replace(r";runs=\\d+", "", regex=True)
 BENCH_CASE = {("trained", "prefill"): "model=trained;tokens=256",
               ("trained", "decode"): "model=trained;from=128;steps=32",
+              ("trained-largo", "decode"): "model=trained-largo;from=224;steps=32",
               ("154M", "prefill"): "model=scale_1024x12_c2048;tokens=64",
-              ("154M", "decode"): "model=scale_1024x12_c2048;from=128;steps=8"}
+              ("154M", "decode"): "model=scale_1024x12_c2048;from=128;steps=8",
+              ("154M-largo", "decode"): "model=154M-largo;from=1900;steps=8"}
 IMPL = {"naive": "GPU-naive", "optimized": "GPU-opt"}
 checks = []
 for (label, phase, kernels), g in per_kernel.groupby(["caso", "fase", "kernels"], sort=False):
@@ -575,19 +649,17 @@ for (label, phase, kernels), g in per_kernel.groupby(["caso", "fase", "kernels"]
     row = bench[(bench.benchmark == phase) & (bench.caso == key) & (bench.impl == IMPL[kernels])]
     if key is None or row.empty:
         continue
-    kernels_ms = g["ms"].sum() / (STEPS[label] if phase == "decode" else 1)   # el bench da el decode por token
+    kernels_ms = g["ms"].sum() / (STEPS[label] if phase == "decode" else 1)
     bench_ms = row["median_ms"].iloc[0]
     checks.append({"caso": label, "fase": phase, "kernels": kernels, "kernels ms": kernels_ms,
                    "bench ms": bench_ms, "kernels / bench %": 100 * kernels_ms / bench_ms})
 chk = pd.DataFrame(checks)
-chk.to_csv(f"{NCU_DIR}/ncu_vs_bench.csv", index=False)
+chk.to_csv(f"{NSYS_DIR}/nsys_vs_bench.csv", index=False)
 print(chk.to_string(index=False, float_format=lambda v: f"{v:.3g}"))
 over = chk[chk["kernels / bench %"] > 100]
-if over.empty:
-    print("\\nOK: en todas las fases, la suma de los kernels cabe en el tiempo del bench.")
-else:
-    print(f"\\nAVISO: en {len(over)} fase(s) la suma de los kernels supera al bench: "
-          "ncu no mide lo mismo que el bench (P-013); no usar estas proporciones.")
+print("\\nOK: la suma de los kernels cabe en el bench en todas las fases (P-013 cerrado)." if over.empty
+      else f"\\nAVISO: en {len(over)} fase(s) los kernels superan al bench.")
+print("\\nLíneas de tiempo (.nsys-rep, se abren en Nsight Systems):", NSYS_DIR)
 """)
 nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "T4"},
                                    "kernelspec": {"display_name": "Python 3", "name": "python3"},

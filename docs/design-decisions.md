@@ -453,7 +453,7 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
 
 ## ADR-027: Cómo se perfila un kernel: ncu con región marcada
 
-- **Fecha:** 14 dic 2026 · **Estado:** Aceptado
+- **Fecha:** 14 dic 2026 · **Estado:** Aceptado; el tiempo por kernel pasa a nsys en ADR-030 (ncu queda para los contadores)
 - **Contexto:** los eventos CUDA (ADR-009) dan el tiempo de una fase entera, no por qué tarda ni qué kernel pesa. EXP-016 dejó dos hipótesis (latencia sin ocultar en el decode, lectura no coalescente en el prefill) que solo los contadores de hardware confirman, y no se sabe cuánto pesan la atención, LayerNorm y el costo de lanzar.
 - **Decisión:**
   - **Contadores de la lineal:** ncu sobre `bench_engine_gpu --warmup 0 --runs 1` filtrando los kernels `linear`: una ejecución por forma, filas y versión, con métricas elegidas (duración, ciclos activos de los SM, ocupación lograda, sectores por pedido, bytes útiles por sector, bytes y % del pico de la DRAM, aciertos de L2, esperas por memoria por instrucción).
@@ -488,3 +488,30 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Prueba nueva con formas que no son múltiplos de ningún mosaico, otra justo en el umbral y una del motor con un prompt de `kTiledMinRows` + 4 tokens, que pasa por los mosaicos en el prefill y vuelve al warp en el decode.
   - Mutantes de los mosaicos: W con la fila de x, x sin la guarda de k, k que avanza dos trozos, filas de x equivocadas en los registros, trozo de W desde la fila del mosaico, sesgo de la primera salida. Falta una barrera no se incluye como mutante: en la emulación el error depende del orden de los hilos y no siempre aparece; lo cubren racecheck y synccheck en la T4. La regla es una función pública (`linear_uses_tiles`) con su propia prueba en los dos umbrales, así que sus mutantes sí se detectan (umbrales intercambiados, W que cabe si ocupa toda la L2, una fila de más). Con ellos, `ops_gpu` suma 28 mutantes y las pruebas detectan los 28; el de las filas de x equivocadas solo lo detecta la prueba de bordes nueva, porque con 5 filas o menos la fila equivocada también es un relleno de ceros.
   - La prueba del motor con prompt largo usa 132 tokens: las W del modelo diminuto caben en L2.
+
+## ADR-029: Atención del decode con las claves repartidas (split-K)
+
+- **Fecha:** 16 dic 2026 · **Estado:** Aceptado
+- **Contexto:** tras la 4.3b, la atención es el 55–56 % de los kernels del decode del modelo entrenado (EXP-017, EXP-019). El kernel naive lanza un bloque por (consulta, cabeza): en el decode, 4 bloques (entrenado) o 16 (154 M) para 40 SM, el mismo problema de paralelismo que tenía la lineal. Además guarda todas las puntuaciones en memoria compartida, de ahí el límite de 8192 claves.
+- **Decisión:**
+  - `attention_split`: las claves visibles se reparten en trozos de `kAttentionSplitKeys` = 32; un warp (bloque de 32 hilos) por (trozo, consulta, cabeza). Por cada clave, los 32 carriles se reparten las columnas de q·k (fila de K leída de forma coalescente) y suman con `__shfl_xor_sync`. **Softmax en línea:** el warp lleva m (máximo), l (Σ exp(s − m)) y o (Σ exp(s − m)·v); con un máximo nuevo reescala lo acumulado por exp(m_viejo − m_nuevo). No guarda puntuaciones: no hay límite de claves.
+  - `attention_combine`: une los trozos con w_s = exp(m_s − M): salida = Σ w_s·o_s / Σ w_s·l_s.
+  - `gpu::attention` usa split-K con hasta `kAttentionSplitMaxQueries` = 8 consultas (el decode y prompts muy cortos) y el kernel naive en el prefill. El motor naive usa siempre `attention_naive` (línea base).
+  - El búfer de trabajo de los parciales (o, m, l por trozo) lo reserva `GpuEngine` una vez, para el peor caso: un `cudaMalloc` dentro del forward sincronizaría la GPU en cada token.
+- **Alternativas:**
+  - Además, prefill fusionado con mosaicos de consultas (tipo FlashAttention): reduce la relectura de K y V en el prefill largo (la atención es el 67 % del prefill de 1024 tokens del 154 M). **Se recorta** por calendario: el decode es lo que usa el servidor en cada token, y el prefill naive ya está validado. Queda como trabajo futuro; mientras, el prefill conserva el límite de 8192 claves (ningún modelo pasa de 2048).
+  - Un bloque de 4 warps por trozo con reducción en memoria compartida: más trabajo por bloque, pero barreras y una reducción más; con 1 warp por bloque no hay `__syncthreads`.
+  - Puntuaciones del trozo en memoria compartida y un solo exp por trozo: menos exp, más código; en el decode el costo está en leer K y V.
+- **Consecuencias:**
+  - Las pruebas de la atención corren las tres entradas (naive, split, `attention`) contra la CPU con la cota de ADR-024, con casos de 1 clave, `head_dim` que no es múltiplo de 32, `head_dim` = 128 y 8492 claves (más que el límite de la naive).
+  - El orden de las sumas cambia (por trozos y con reescalados); en la emulación el peor caso usa el 1 % de la cota.
+
+## ADR-030: Línea de tiempo con nsys y marcas NVTX
+
+- **Fecha:** 16 dic 2026 · **Estado:** Aceptado
+- **Contexto:** los tiempos por kernel de ncu suman más que el bench (P-013): ncu detiene la GPU entre kernels y el reloj baja (~800 MHz en el decode, frente a 1590).
+- **Decisión:**
+  - Tiempo por kernel con **nsys** (`--capture-range=cudaProfilerApi` sobre `bench_engine_gpu --profile`): registra inicio y fin de cada kernel sin detener la GPU. ncu queda para los contadores de hardware (ADR-027).
+  - Marcas **NVTX** en `GpuEngine` (`prefill`, `decode`, `capa`, `logits`) con `TINYLLM_NVTX_RANGE` (`common/nvtx.h`): un objeto local que hace push al crearse y pop al destruirse. NVTX3 es solo cabeceras y viene con el CUDA Toolkit; en la emulación la macro no hace nada.
+- **Alternativas:** eventos CUDA por kernel dentro del motor (agrega sincronizaciones y cambia lo que se mide); seguir con ncu y escalar por el reloj (supone que el tiempo es proporcional al reloj, falso en kernels limitados por memoria).
+- **Consecuencias:** el notebook 09 (sección 7) guarda los `.nsys-rep` en Drive para abrirlos en Nsight Systems, y compara la suma de los kernels con el bench.

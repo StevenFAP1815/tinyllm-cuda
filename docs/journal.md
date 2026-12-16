@@ -126,7 +126,7 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 - **Aprendizaje:** las pruebas que tocan el sistema de archivos comparten estado aunque el código no lo parezca; cada una necesita su propio espacio. Correr la suite en paralelo de vez en cuando destapa esos acoplamientos (y además tarda menos).
 
 ## P-013: la suma de los tiempos por kernel de ncu supera el tiempo del bench
-- **Fecha · subetapa:** 14 dic 2026 · 4.3a (abierto; sigue en la 4.3b)
+- **Fecha · subetapa:** 14 dic 2026 · 4.3a (abierto; sigue en la 4.3b y la 4.4; verificación final en la 7.3)
 - **Síntoma:** en el notebook 09 (sección 6.2), la suma de las duraciones de los kernels de un paso de decode del modelo entrenado con kernels optimizados es ~1,2 ms, y el bench mide 0,68 ms para el paso entero, kernels y copias incluidos. Una parte no puede durar más que el todo. La comprobación automática del notebook (la suma de cada fase frente al bench) da del 100 % al 242 % según la fase.
 - **Primera hipótesis, refutada: la caché.** Por defecto ncu vacía las cachés antes de medir cada kernel (`--cache-control all`), y en el motor cada kernel lee lo que el anterior dejó en L2. En la 4.3b se repitió con `--cache-control none` y no cambió nada de forma consistente:
 
@@ -148,4 +148,16 @@ Las entradas van en orden cronológico; un problema sin resolver también se reg
 
   7 de 8 fases quedan por debajo del 100 %. La que no, el prefill naive del 154 M, corre a 1557 MHz de mediana: sus kernels son largos y mantienen el reloj alto, pero están limitados por la memoria, que tiene su propio reloj y no se midió. Escalar por el reloj de los SM también exagera la corrección en los kernels que esperan memoria (el 60 % del decode del 154 M, donde la lineal lee W a ~240 GB/s).
 - **Solución (4.4):** los tiempos por kernel no se toman de ncu, que se detiene entre kernels, sino de una línea de tiempo de nsys, que no se detiene; ncu queda para los contadores de un kernel aislado. Se verifica en la 4.4 con la misma comprobación (la suma de kernels por debajo del bench). Mientras tanto, de la sección 6.2 valen las proporciones entre kernels de una misma corrida, y los tiempos del informe salen del bench (ADR-027).
-- **Aprendizaje:** una hipótesis que explica un síntoma no está confirmada hasta que un cambio que la ataca hace desaparecer el síntoma. Aquí el cambio (no vaciar la caché) no lo hizo, y la comprobación automática que se agregó por este mismo problema fue la que lo mostró.
+- **Tercera medición, con nsys (4.4, EXP-020):** nsys registra los kernels sin detenerse entre ellos, así que la hipótesis de las pausas no aplica. Aun así:
+
+  | Fase | Región perfilada | naive | optimizado |
+  | --- | --- | --- | --- |
+  | `trained`, prefill de 256 | 44 ms / 4 ms | 100 % | **206 %** |
+  | `trained`, decode (32 pasos) | 84 ms / 14 ms | 102 % | **154 %** |
+  | `trained`, decode tras 224 | 91 ms / 14 ms | 97 % | **165 %** |
+  | 154 M, prefill de 64 | 338 ms / 17 ms | 106 % | **161 %** |
+  | 154 M, decode (8 pasos) | 141 ms / 26 ms | 98 % | 105 % |
+  | 154 M, decode tras 1900 | 211 ms / 34 ms | 96 % | 86 % |
+
+  El exceso no depende de la versión de los kernels sino de **cuánto dura la región perfilada**: las de menos de 20 ms dan 154–206 %, las de 26–34 ms, 86–105 %, y las de más de 80 ms, ~100 %. El modo `--profile` hacía **una sola** corrida de calentamiento antes de la perfilada; con 4 ms de calentamiento la T4 todavía no subió el reloj (el bench, en cambio, calienta 3 corridas y mide 10). Es la misma causa que la segunda hipótesis, sin ncu de por medio: el reloj bajo.
+- **Solución (4.4):** el modo `--profile` calienta repitiendo la fase durante al menos 0,5 s antes de perfilar. Se verifica en la 7.3, al repetir la sección 7 del notebook 09 (la comprobación debe quedar por debajo del 100 % en todas las fases). Hasta entonces, de nsys valen las proporciones entre kernels de una misma corrida; los tiempos absolutos del informe salen del bench (ADR-027).- **Aprendizaje:** una hipótesis que explica un síntoma no está confirmada hasta que un cambio que la ataca hace desaparecer el síntoma. Aquí el cambio (no vaciar la caché) no lo hizo, y la comprobación automática que se agregó por este mismo problema fue la que lo mostró.

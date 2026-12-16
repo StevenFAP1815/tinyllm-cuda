@@ -77,12 +77,28 @@ void update_conv_history(float* history, const float* x, int rows, int d, int wi
 void store_kv(const float* qkv, int rows, int d, float* k_cache, float* v_cache, int first_pos,
               cudaStream_t stream = nullptr);
 
-// Atención multicabeza causal, con ventana opcional. Las puntuaciones de cada consulta viven en
-// memoria compartida: las claves visibles por consulta (n_keys, o window si es menor) caben si son
-// a lo sumo kMaxAttentionKeys; si no, std::invalid_argument (la 4.3 quita ese límite).
+// Atención multicabeza causal, con ventana opcional. Dos versiones (ADR-029):
+//   - naive (4.1): un bloque por (consulta, cabeza); las puntuaciones viven en memoria compartida,
+//     así que las claves visibles por consulta (n_keys, o window si es menor) deben ser a lo sumo
+//     kMaxAttentionKeys (si no, std::invalid_argument).
+//   - split (4.3c): las claves se reparten en trozos de kAttentionSplitKeys, un warp por trozo con
+//     softmax en línea, y un segundo kernel une los trozos. Sin límite de claves; necesita un búfer
+//     de trabajo de la GPU de attention_split_workspace_floats(...) floats (head_dim <= 128).
+// attention() usa split con pocas consultas (el decode) y naive en el prefill.
 constexpr int kMaxAttentionKeys = 8192;  // 32 KB de floats, por debajo de los 48 KB por bloque
+constexpr int kAttentionSplitKeys = 32;
+constexpr int kAttentionSplitMaxQueries = 8;
+inline bool attention_uses_split(const AttentionShape& s) { return s.n_queries <= kAttentionSplitMaxQueries; }
+std::size_t attention_split_workspace_floats(int n_queries, int n_heads, int head_dim, int max_visible_keys);
+
 void attention(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
-               int out_stride, const AttentionShape& shape, cudaStream_t stream = nullptr);
+               int out_stride, const AttentionShape& shape, float* workspace, std::size_t workspace_floats,
+               cudaStream_t stream = nullptr);
+void attention_naive(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+                     int out_stride, const AttentionShape& shape, cudaStream_t stream = nullptr);
+void attention_split(const float* q, int q_stride, const float* k, const float* v, int kv_stride, float* out,
+                     int out_stride, const AttentionShape& shape, float* workspace, std::size_t workspace_floats,
+                     cudaStream_t stream = nullptr);
 
 // ¿Hay una GPU (o la emulación) para ejecutar estas funciones?
 bool available();

@@ -260,7 +260,8 @@ void bench_metrics(const Args& a, bench::CsvWriter& csv) {
                 const long expected = kUpdates * T;
                 if ((kind == 0 ? atomic_counter.load() : plain_counter) != expected)
                     throw std::logic_error("contador incorrecto: se perdieron actualizaciones");
-                if (run >= a.warmup) samples.push_back(total_ns / static_cast<double>(expected));
+                // En ms por actualización, como el resto del CSV (la columna es median_ms).
+                if (run >= a.warmup) samples.push_back(total_ns / static_cast<double>(expected) / 1e6);
             }
             bench::Record r;
             r.benchmark = "metrics_update";
@@ -269,7 +270,7 @@ void bench_metrics(const Args& a, bench::CsvWriter& csv) {
             r.size = T;
             r.stats = bench::summarize(samples);
             csv.write(r);
-            ns[kind] = r.stats.median;
+            ns[kind] = r.stats.median * 1e6;  // ms -> ns
         }
         std::printf("%6d %16.2f %16.2f\n", T, ns[0], ns[1]);
     }

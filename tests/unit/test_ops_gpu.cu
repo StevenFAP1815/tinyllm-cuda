@@ -28,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tinyllm/common/compare.h"
@@ -209,8 +210,21 @@ void check_attention(int n_queries, int n_keys, int heads, int hd, int window, b
         dkp = dk.get();
         dvp = dv.get();
     }
-    DeviceBuffer<float> dout(expected.size());
-    gpu::attention(dq, 3 * d, dkp, dvp, kv_stride, dout.get(), d, shape);
+    // Las tres entradas de la atención (ADR-029): naive (si las claves caben), split y attention().
+    const int max_visible = window > 0 ? std::min(window, n_keys) : n_keys;
+    const std::size_t ws_floats = gpu::attention_split_workspace_floats(n_queries, heads, hd, max_visible);
+    DeviceBuffer<float> workspace(ws_floats);
+    std::vector<std::pair<std::string, std::vector<float>>> results;
+    for (const char* version : {"naive", "split", "attention"}) {
+        const std::string name(version);
+        if (name == "naive" && max_visible > gpu::kMaxAttentionKeys) continue;
+        DeviceBuffer<float> dout(expected.size());
+        if (name == "naive") gpu::attention_naive(dq, 3 * d, dkp, dvp, kv_stride, dout.get(), d, shape);
+        else if (name == "split")
+            gpu::attention_split(dq, 3 * d, dkp, dvp, kv_stride, dout.get(), d, shape, workspace.get(), ws_floats);
+        else gpu::attention(dq, 3 * d, dkp, dvp, kv_stride, dout.get(), d, shape, workspace.get(), ws_floats);
+        results.emplace_back(name, to_host(dout));
+    }
 
     // Cotas desde las entradas, en double.
     const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
@@ -246,9 +260,11 @@ void check_attention(int n_queries, int n_keys, int heads, int hd, int window, b
             }
         }
     }
-    expect_within("attention q=" + std::to_string(n_queries) + " k=" + std::to_string(n_keys) + " h=" +
-                      std::to_string(heads) + " w=" + std::to_string(window) + (cache_layout ? " (caché)" : ""),
-                  to_host(dout), expected, bounds);
+    for (const auto& [name, actual] : results)
+        expect_within("attention " + name + " q=" + std::to_string(n_queries) + " k=" + std::to_string(n_keys) +
+                          " h=" + std::to_string(heads) + " w=" + std::to_string(window) +
+                          (cache_layout ? " (caché)" : ""),
+                      actual, expected, bounds);
 }
 
 // ---- embed, add, gelu ------------------------------------------------------------------------------
@@ -475,6 +491,14 @@ TEST_F(OpsGpu, AttentionDecodeAndChunkReadFromCache) {
     check_attention(1, 300, 2, 64, 0, true, 63);   // decode: más claves que hilos del bloque
     check_attention(1, 300, 2, 64, 128, true, 64); // decode con ventana
     check_attention(4, 20, 2, 16, 0, true, 65);    // trozo de prompt sobre una caché ya llena
+    check_attention(1, 1, 2, 16, 0, true, 66);     // una sola clave: un trozo
+    check_attention(3, 97, 1, 40, 33, true, 67);   // head_dim que no es múltiplo de 32, trozo final parcial
+    check_attention(9, 70, 2, 128, 0, true, 68);   // head_dim máximo de split; 9 consultas: attention() usa naive
+}
+
+// split-K no guarda las puntuaciones: no tiene el límite de kMaxAttentionKeys (ADR-029).
+TEST_F(OpsGpu, AttentionSplitHasNoKeyLimit) {
+    check_attention(1, gpu::kMaxAttentionKeys + 300, 1, 8, 0, true, 69);
 }
 
 TEST_F(OpsGpu, RejectsInvalidArguments) {
@@ -488,9 +512,14 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
     EXPECT_THROW(gpu::update_conv_history(d.get(), d.get(), 0, 2, 4), std::invalid_argument);
     EXPECT_THROW(gpu::store_kv(d.get(), 1, 2, d.get(), d.get(), -1), std::invalid_argument);
     // Más consultas que claves, paso menor que el ancho, y más claves de las que caben.
-    EXPECT_THROW(gpu::attention(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {3, 2, 0, 2, 4, 0}), std::invalid_argument);
-    EXPECT_THROW(gpu::attention(d.get(), 4, d.get(), d.get(), 8, d.get(), 8, {1, 1, 0, 2, 4, 0}), std::invalid_argument);
-    EXPECT_THROW(gpu::attention(d.get(), 8, d.get(), d.get(), 8, d.get(), 8,
+    EXPECT_THROW(gpu::attention_naive(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {3, 2, 0, 2, 4, 0}), std::invalid_argument);
+    EXPECT_THROW(gpu::attention_naive(d.get(), 4, d.get(), d.get(), 8, d.get(), 8, {1, 1, 0, 2, 4, 0}), std::invalid_argument);
+    // split sin búfer de trabajo, o con uno corto.
+    EXPECT_THROW(gpu::attention_split(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {1, 2, 1, 2, 4, 0}, nullptr, 0),
+                 std::invalid_argument);
+    EXPECT_THROW(gpu::attention_split(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {1, 2, 1, 2, 4, 0}, d.get(), 3),
+                 std::invalid_argument);
+    EXPECT_THROW(gpu::attention_naive(d.get(), 8, d.get(), d.get(), 8, d.get(), 8,
                                 {1, gpu::kMaxAttentionKeys + 1, gpu::kMaxAttentionKeys, 2, 4, 0}),
                  std::invalid_argument);
 }

@@ -1,0 +1,124 @@
+\chapter{Diseño}
+\label{cap:diseno}
+
+\section{Arquitectura y flujo de una petición}
+
+Una petición recorre cuatro componentes, cada uno en su biblioteca estática: el tokenizer
+(\tl{tinyllm\_tokenizer}), el motor (\tl{tinyllm\_engine}), el muestreo (\tl{tinyllm\_sampling})
+y el servidor (\tl{tinyllm\_serving}). La figura~\ref{fig:flujo} muestra el camino entre
+\tl{submit} y \tl{future.get()}.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small,
+  caja/.style={draw=tinta, rounded corners=2pt, fill=white, align=center, text width=3.3cm, minimum height=11mm, inner sep=3pt},
+  gpu/.style={caja, fill=cA!12, draw=cA},
+  hilo/.style={caja, fill=cB!15, draw=cB!80!black},
+  flecha/.style={-{Stealth[length=2.4mm]}, line width=0.8pt, tinta},
+  etq/.style={font=\scriptsize, fill=white, inner sep=1pt}]
+\node[hilo] (cli) at (0,0) {Hilos cliente\\\tl{submit(prompt)}};
+\node[caja] (cola) at (5,0) {Cola de peticiones\\mutex + var.\ de condición};
+\node[hilo] (plan) at (10,0) {Planificador\\(único dueño del motor)};
+\node[caja] (tok) at (10,-2.1) {Tokenizer\\\tl{encode} (CPU)};
+\node[gpu] (pre) at (5,-2.1) {Prefill de la\\petición admitida};
+\node[gpu] (dec) at (0,-2.1) {Decode en lote\\(B filas, un forward)};
+\node[gpu] (sam) at (0,-4.2) {Muestreo en GPU\\(baja un entero por fila)};
+\node[caja] (fin) at (5,-4.2) {¿Terminó? Métricas,\\luego \tl{set\_value}};
+\node[hilo] (get) at (10,-4.2) {Cliente\\\tl{future.get()}};
+\draw[flecha] (cli) -- node[etq, above=1pt]{push} (cola);
+\draw[flecha] (cola) -- node[etq, above=1pt]{admite} (plan);
+\draw[flecha] (plan) -- (tok);
+\draw[flecha] (tok) -- (pre);
+\draw[flecha] (pre) -- node[etq, above=1pt]{entra} (dec);
+\draw[flecha] (dec) -- (sam);
+\draw[flecha] (sam) -- (fin);
+\draw[flecha] (fin) -- node[etq, above=1pt]{sí} (get);
+\draw[flecha, dashed] (fin.south) -- ++(0,-0.45) -| node[etq, pos=0.25, below=1pt]{no: otro paso} ([xshift=-0.3cm]sam.south west) |- (dec.west);
+\end{tikzpicture}
+\caption{Una petición en el servidor. En azul, lo que corre en la GPU; en naranja, los hilos; en blanco, el resto del trabajo del planificador en la CPU. Los clientes nunca llaman a CUDA: solo el planificador lanza kernels. Entre un paso de decode y el siguiente se admiten peticiones nuevas y salen las
+terminadas (batching continuo).}
+\label{fig:flujo}
+\end{figure}
+
+El \textbf{modelo} es el transformer solo-decoder de la referencia de PyTorch. Cada capa hace
+\[
+h = X + \mathrm{CausalConv1d}(\mathrm{LN}(X)),\quad
+h = h + \mathrm{Attn}(\mathrm{LN}(h)),\quad
+X = h + \mathrm{MLP}(\mathrm{LN}(h)),
+\]
+con una convolución causal por canal (\emph{depthwise}) de ancho 4, atención causal con 64
+dimensiones por cabeza y ventana deslizante opcional, y un MLP de 4$d$ con GELU exacta. Hay
+embedding de posición aprendido, la proyección de salida está atada al embedding de tokens y todas
+las lineales llevan sesgo. El modelo entrenado tiene $V = 1024$, $d = 256$, 6 capas, 4 cabezas y
+contexto 256: 5\,077\,504 parámetros. Las configuraciones de escala (pesos aleatorios con semilla
+fija) son $512\times6$ con contexto 512 (con y sin ventana de 128), $768\times12$ con contexto 1024
+y $1024\times12$ con contexto 2048 (154\,388\,480 parámetros).
+
+\section{Módulos y modos de compilación}
+
+\begin{itemize}
+\item \tl{include/tinyllm/\{common,bench,tokenizer,engine,sampling,serving\}}: interfaces;
+  \tl{src/}: las bibliotecas; \tl{apps/}: los programas (\tl{tinyllm\_bpe\_train},
+  \tl{tinyllm\_encode}, \tl{tinyllm\_generate}, \tl{tinyllm\_server}); \tl{bench/}: el arnés de
+  medición y los benchmarks; \tl{tests/}: GoogleTest y pruebas de Python registradas en CTest.
+\item \textbf{Tres modos de compilación} (ADR-003, ADR-019). \tl{-DUSE\_CUDA=OFF} (por defecto)
+  compila el motor de CPU y todas las pruebas con un compilador de C++. En ese modo, los
+  archivos \tl{.cu} se compilan igual a través de la cabecera de compatibilidad provista
+  (\tl{cuda\_compat.h}), que emula la GPU en la CPU con un hilo de sistema por hilo CUDA: sirve para
+  comprobar la corrección de cada kernel en una máquina sin GPU, nunca para medir tiempos.
+  \tl{-DUSE\_CUDA=ON} compila con nvcc para \tl{sm\_75} (la T4).
+\item Una capa fina propia sobre la cabecera provista agrega lo que faltaba para el proyecto
+  (lanzamiento con validación del tamaño de bloque, memoria compartida dinámica, eventos, streams).
+  La regla que impone la emulación, y que todos los kernels respetan, es que ningún hilo sale antes
+  de una barrera \tl{\_\_syncthreads}: en la emulación, un hilo que sale bloquea al bloque entero.
+\end{itemize}
+
+\section{Disposición de los datos}
+
+\paragraph{Pesos.} Un único búfer de \tl{float32} alineado a 64 bytes, con los tensores en el
+orden del archivo \tl{weights.bin} (cabecera \tl{TLLM}, versión y 7 enteros de configuración;
+después los tensores fila mayor). \tl{WeightsLayout} calcula el desplazamiento de cada tensor, y
+\tl{layer\_weights} devuelve los punteros de una capa sobre cualquier copia del búfer: la misma
+función sirve para la copia de la CPU y para la de la GPU (ADR-020). Subir el modelo a la GPU es
+una sola copia.
+
+\paragraph{Caché KV.} Una caché por secuencia, fuera del motor (ADR-022): por capa, K y V de
+$[\text{contexto}, d]$ (fila = posición, cabezas una tras otra) y la historia de la convolución,
+$[\text{ancho}-1, d]$. En el decode, la fila de K de una posición se lee de forma coalescente: los
+32 hilos de un warp leen 32 floats seguidos. Ocupa $2\cdot\text{capas}\cdot\text{contexto}\cdot d
+\cdot 4$~B: 3,1~MB por lugar en el modelo entrenado y 201~MB en el de 154~M.
+
+\paragraph{Lote.} En el servidor, cada lugar del lote tiene su caché y su posición. El decode en
+lote procesa las B filas en un solo forward (ADR-032): las lineales y las LayerNorm ven una matriz
+de B filas y leen los pesos una vez por paso; las operaciones que dependen de la secuencia
+(embedding de posición, convolución, guardar K y V, atención) usan kernels \emph{por filas}, que
+reciben en la GPU una tabla de punteros a la caché de cada fila y su posición. Con lote 64 la caché
+del modelo entrenado ocupa 193~MB; la del 154~M, 6,1~GB con lote 32, y por eso su barrido termina
+en ese lote: con 64 lugares la caché ocuparía 12,3~GB de los 15~GB de la T4.
+
+\section{Modelo de hilos}
+
+\begin{itemize}
+\item \textbf{Un solo hilo planificador es dueño del motor y de la GPU} (ADR-032). Los clientes
+  llaman a \tl{submit} desde cualquier hilo: la petición entra en una cola protegida por un mutex,
+  se avisa a una variable de condición y el cliente recibe un \tl{std::future}. Nadie hace espera
+  activa: el planificador duerme en la variable de condición solo cuando no tiene trabajo.
+\item \textbf{Batching continuo:} en cada vuelta el planificador admite tantas peticiones como
+  lugares libres haya (tokeniza y hace el prefill, que ya sortea el primer token), da un paso de
+  decode a todo el lote y completa las terminadas, liberando su lugar.
+\item \textbf{Métricas con \tl{std::atomic}}: las escribe el planificador y las lee un hilo
+  monitor sin bloquearlo. Se actualizan \emph{antes} de cumplir la promesa: \tl{set\_value} publica
+  para el cliente solo lo escrito antes de llamarlo (P-014).
+\item \textbf{CPU-mt} usa un \tl{ThreadPool} con reparto estático (ADR-008): cada hilo recibe un
+  rango contiguo de salidas, así que el resultado es idéntico bit a bit al de un hilo.
+\item \textbf{Errores:} una petición inválida termina solo su \tl{future} con la excepción; un error
+  del motor termina las peticiones del lote, no el proceso; \tl{shutdown} deja terminar lo pendiente.
+\end{itemize}
+
+\section{Herramientas}
+
+CMake 3 con Ninja; g++ 11--16 y nvcc (CUDA 13.0); GoogleTest 1.15.2 descargado por \tl{git} con la
+versión fijada; Nsight Systems (\tl{nsys}) con rangos NVTX \tl{tokenize}, \tl{prefill}, \tl{decode},
+\tl{sample} y \tl{capa}; Nsight Compute (\tl{ncu}), que sí funcionó en Colab;
+\tl{compute-sanitizer} (memcheck, racecheck, synccheck, initcheck); ThreadSanitizer; un script
+propio de pruebas de mutación; y Google Drive como almacenamiento de los resultados, con un sello
+de fecha y hora por sesión (ADR-010).

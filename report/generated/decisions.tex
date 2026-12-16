@@ -1,0 +1,626 @@
+% Generado por report/tools/md2tex.py desde docs/design-decisions.md. No editar a mano.
+\subsection{ADR-001: Materiales de referencia provistos y su integración}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el proyecto parte de materiales de referencia provistos:
+\begin{itemize}
+\item \texttt{reference/\allowbreak{}}: el modelo en PyTorch (\texttt{model.\allowbreak{}py}, la especificación del forward que reproducen los motores en C++ y CUDA) y sus scripts de entrenamiento (\texttt{train.\allowbreak{}py}), exportación (\texttt{export.\allowbreak{}py}) y medición (\texttt{bench\_\allowbreak{}torch.\allowbreak{}py}).
+\item \texttt{server\_\allowbreak{}example/\allowbreak{}tiny\_\allowbreak{}server.\allowbreak{}cpp}: un servidor completo con un modelo de juguete, que muestra la organización de la cola, el planificador y las métricas.
+\item \texttt{ec2/\allowbreak{}common/\allowbreak{}cuda\_\allowbreak{}compat.\allowbreak{}h}: una cabecera de emulación de CUDA en CPU.
+\end{itemize}
+\item \textbf{Decisión:} copiar cada material \textbf{sin modificarlo}, en la subetapa donde se usa por primera vez:
+\begin{itemize}
+\item \texttt{reference/\allowbreak{}} y \texttt{server\_\allowbreak{}example/\allowbreak{}} en la 2.1a; \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} en \texttt{external/\allowbreak{}course/\allowbreak{}ec2/\allowbreak{}common/\allowbreak{}}, y su integración con el código CUDA del proyecto en la 2.1b.
+\item Cada carpeta lleva un \texttt{SOURCE.\allowbreak{}md} (origen y uso) y un \texttt{SHA256SUMS}; \texttt{.\allowbreak{}gitattributes} las guarda byte a byte, sin normalizar finales de línea.
+\item Lo propio (notebooks, pruebas, adaptaciones) vive fuera de esas carpetas; las rutas del proyecto se pasan por argumentos (\texttt{--data}, \texttt{--out}, \texttt{--ckpt}), sin tocar los scripts.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Reescribir los scripts: riesgo de divergir de la especificación sin ganar nada a cambio.
+\item Adaptarlos en el lugar (rutas, opciones): se pierde la comparación directa con el original y cualquier diferencia de resultados obligaría a revisar dos versiones.
+\item Una implementación externa como nanoGPT: otra arquitectura (sin la convolución causal ni la ventana).
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item La prueba \texttt{python.\allowbreak{}reference\_\allowbreak{}integrity} (CTest) recalcula los hashes en cada corrida de \texttt{run\_\allowbreak{}all\_\allowbreak{}tests.\allowbreak{}sh} y falla si un archivo cambió o si aparece uno no listado; a mano, \texttt{sha256sum -c SHA256SUMS} hace la misma comprobación.
+\item Los motores se validan contra \texttt{reference.\allowbreak{}json}, que genera \texttt{export.\allowbreak{}py} con el mismo \texttt{model.\allowbreak{}py}.
+\item \texttt{train.\allowbreak{}py} lee \texttt{train.\allowbreak{}bin} y \texttt{val.\allowbreak{}bin} de \texttt{--data}; los ids del tokenizer propio (ADR-014) ya tienen ese formato (\texttt{uint16} little-endian, sin cabecera) y se usan sin conversión.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-002: Una rama y un PR pequeño por subetapa}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el proyecto se valida subetapa por subetapa y debe quedar trazable.
+\item \textbf{Decisión:} rama \texttt{etapa-N/\allowbreak{}N.\allowbreak{}M-descripcion}, commits pequeños con Conventional Commits y \emph{squash merge} a \texttt{main}: un commit por subetapa en \texttt{main}, el detalle queda en el PR. Una sola rama abierta a la vez para evitar conflictos.
+\item \textbf{Alternativas:} commits directos a \texttt{main} (sin punto de revisión); un PR por etapa (PRs grandes, difíciles de revisar).
+\item \textbf{Consecuencias:} historia lineal y legible; cada validación queda registrada en un PR.
+\end{itemize}
+\subsection{ADR-003: Tres modos de compilación: CPU, emulado y CUDA}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} no hay GPU local: el desarrollo diario ocurre en una laptop y la GPU solo está en Colab. Para no depender de la GPU en cada cambio, \texttt{cmake .\allowbreak{}.\allowbreak{} \&\& make} debe compilar sin CUDA, \texttt{-DUSE\_\allowbreak{}CUDA=ON} debe agregar la GPU, y el código CUDA debe compilar y pasar sus pruebas sin GPU.
+\item \textbf{Decisión:} \texttt{USE\_\allowbreak{}CUDA=OFF} (por defecto) compila los \texttt{.\allowbreak{}cu} como C++ con g++ a través de \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} (los kernels corren emulados); \texttt{USE\_\allowbreak{}CUDA=ON} los compila con nvcc para \texttt{sm\_\allowbreak{}75} (T4). La función CMake \texttt{tinyllm\_\allowbreak{}target\_\allowbreak{}cuda\_\allowbreak{}sources} elige el modo. Las interfaces con dos implementaciones (por ejemplo \texttt{device\_\allowbreak{}info}) tienen un \texttt{.\allowbreak{}cpp} y un \texttt{.\allowbreak{}cu}, y CMake elige cuál.
+\item \textbf{Alternativas:} \texttt{\#ifdef} en cada archivo (código ilegible); compilar los kernels solo con nvcc (sin GPU no se podrían compilar ni probar).
+\item \textbf{Consecuencias:} todos los kernels se prueban en cualquier máquina; los tiempos emulados no sirven para medir.
+\end{itemize}
+\subsection{ADR-004: GoogleTest descargado por git con versión fijada}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} se necesita un framework de pruebas integrado con CTest, reproducible en Colab. La descarga del \texttt{.\allowbreak{}tar.\allowbreak{}gz} por \texttt{FetchContent} falló con HTTP 403 en el entorno de desarrollo.
+\item \textbf{Decisión:} GoogleTest v1.15.2 por \texttt{FetchContent} con \texttt{GIT\_\allowbreak{}REPOSITORY} y \texttt{GIT\_\allowbreak{}TAG} fijo.
+\item \textbf{Alternativas:} framework propio de aserciones (menos funciones, más mantenimiento); Catch2 (equivalente, menos usado con CUDA).
+\item \textbf{Consecuencias:} pruebas parametrizadas y \texttt{GTEST\_\allowbreak{}SKIP} disponibles; requiere red la primera vez.
+\end{itemize}
+\subsection{ADR-005: Emulación de CUDA con un hilo de sistema por hilo CUDA}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Reemplazado por ADR-019
+\item \textbf{Contexto:} \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} debe ejecutar kernels con \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads}, memoria compartida y shuffles de warp sin GPU.
+\item \textbf{Decisión:} cada lanzamiento crea \texttt{blockDim} hilos reales; los bloques se ejecutan en secuencia; \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads} es una barrera con "abandono" (un hilo que retorna deja de contar); \texttt{\_\allowbreak{}\_\allowbreak{}shared\_\allowbreak{}\_\allowbreak{}} se define como \texttt{static}; los shuffles usan un búfer por warp; las atómicas usan \texttt{\_\allowbreak{}\_\allowbreak{}atomic} de GCC. Los lanzamientos se serializan con un mutex global.
+\item \textbf{Alternativas:} ejecutar los hilos de un bloque en un bucle (rompe con cualquier \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads}); corrutinas o \texttt{ucontext} (más rápido, mucho más complejo).
+\item \textbf{Consecuencias:} semántica fiel y compatible con TSan y ASan; lento, solo para pruebas. Los kernels deben lanzarse con \texttt{TINYLLM\_\allowbreak{}LAUNCH} y la memoria dinámica con \texttt{TINYLLM\_\allowbreak{}DYNAMIC\_\allowbreak{}SHARED}.
+\end{itemize}
+\subsection{ADR-006: Capas lineales con sesgo y proyección de salida atada}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} la descripción del modelo fija que la proyección de salida está atada al embedding, pero no dice si las capas lineales llevan sesgo.
+\item \textbf{Decisión:} todas las lineales (Q, K, V, O y las dos del MLP) y la convolución llevan sesgo, como GPT-2. \texttt{logits = X \ensuremath{\cdot} W\_\allowbreak{}emb\textsuperscript{T}} sin sesgo. Con esto el modelo entrenado tiene 5 077 504 parámetros.
+\item \textbf{Alternativas:} sin sesgos (como LLaMA): 0,1 \% menos parámetros, sin diferencia relevante.
+\item \textbf{Consecuencias:} \texttt{model.\allowbreak{}py}, el exportador y el motor deben seguir esta convención; \texttt{ModelConfig:\allowbreak{}:\allowbreak{}num\_\allowbreak{}parameters} es la fuente de verdad.
+\end{itemize}
+\subsection{ADR-007: Tensor simple y kernels con punteros crudos}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el motor tiene versiones CPU y GPU de cada operación y debe ser fácil de comparar.
+\item \textbf{Decisión:} \texttt{Tensor\textless{}T\textgreater{}} solo administra memoria (fila mayor, alineada a 64 bytes) y forma; los kernels reciben punteros y dimensiones. Sin vistas, broadcasting ni autograd.
+\item \textbf{Alternativas:} una clase tensor con operaciones (oculta los accesos a memoria que el informe debe analizar).
+\item \textbf{Consecuencias:} firmas idénticas en CPU y GPU; el patrón de acceso a memoria queda explícito en cada kernel.
+\end{itemize}
+\subsection{ADR-008: ThreadPool con reparto estático}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} CPU-mt necesita paralelizar miles de bucles cortos (uno por operación) sin crear hilos cada vez.
+\item \textbf{Decisión:} pool fijo; \texttt{parallel\_\allowbreak{}for} divide el rango en un bloque contiguo por hilo; los trabajadores esperan en una variable de condición; el hilo que llama también trabaja.
+\item \textbf{Alternativas:} reparto dinámico o robo de trabajo (útil con carga irregular, no es el caso del motor); OpenMP (oculta el reparto del trabajo y la sincronización, que son justo lo que se quiere estudiar y medir).
+\item \textbf{Consecuencias:} sin espera activa y con sobrecarga baja; en Colab el barrido es de 1 a 2 hilos.
+\end{itemize}
+\subsection{ADR-009: Protocolo de medición y formato de resultados}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} un tiempo aislado no sirve para comparar: la primera corrida paga cachés frías y la inicialización de CUDA, y el resto varía con la carga del sistema. Para que las comparaciones sean justas y reproducibles hacen falta medianas de al menos 10 corridas tras calentamiento, con dispersión, eventos CUDA en GPU (miden en el propio stream) y \texttt{steady\_\allowbreak{}clock} en CPU (monótono), y el entorno declarado en cada tabla.
+\item \textbf{Decisión:} 3 corridas de calentamiento y 10 medidas por defecto; se reportan mediana, percentiles 25/75, media, desviación estándar, mínimo y máximo. Una fila CSV por medición, escrita en disco de inmediato, y el entorno en un JSON aparte.
+\item \textbf{Alternativas:} solo media y desviación (sensibles a valores atípicos); entorno dentro del CSV (repite columnas en cada fila).
+\item \textbf{Consecuencias:} todas las gráficas se generan desde el mismo formato; una sesión de Colab que muere no pierde lo medido.
+\end{itemize}
+\subsection{ADR-010: Persistencia en Drive con un sello por sesión}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} las sesiones de Colab se desconectan y borran el disco; el entrenamiento y las corridas largas no pueden perderse, y el informe debe poder rastrear cada número hasta su corrida.
+\item \textbf{Decisión:} el código vive en Git; los datos, pesos, checkpoints y resultados viven en \texttt{MyDrive/\allowbreak{}tinyllm/\allowbreak{}}. Cada sesión genera un sello \texttt{AAAAMMDD-HHMMSS}: los resultados van a \texttt{results/\allowbreak{}raw/\allowbreak{}\textless{}sello\textgreater{}/\allowbreak{}} junto con el entorno (\texttt{tinyllm\_\allowbreak{}info}, \texttt{nvidia-smi}). Cada notebook es \textbf{autocontenido}: monta Drive y clona la rama configurable (\texttt{BRANCH}) por su cuenta, porque en Colab cada notebook corre en su propia máquina y solo Drive es compartido.
+\item \textbf{Alternativas:} subir resultados a Git (archivos pesados y binarios en el historial); un solo archivo de resultados que se sobrescribe (pierde la trazabilidad).
+\item \textbf{Consecuencias:} cada tabla del informe apunta a un sello concreto; los notebooks no guardan salidas en Git.
+\end{itemize}
+\subsection{ADR-011: Preparación del corpus: NFC, un párrafo por línea y división contigua}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el corpus es el Quijote de Gutenberg (\#2000, dominio público, \textasciitilde{}2 MB). El archivo trae licencia, BOM, finales CRLF y líneas cortadas a \textasciitilde{}70 columnas. El tokenizer es BPE a nivel de bytes, así que cada byte del texto influye en las fusiones.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Quitar todo lo que está fuera de las marcas \texttt{*** START OF} / \texttt{*** END OF}.
+\item Normalizar a Unicode \textbf{NFC} (cada vocal acentuada es un solo código, 2 bytes en UTF-8), BOM fuera, finales LF.
+\item \textbf{Un párrafo por línea:} se unen las líneas cortadas y se colapsan los espacios; se conservan mayúsculas, acentos y puntuación (¿, ¡, —, «»).
+\item \textbf{División contigua 90/10} por bytes, en un límite de párrafo: validación es el final del libro.
+\item Se registran tamaños y SHA-256 de \texttt{train.\allowbreak{}txt} y \texttt{val.\allowbreak{}txt} en \texttt{corpus\_\allowbreak{}stats.\allowbreak{}json}.
+\end{itemize}
+\item \textbf{Alternativas:} conservar los saltos de línea originales (el modelo aprendería saltos que solo existen por el ancho de la página); división aleatoria por párrafos (filtra contexto entre entrenamiento y validación y subestima la pérdida); pasar todo a minúsculas (pierde información: nombres propios, inicio de oración).
+\item \textbf{Consecuencias:} el corpus es reproducible byte a byte (la huella SHA-256 lo prueba); validación tiene un pequeño desplazamiento de distribución (final de la segunda parte), que se declara al analizar la pérdida.
+\end{itemize}
+\subsection{ADR-012: Se conserva el índice del libro en el corpus}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado; hipótesis comprobada en la 1.2 (EXP-003)
+\item \textbf{Contexto:} \texttt{train.\allowbreak{}txt} empieza con el índice del libro: \textasciitilde{}126 títulos de capítulo que luego se repiten en el cuerpo. Son texto duplicado, estimado en menos del 1 \% del corpus (EXP-002). El BPE cuenta pares de bytes, así que un texto repetido empuja sus pares hacia arriba.
+\item \textbf{Decisión:} dejar el índice tal como está.
+\begin{itemize}
+\item A favor: quitarlo exige una regla específica de este archivo (dónde empieza y dónde acaba el índice), frágil si cambia la edición de Gutenberg; su peso en los conteos es despreciable; los títulos también aparecen en el cuerpo, así que no introduce vocabulario nuevo.
+\item En contra: duplica algunos pares y el modelo verá esos títulos dos veces al entrenar.
+\end{itemize}
+\item \textbf{Hipótesis comprobable:} si el índice influyera, el BPE aprendería tokens largos (títulos o trozos de título) cuyas apariciones caen mayormente en la región del índice. El notebook \texttt{02\_\allowbreak{}bpe\_\allowbreak{}cpu.\allowbreak{}ipynb} lo mide: para cada token de 6 bytes o más calcula qué fracción de sus apariciones está en el índice.
+\item \textbf{Criterio de revisión:} si aparecen tokens de título que viven sobre todo en el índice, se quita el índice en \texttt{prepare\_\allowbreak{}corpus.\allowbreak{}py} y este ADR se marca como reemplazado.
+\item \textbf{Resultado (EXP-003):} la región preliminar (portada + índice, hasta la «Tasa») ocupa 143 párrafos y 12 746 caracteres, el \textbf{0,67 \%} de train. De los 140 tokens de 6 bytes o más, \textbf{ninguno} tiene la mitad de sus apariciones en esa región, y los más largos son fórmulas de diálogo (\texttt{—respondió Sancho}), no títulos. Se mantiene la decisión.
+\item \textbf{Alternativas:} quitar el índice con una regla ad hoc (frágil); quitar todas las líneas duplicadas (también borraría diálogos y fórmulas repetidas legítimas del libro).
+\item \textbf{Consecuencias:} el corpus queda igual que en EXP-002 (mismo SHA-256); la decisión tiene una prueba objetiva en lugar de quedar como opinión.
+\end{itemize}
+\subsection{ADR-013: Reglas del BPE compartidas por CPU y GPU}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el BPE entrenado en GPU debe aprender exactamente las mismas fusiones que el de CPU: así el tokenizer es uno solo, se entrene donde se entrene, y la GPU se valida comparando contra la CPU. Eso solo es posible si las reglas están definidas sin ambigüedad, incluidos los empates y los pares solapados (\texttt{aaa}), que son justo los casos donde dos implementaciones razonables divergen.
+\item \textbf{Decisión:} las reglas viven en \texttt{bpe\_\allowbreak{}trainer.\allowbreak{}h} y las tres versiones (CPU-seq, CPU-mt, GPU) las cumplen:
+\begin{enumerate}
+\item Vocabulario inicial de 256 bytes; el token nuevo \texttt{k} recibe el id \texttt{256 + k}.
+\item \textbf{Conteo con solapamiento:} cada posición \texttt{i} aporta 1 al par \texttt{(t[i],\allowbreak{} t[i+1])}; \texttt{aaa} aporta 2 a \texttt{(a,\allowbreak{} a)}.
+\item \textbf{Desempate:} mayor conteo; a igual conteo, menor id izquierdo y luego menor id derecho (primer máximo de la tabla aplanada \texttt{a\ensuremath{\cdot}V + b}). En GPU es una reducción de \texttt{(conteo,\allowbreak{} \ensuremath{-}índice)}.
+\item \textbf{Fusión de izquierda a derecha sin solapamiento:} \texttt{aaa \ensuremath{\rightarrow} [aa,\allowbreak{} a]}.
+\item Se detiene en \texttt{vocab\_\allowbreak{}size} o si el mejor conteo es menor que \texttt{min\_\allowbreak{}frequency} (2).
+\item \textbf{Sin pretokenización:} el texto entero es una secuencia de bytes; los tokens pueden cruzar espacios.
+\end{enumerate}
+\item \textbf{Algoritmo de CPU-seq:} cada iteración recorre la secuencia tres veces: cuenta pares en una tabla \texttt{V\ensuremath{\times}V} (4 MB) llevando el máximo sobre la marcha, pone a cero solo las celdas tocadas y fusiona compactando en el mismo arreglo. Cuesta O(n) por fusión y O(n \ensuremath{\cdot} fusiones) en total. Es el mismo esquema que se paraleliza en la 1.4 (conteo por hilos) y la 1.5 (histograma, reducción y compactación con \emph{scan}), así que la comparación CPU contra GPU es del mismo algoritmo.
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Pretokenizar por palabras (como GPT-2): más rápido en CPU y evita tokens que cruzan espacios, pero convierte el problema en conteos sobre un diccionario de palabras y deja poco trabajo paralelo para la GPU.
+\item Algoritmo incremental (lista enlazada + cola de prioridad, solo actualiza los pares vecinos de cada fusión): mucho más rápido en CPU, pero es otro algoritmo y la comparación con la GPU dejaría de ser justa. Se menciona en el informe como optimización conocida.
+\item Contar sin solapamiento: complica el conteo paralelo (hay que resolver las rachas antes de contar).
+\end{itemize}
+\item \textbf{Consecuencias:} las pruebas comparan fusión por fusión contra un oráculo directo (\texttt{std:\allowbreak{}:\allowbreak{}map} + vector nuevo en cada paso); la 1.4 y la 1.5 se validan con ese mismo criterio. En GPU, la fusión de rachas (\texttt{aaaa}) necesita saber la paridad de cada posición dentro de su racha: es el punto delicado de la 1.5.
+\end{itemize}
+\subsection{ADR-014: Encode por rango y formatos del tokenizer y de los ids}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el tokenizer entrenado tiene que poder guardarse, cargarse en el motor y en el servidor, y producir los ids con los que PyTorch entrena el modelo (etapa 2). Codificar un texto debe dar exactamente la misma segmentación que vio el entrenamiento; si no, el modelo recibiría en inferencia secuencias de ids que nunca vio.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{Encode = aplicar las fusiones por rango}, cada una de izquierda a derecha (las reglas de ADR-013). Se implementa con una lista doblemente enlazada y un montículo de candidatos \texttt{(rango,\allowbreak{} posición)}: sale el menor rango y, a igual rango, el de más a la izquierda. Los candidatos obsoletos se descartan al salir. Es O(n log n). Es equivalente a la pasada fusión por fusión porque un par de rango \texttt{r} solo puede crearse fusionando pares de rango menor.
+\item \textbf{Formato del tokenizer} (\texttt{.\allowbreak{}bpe}, texto ASCII): \texttt{tinyllm-bpe 1}, \texttt{merges \textless{}M\textgreater{}} y \texttt{M} líneas \texttt{izquierda derecha}. El vocabulario no se guarda, se reconstruye (los 256 bytes más una concatenación por fusión). La carga valida la cabecera, la versión, la cantidad, los ids (cada fusión solo puede usar ids anteriores), los duplicados y los datos sobrantes.
+\item \textbf{Formato de los ids} (\texttt{.\allowbreak{}bin}): \texttt{uint16} \emph{little-endian} sin cabecera. En Python se lee con \texttt{numpy.\allowbreak{}fromfile(ruta,\allowbreak{} dtype="\textless{}u2")}.
+\item \textbf{Streaming:} \texttt{Utf8StreamDecoder} retiene los bytes de un carácter partido entre dos tokens hasta que llega el resto; los bytes inválidos salen como U+FFFD. Es lo que usará el servidor (etapa 6) para enviar texto token a token.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Encode con una pasada completa por fusión: correcto, pero O(n \ensuremath{\cdot} fusiones). Queda en las pruebas como oráculo.
+\item Encode con «el par de menor rango presente, todas sus apariciones» (como minbpe): da el mismo resultado, pero recorre la secuencia en cada paso.
+\item Guardar el tokenizer en JSON o con el vocabulario explícito: más difícil de validar y con dos fuentes de verdad (fusiones y vocabulario) que podrían contradecirse.
+\item Ids en \texttt{int32} o con cabecera: el doble de espacio, o un formato propio que habría que parsear en Python; con V = 1024, \texttt{uint16} sobra.
+\end{itemize}
+\item \textbf{Consecuencias:} \texttt{encode(train.\allowbreak{}txt)} reproduce exactamente los tokens del entrenamiento (lo verifican las pruebas y el contador de tokens). El archivo \texttt{.\allowbreak{}bpe} se puede leer en Python con 10 líneas, sin depender del C++. Si V supera 65 536, \texttt{tinyllm\_\allowbreak{}encode} lo rechaza.
+\end{itemize}
+\subsection{ADR-015: BPE multihilo: histogramas locales y fusión con prefijo}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el entrenamiento del BPE en CPU se reparte entre los hilos del \texttt{ThreadPool} (sin espera activa), y debe dar \textbf{exactamente} las mismas fusiones que CPU-seq (ADR-013) con cualquier número de hilos: así CPU-seq sirve de oráculo y las tres versiones son comparables en tiempo. Cada iteración tiene tres fases: contar pares, elegir el mejor y fusionar.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{Conteo map-reduce:} cada hilo cuenta su tramo de posiciones en su propio histograma \texttt{V\ensuremath{\times}V} y anota las celdas que tocó; no hay atómicas ni bloqueos. La reducción suma solo las celdas tocadas (unas 40 000 por iteración, no V\textsuperscript{2} = 1 M) y elige el mejor par con la regla de desempate de siempre.
+\item \textbf{Fusión en dos pasadas:} cada hilo cuenta cuántos tokens produce su tramo, un prefijo exclusivo (secuencial, T valores) da el desplazamiento de cada tramo, y cada hilo escribe el suyo en un búfer nuevo. Es el mismo esquema \emph{contar \ensuremath{\rightarrow} scan \ensuremath{\rightarrow} escribir} de la compactación en GPU (1.5).
+\item \textbf{Rachas (\texttt{a == b}) por paridad:} en una racha de \texttt{a} que empieza en \texttt{r}, la fusión de izquierda a derecha ocurre en \texttt{r,\allowbreak{} r+2,\allowbreak{} r+4\ldots{}}. Un hilo que empieza en medio de una racha busca hacia atrás su inicio y decide con la paridad; así el resultado no depende de dónde caen los bordes.
+\item \textbf{Tramos deterministas:} el tramo \texttt{k} de \texttt{T} es \texttt{[n\ensuremath{\cdot}k/\allowbreak{}T,\allowbreak{} n\ensuremath{\cdot}(k+1)/\allowbreak{}T)}, calculado por el propio código, no por el planificador.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Tabla global con \texttt{fetch\_\allowbreak{}add} atómico: sin reducción, pero los pares calientes (\texttt{e\ensuremath{\cdot}} aparece 63 000 veces) generan contención en la misma línea de caché.
+\item \textbf{Reducción paralela por filas} (el hilo \texttt{r} suma las filas \texttt{a \% T == r}): se implementó y se midió; resultó \textbf{más lenta} (de 281 a 454–890 ms en total) porque cada hilo recorre las listas de todos los hilos y la división por \texttt{V} en cada celda pesa más que lo que se reparte. Se descartó.
+\item Repartir el conteo por filas (cada hilo lee toda la secuencia y solo cuenta sus filas): elimina la reducción, pero cada hilo lee la secuencia completa y el ancho de banda limita.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Pruebas: CPU-mt coincide con CPU-seq en fusiones, conteos y tokens con 1, 2, 3, 4, 7 y 8 hilos, con rachas que cruzan los bordes, con más hilos que tokens y con texto UTF-8. Pasan limpias con TSan.
+\item Escala poco: en el contenedor de desarrollo (4 vCPU) da \textasciitilde{}1,35\ensuremath{\times} con 2 hilos y \textasciitilde{}1,5\ensuremath{\times} con 4. La reducción es secuencial y crece con T (ley de Amdahl), y el conteo es de acceso aleatorio limitado por memoria, como predijo EXP-001. En Colab (1 núcleo físico con 2 hilos SMT) es \textbf{más lento} que CPU-seq: 0,78\ensuremath{\times} con 1 hilo y 0,74\ensuremath{\times} con 2 (EXP-005); sin núcleos reales no hay paralelismo que pague el costo de la formulación paralela.
+\item Las cabeceras de \texttt{std:\allowbreak{}:\allowbreak{}vector} contiguas compartidas entre hilos causaron \emph{false sharing} (P-007): cada hilo llena su lista en una variable local.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-016: Colab como máquina de medición; la laptop solo si alcanza el tiempo}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} CPU-mt da 0,74\ensuremath{\times} en Colab (1 núcleo físico con SMT, EXP-005) y se planeaba repetir la medición en la laptop (i5-1135G7, 4 núcleos físicos) antes de cerrar la 1.4. Hay que decidir en qué máquina se mide CPU-seq, CPU-mt, GPU y PyTorch, con el cierre del proyecto el 19 de diciembre.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Todas las tablas del informe se miden en \textbf{Colab}, con CPU y GPU en la \textbf{misma sesión}: CPU-seq, CPU-mt (barrido de 1 a 2 hilos), GPU, Torch-CPU con los mismos hilos y Torch-GPU.
+\item La laptop queda como \textbf{experimento opcional, solo si alcanza el tiempo}, en una tabla aparte con su topología (\texttt{lscpu}), para mostrar el escalado de CPU-mt con núcleos reales. No bloquea ninguna subetapa.
+\end{itemize}
+\item \textbf{Por qué:}
+\begin{itemize}
+\item Todo debe reproducirse desde un notebook de Colab, y ese notebook reproduce cada tabla del informe; una cifra de la laptop no se puede reproducir así.
+\item El marcador compara el motor y PyTorch en la misma T4, y el punto de cruce CPU contra GPU de extremo a extremo (con copias PCIe) solo tiene sentido si la CPU y la GPU son las de la misma máquina.
+\item Medir en otra máquina está permitido si se informa por separado: es un añadido, no la base.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Laptop como CPU principal y T4 como GPU: máquinas distintas, sin PCIe común ni Torch-CPU comparable; el cruce no sería real.
+\item Medir siempre en las dos: duplica las corridas largas de CPU-seq y exige compilar en Windows (\texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} usa \texttt{\_\allowbreak{}\_\allowbreak{}atomic} de GCC: WSL o MinGW).
+\end{itemize}
+\item \textbf{Consecuencias:} las aceleraciones de CPU-mt en Colab serán bajas o menores que 1; el informe las explica con la topología (1 núcleo físico, SMT, ancho de banda) en lugar de esconderlas. \texttt{scripts/\allowbreak{}bench\_\allowbreak{}bpe\_\allowbreak{}cpu.\allowbreak{}sh} queda listo para la medición opcional en la laptop.
+\end{itemize}
+\subsection{ADR-017: BPE en GPU: histograma con atómicas, reducción con clave de 64 bits y compactación con scan}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el BPE se entrena también en la GPU, con \textbf{exactamente} las mismas fusiones que en CPU (ADR-013) para que las tres versiones sean comparables, y sin CUB ni Thrust: los kernels de conteo, reducción y compactación son propios y se pueden medir y explicar uno por uno. Cada iteración repite tres preguntas sobre todo el corpus: cuántas veces aparece cada par, cuál es el mayor (con desempate) y cómo queda la secuencia sin huecos tras fusionar.
+\item \textbf{Decisión:} la secuencia vive en la GPU toda la vida del entrenamiento (\texttt{uint32}, dos búferes que se alternan); por iteración, cinco kernels de 256 hilos por bloque:
+\begin{itemize}
+\item \textbf{Conteo:} \texttt{cudaMemset} de la tabla \texttt{V\ensuremath{\times}V} (4 MiB) y un hilo por par adyacente con \texttt{atomicAdd} en memoria global (bucle \emph{grid-stride}).
+\item \textbf{Mejor par:} reducción del máximo sobre la tabla con la clave \texttt{(conteo \textless{}\textless{} 32) \textbar{} (0xFFFFFFFF \ensuremath{-} índice)}: su máximo es el par de mayor conteo y, a igual conteo, el de menor \texttt{a\ensuremath{\cdot}V + b}, así que la regla de desempate no necesita un segundo paso. Warp con \texttt{\_\allowbreak{}\_\allowbreak{}shfl\_\allowbreak{}down\_\allowbreak{}sync}, bloque con memoria compartida y un \texttt{atomicMax} de 64 bits por bloque. Al host bajan 8 bytes.
+\item \textbf{Fusión (contar \ensuremath{\rightarrow} prefijo \ensuremath{\rightarrow} escribir):} cada bloque cuenta con un \emph{scan} por bloque cuántas posiciones sobreviven; un solo bloque calcula el prefijo exclusivo de esos conteos (avanza de 256 en 256 arrastrando el acumulado) y deja la nueva longitud; cada bloque vuelve a hacer su \emph{scan} y escribe en \texttt{desplazamiento del bloque + prefijo propio}. Al host bajan 4 bytes.
+\item \textbf{Rachas \texttt{a == b}:} cada hilo busca hacia atrás el inicio de su racha y decide por paridad, igual que CPU-mt (ADR-015).
+\item \textbf{Scan por bloque:} dos niveles, \texttt{\_\allowbreak{}\_\allowbreak{}shfl\_\allowbreak{}up\_\allowbreak{}sync} dentro del warp y los 8 totales de warp en el warp 0.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Histograma privado por bloque en memoria compartida: la tabla de 4 MiB no cabe en 48 KiB; habría que repartir la tabla por bloques y leer la secuencia varias veces.
+\item Reducir solo las celdas tocadas (como CPU-mt): exige construir la lista en la GPU (otra compactación); recorrer las 1 M celdas cuesta \textasciitilde{}4 MiB de lectura por iteración, unos 20 \ensuremath{\mu}s a 230 GB/s (EXP-001).
+\item Copiar la tabla al host y buscar el máximo en CPU: 4 MiB por PCIe (\ensuremath{\approx} 0,3 ms a 12 GB/s) en cada una de las 768 iteraciones.
+\item Guardar el prefijo por posición entre "contar" y "escribir": un arreglo de \texttt{n} enteros más de tráfico; repetir el \emph{scan} en el kernel de escritura es más barato que leerlo de memoria global.
+\item Resolver las rachas con un \emph{scan} segmentado: correcto en el peor caso, pero un kernel más; en el texto las rachas son cortas.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Pruebas: la GPU coincide con CPU-seq en fusiones, conteos, tokens y vocabulario (ejemplo clásico, empates, rachas en los bordes de bloque, UTF-8, entradas diminutas). Corren emuladas en cualquier máquina y en la T4.
+\item Dos sincronizaciones por iteración (8 B y 4 B al host); con 768 iteraciones son \textasciitilde{}1 500 viajes cortos por PCIe. En la T4 el entrenamiento completo tarda 147,6 ms (36\ensuremath{\times} CPU-seq) y el costo por fusión es casi constante (\textasciitilde{}0,19 ms), señal de que domina el trabajo fijo por iteración y no el tamaño del texto (EXP-006).
+\item \texttt{compute-sanitizer} limpio en la T4: \texttt{memcheck} sin errores y \texttt{racecheck} sin carreras en la memoria compartida del scan.
+\item Límite \texttt{V \ensuremath{\le} 4096} (tabla de 64 MiB) e índices de 32 bits (texto \textless{} 4 GiB).
+\item Una racha de \texttt{L} tokens iguales cuesta O(L\textsuperscript{2}) en la búsqueda hacia atrás; un texto patológico (un solo byte repetido millones de veces) sería lento, aunque correcto.
+\item La emulación crea 256 hilos de sistema por lanzamiento: las pruebas usan textos y vocabularios chicos (la reducción recorre \texttt{V\ensuremath{\times}V} celdas por iteración).
+\end{itemize}
+\end{itemize}
+\subsection{ADR-018: Modelo exportado: 1000 pasos (detención por duración del calendario)}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} con la configuración de partida (3000 pasos) el modelo memoriza el corpus: la validación toca fondo en el paso 750 (3,698) y termina en 6,82 (EXP-007). El corpus tiene 629 855 tokens de entrenamiento para 5,08 M de parámetros. La arquitectura, \texttt{model.\allowbreak{}py} y \texttt{train.\allowbreak{}py} no se modifican (ADR-001), así que no hay \emph{dropout} ni otra regularización que agregar.
+\item \textbf{Decisión:} exportar el checkpoint final del run de \textbf{1000 pasos} (\texttt{MyDrive/\allowbreak{}tinyllm/\allowbreak{}runs/\allowbreak{}steps-1000/\allowbreak{}ckpts/\allowbreak{}step-01000.\allowbreak{}pt}, igual a su \texttt{ckpt.\allowbreak{}pt}): validación 3,642, perplejidad 38,2, el mejor de EXP-007 y EXP-008. El resto de la configuración queda en los valores por defecto (d\_model 256, 6 capas, 4 cabezas, contexto 256, semilla 1337, FP32).
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item El paso 750 del run de 3000 pasos: peor validación (3,698) y cortado con la tasa de aprendizaje todavía alta.
+\item El checkpoint final de 3000 pasos: perplejidad 916 en validación; recita el entrenamiento.
+\item Más corpus (otros textos de dominio público con el mismo tokenizer): ataca la causa, pero cuesta medio día; queda como tarea extra del calendario.
+\item Barrer más duraciones y semillas: el margen restante es de centésimas de nat y no cambia el motor.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item La corrección del motor no depende de esta elección: CPU y GPU se validan contra los logits y los tokens greedy que \texttt{export.\allowbreak{}py} calcula con estos mismos pesos (2.3).
+\item El modelo sigue siendo chico para el corpus: el texto generado tiene la forma del Quijote pero poca coherencia, y con greedy puede entrar en bucles. Es lo esperable con 5 M de parámetros y se declara en el informe.
+\item Los runs de 750 y 1500 pasos y el de 3000 quedan en Drive como evidencia de EXP-007 y EXP-008; sus checkpoints intermedios se pueden borrar si falta espacio.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-019: Emulación de CUDA con la cabecera provista y una capa fina propia}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado \ensuremath{\cdot} \textbf{Reemplaza a:} ADR-005
+\item \textbf{Contexto:} el código CUDA se prueba sin GPU con la cabecera de emulación provista, \texttt{external/\allowbreak{}course/\allowbreak{}ec2/\allowbreak{}common/\allowbreak{}cuda\_\allowbreak{}compat.\allowbreak{}h} (copiada sin modificar en la 2.1a, ADR-001), en lugar de con una emulación propia: así los kernels se validan contra un modelo de ejecución común, que no se escribió a la medida del código que prueba. La cabecera provista emula bloques, hilos, \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads}, \texttt{\_\allowbreak{}\_\allowbreak{}shared\_\allowbreak{}\_\allowbreak{}}, shuffles y atómicas, pero el proyecto usa piezas que no trae:
+\begin{itemize}
+\item lanzamiento con memoria compartida dinámica y stream;
+\item \texttt{atomicMax} de 64 bits (el argmax del BPE);
+\item eventos (los tiempos por fase del BPE y \texttt{gpu\_\allowbreak{}timer.\allowbreak{}h}), streams y memoria fijada (EXP-001);
+\item \texttt{\_\allowbreak{}\_\allowbreak{}forceinline\_\allowbreak{}\_\allowbreak{}}, \texttt{cudaErrorInvalidValue} y las intrínsecas que usará el motor.
+Una sonda con la cabecera provista mostró además dos diferencias de comportamiento: más de 1024 hilos por bloque da el código 9 (\texttt{cudaErrorInvalidConfiguration}) en lugar del 1 (\texttt{cudaErrorInvalidValue}) que da la T4, y un hilo que retorna antes de un \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads} bloquea al resto del bloque para siempre. La causa del bloqueo: la barrera de \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads} y la de fin de bloque son el mismo objeto, así que la llegada del hilo que terminó cuenta como llegada a la barrera de los demás, y en la siguiente faltan hilos.
+\end{itemize}
+\item \textbf{Decisión:} \texttt{include/\allowbreak{}tinyllm/\allowbreak{}common/\allowbreak{}cuda\_\allowbreak{}compat.\allowbreak{}h} incluye la cabecera provista, en los dos modos, como \texttt{"ec2/\allowbreak{}common/\allowbreak{}cuda\_\allowbreak{}compat.\allowbreak{}h"} (CMake agrega \texttt{external/\allowbreak{}course} como ruta) y agrega solo lo que falta:
+\begin{itemize}
+\item \texttt{TINYLLM\_\allowbreak{}LAUNCH} valida más de 1024 hilos con el código de la T4, prepara un búfer de memoria compartida dinámica y llama a \texttt{launch} de la provista, con un mutex porque la provista guarda la barrera, \texttt{blockDim} y \texttt{gridDim} en variables globales;
+\item \texttt{TINYLLM\_\allowbreak{}DYNAMIC\_\allowbreak{}SHARED} sobre ese búfer;
+\item las atómicas de 64 bits y \texttt{double}, eventos, streams, memoria fijada, códigos de error con su texto (\texttt{tinyllm:\allowbreak{}:\allowbreak{}cuda\_\allowbreak{}compat:\allowbreak{}:\allowbreak{}error\_\allowbreak{}string}, que usa \texttt{TINYLLM\_\allowbreak{}CUDA\_\allowbreak{}CHECK}), \texttt{\_\allowbreak{}\_\allowbreak{}forceinline\_\allowbreak{}\_\allowbreak{}} e intrínsecas.
+\item No define \texttt{\_\allowbreak{}\_\allowbreak{}noinline\_\allowbreak{}\_\allowbreak{}}, que chocaba con la biblioteca estándar de GCC reciente (P-009).
+\item Con nvcc, \texttt{TINYLLM\_\allowbreak{}LAUNCH} sigue siendo \texttt{\textless{}\textless{}\textless{} \textgreater{}\textgreater{}\textgreater{}}.
+Se agrega una regla para escribir kernels: ningún hilo retorna antes de un \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads} (se usan guardas \texttt{if (i \textless{} n)}), y los shuffles los llaman todos los carriles del warp.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Mantener la emulación propia (ADR-005): ya funcionaba, pero las pruebas no se validarían con la cabecera provista.
+\item Modificar la cabecera provista para agregarle lo que falta: se pierde la verificación de integridad (\texttt{SHA256SUMS}) y queda una variante propia con el mismo nombre.
+\item Incluir la provista solo en modo emulado: con nvcc no existirían sus nombres globales (\texttt{CHECK}, \texttt{Timer}, \texttt{cdiv}\ldots{}), y el código podría compilar en un modo y no en el otro.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item La regla de no retornar antes de una barrera también es la correcta en la GPU: en CUDA, un \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads} en código divergente es comportamiento no definido. Los 5 kernels del BPE ya la cumplían. La prueba \texttt{ExitedThreadsDoNotBlockSyncthreads} pasa a ser \texttt{GuardedThreadsReachSyncthreads}, porque un interbloqueo no se puede probar sin colgar \texttt{ctest}.
+\item Los nombres globales de la provista (\texttt{launch}, \texttt{CHECK}, \texttt{Timer}, \texttt{cdiv}, \texttt{imin}, \texttt{imax}, \texttt{fminf\_\allowbreak{}}, \texttt{fmaxf\_\allowbreak{}}, \texttt{BY\_\allowbreak{}BACKEND}, \texttt{CUDA\_\allowbreak{}BACKEND}) quedan reservados en todo el código CUDA.
+\item La barrera de la provista espera con \texttt{yield} en lugar de con una variable de condición: en la laptop, \texttt{test\_\allowbreak{}bpe\_\allowbreak{}trainer} (emulado) bajó de 27,8 s a 18,4 s. Sigue sin servir para medir.
+\item Los lanzamientos se serializan, como antes; la memoria compartida dinámica es un único búfer reutilizado por todos los bloques, que corren de a uno.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-020: Pesos del motor en un único búfer con disposición calculada}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} \texttt{weights.\allowbreak{}bin} (EXP-009) guarda una cabecera de 36 bytes y todos los tensores en \texttt{float32}, sin nombres ni formas: el orden y las formas se deducen de la configuración. El motor necesita esos pesos en la CPU (etapa 3) y en la GPU (etapa 4), y los kernels reciben punteros crudos (ADR-007). Con 6 capas son 100 tensores; con 12, 196.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{WeightsLayout} calcula, solo a partir de \texttt{ModelConfig}, el desplazamiento, la forma y el nombre de cada tensor en el orden de \texttt{reference/\allowbreak{}model.\allowbreak{}py:\allowbreak{}ordered\_\allowbreak{}tensors()}, y comprueba que el total coincide con \texttt{num\_\allowbreak{}parameters()}.
+\item \texttt{ModelWeights:\allowbreak{}:\allowbreak{}load} lee el archivo de una vez en un único búfer alineado a 64 bytes, con el mismo orden; \texttt{layer\_\allowbreak{}weights(layout,\allowbreak{} base,\allowbreak{} l)} da los punteros de una capa sobre cualquier copia del búfer (host o GPU).
+\item Validaciones, cada una con el archivo y el motivo en el mensaje: firma \texttt{TLLM}, versión 1, dimensiones en rango y \texttt{d\_\allowbreak{}model} divisible entre las cabezas (\texttt{head\_\allowbreak{}dim} se deriva), tamaño exacto \texttt{36 + 4 \ensuremath{\times} parámetros} (truncado o con bytes de sobra) y ningún peso \texttt{NaN} o \texttt{Inf}.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Un \texttt{Tensor} por peso: más directo de leer, pero 196 lecturas y, en la GPU, 196 reservas y copias.
+\item Proyectar el archivo en memoria (\texttt{mmap}): evita la copia, pero no es portable entre Linux y Windows y deja los pesos sin la alineación de 64 bytes.
+\item Validar solo la cabecera: un archivo truncado o de otra configuración cargaría pesos corridos, y el error aparecería como logits incorrectos lejos de su causa.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Una sola lectura del disco y, en la etapa 4, un solo \texttt{cudaMemcpy}: los desplazamientos valen igual sobre el puntero del dispositivo.
+\item Como todos los tamaños son múltiplos de \texttt{d\_\allowbreak{}model} floats y \texttt{d\_\allowbreak{}model} es múltiplo de 16 en todas las configuraciones, cada tensor empieza alineado a 64 bytes.
+\item El tamaño exacto es la comprobación principal de que archivo y motor están de acuerdo; la prueba de orden y la comparación con \texttt{model.\allowbreak{}pt} (notebook 08) cubren el resto.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-021: Operaciones del motor como funciones sobre punteros con stride}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} el motor necesita embedding, LayerNorm, convolución causal, lineal, GELU, residual, atención (causal y con ventana) y logits, con la definición exacta de \texttt{reference/\allowbreak{}model.\allowbreak{}py}. Cada operación de CPU es además la referencia del kernel de la etapa 4, y la misma operación sirve para el prefill (N posiciones) y el decode (una posición, con la caché KV).
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Una función libre por operación en \texttt{tinyllm:\allowbreak{}:\allowbreak{}engine:\allowbreak{}:\allowbreak{}cpu} (\texttt{include/\allowbreak{}tinyllm/\allowbreak{}engine/\allowbreak{}ops.\allowbreak{}h}), sobre punteros crudos a matrices por filas, sin reservar memoria (salvo el búfer de puntuaciones de la atención). El kernel tendrá la misma firma, así que la prueba CPU contra GPU compara dos llamadas iguales.
+\item \texttt{rows} es el número de posiciones: la lineal es matriz \ensuremath{\times} matriz en el prefill y vector \ensuremath{\times} matriz en el decode con el mismo código. Los logits son la lineal sin sesgo sobre \texttt{tok\_\allowbreak{}emb}.
+\item La atención recibe Q, K, V y la salida con su paso entre filas (\emph{stride}): lee la salida de \texttt{qkv} (paso 3\ensuremath{\cdot}d) sin copiarla y, en la 3.3, la caché (paso d). Se calcula consulta por consulta con un búfer de N puntuaciones; las claves fuera de la ventana no se recorren.
+\item La convolución recibe la historia (las \texttt{width \ensuremath{-} 1} filas anteriores) o \texttt{nullptr} para ceros: el decode la usará con la historia guardada en la caché.
+\item Acumulación en float, como en la GPU; LayerNorm en dos pasadas y softmax restando el máximo.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Clases por capa con su estado: más cerca de PyTorch, pero no se corresponden con kernels y esconden la memoria que cada uno toca.
+\item Guardar la matriz de puntuaciones completa: con contexto 2048 y 16 cabezas son 268 MB por capa.
+\item Acumular en double en la CPU: más exacto, pero la CPU dejaría de ser una referencia del mismo cálculo que hace la GPU, y el error en float ya queda muy por debajo de la tolerancia de 1e-3 de los logits.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Pruebas contra una referencia en double con atol 1e-5 y rtol 1e-4: el error de sumar K productos en float crece como \ensuremath{\surd}K \ensuremath{\cdot} \ensuremath{\varepsilon}, unos 8e-6 relativos con K = 4096. Las propiedades (causalidad, ventana, un paso igual al cálculo completo) cubren lo que una referencia escrita por la misma persona podría compartir mal; siete mutaciones típicas (varianza sin sesgo, filtro invertido, ventana corrida en uno, sin escala, GELU con tanh, W traspuesta, consulta que no se ve a sí misma) hacen fallar las pruebas.
+\item La comparación con PyTorch es de punta a punta en la 3.4 (\texttt{reference.\allowbreak{}json}).
+\item La 3.5 reparte entre hilos los bucles externos (filas y cabezas), que son independientes.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-022: Caché KV por secuencia, fuera del motor}
+\begin{itemize}
+\item \textbf{Fecha:} 13 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} para generar, el motor procesa el prompt una vez (prefill) y después un token por paso (decode). Sin caché, cada paso recalcularía K y V de todo el prefijo. La convolución causal también mira atrás: el decode necesita las últimas \texttt{conv\_\allowbreak{}width \ensuremath{-} 1} salidas de LN1. En la etapa 6 un mismo motor atenderá muchas peticiones a la vez.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{KvCache} guarda el estado de una secuencia: por capa, K y V \texttt{[max\_\allowbreak{}seq\_\allowbreak{}len,\allowbreak{} d\_\allowbreak{}model]} (fila = posición, cabezas una tras otra en la fila), la historia de la convolución \texttt{[conv\_\allowbreak{}width \ensuremath{-} 1,\allowbreak{} d\_\allowbreak{}model]} y la posición actual.
+\item \texttt{CpuEngine} no guarda estado de ninguna secuencia: recibe la caché en cada llamada. Sus búferes de trabajo se reservan una vez para el contexto máximo, así que el prefill y el decode no reservan memoria.
+\item Un solo \texttt{forward(tokens,\allowbreak{} n,\allowbreak{} caché)} procesa n tokens nuevos desde \texttt{caché.\allowbreak{}pos()}: el prefill lo llama con el prompt y el decode con un token. Solo se calculan los logits de la última posición.
+\item \texttt{generate\_\allowbreak{}greedy} sigue a \texttt{reference/\allowbreak{}model.\allowbreak{}py}: argmax con el primer índice ante un empate y parada cuando la caché se llena (como máximo \texttt{max\_\allowbreak{}seq\_\allowbreak{}len \ensuremath{-} N + 1} tokens).
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item La disposición de PyTorch, \texttt{[cabeza][posición][head\_\allowbreak{}dim]}: cada cabeza contigua, pero escribir un token obliga a repartir Q, K y V por cabeza. Con \texttt{[posición][d]} guardar un token es copiar d floats y la atención de la 3.2 lo lee con paso d. Se revisa en la etapa 4 si las lecturas en la GPU lo piden.
+\item Guardar la caché dentro del motor: más simple para una sola petición, pero obliga a un motor por petición y duplica los búferes de trabajo.
+\item Calcular los logits de todas las posiciones en el prefill: N \ensuremath{\times} V \ensuremath{\times} d multiplicaciones que nadie usa.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Memoria por secuencia, 2 \ensuremath{\times} capas \ensuremath{\times} contexto \ensuremath{\times} d \ensuremath{\times} 4 B: 3,1 MB en el modelo entrenado y 201 MB en el de 12 capas, d 1024 y contexto 2048 (un lote de 8 ocupa 1,6 GB).
+\item Pruebas: el motor coincide con un forward completo sin caché (atención sobre la salida de \texttt{qkv}) y partir el prompt en cualquier punto da los mismos logits y la misma caché. Nueve mutaciones típicas (no actualizar la historia, K en otra posición, no guardar V, posición desde 0 en el decode, logits de la primera fila, empates al último, no parar en el contexto, no avanzar la caché, convolución sin historia) hacen fallar las pruebas.
+\item Un \texttt{CpuEngine} no se usa desde dos hilos a la vez; el servidor tendrá un hilo dueño del motor.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-023: CPU-seq con bloques en registros y CPU-mt por salidas, idénticos bit a bit}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} EXP-011 midió \textasciitilde{}2 GFLOP/s en el prefill y en el decode, y el mismo costo por token en los dos. La lineal de la 3.2 calcula cada salida con un solo acumulador: cada suma espera a la anterior (\textasciitilde{}4 ciclos de latencia), y el compilador no puede reordenarlas para usar SIMD sin cambiar el resultado en float. CPU-seq y CPU-mt son filas de la tabla principal frente a la GPU, y Colab, la máquina de medición (ADR-016), tiene 1 núcleo físico con 2 hilos de hardware.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{linear} calcula bloques de 4 filas \ensuremath{\times} 4 salidas con 16 acumuladores independientes: el procesador avanza 16 cadenas de sumas a la vez y cada peso leído sirve a 4 filas. Cada acumulador suma en el mismo orden que la versión directa, que queda como \texttt{linear\_\allowbreak{}reference}: el resultado es \textbf{idéntico bit a bit}. El proyecto compila en modo ISO (\texttt{CMAKE\_\allowbreak{}CXX\_\allowbreak{}EXTENSIONS OFF}), en el que GCC no fusiona multiplicación y suma (\texttt{-ffp-contract=off}), así que los dos caminos redondean igual.
+\item CPU-mt: con un \texttt{ThreadPool}, la lineal reparte rangos de salidas (múltiplos de 16 floats, una línea de caché) para todas las filas, y la atención reparte los pares (consulta, cabeza). Cada valor lo calcula un solo hilo en el mismo orden: el resultado no depende del número de hilos. \texttt{CpuEngine(pesos,\allowbreak{} pool)} y \texttt{tinyllm\_\allowbreak{}generate --threads N}.
+\item LayerNorm, la convolución, GELU y las sumas residuales siguen en un hilo: son O(N\ensuremath{\cdot}d) frente a O(N\ensuremath{\cdot}d\textsuperscript{2}) de las lineales.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Repartir filas entre hilos: en el decode hay una sola fila y los demás hilos no tendrían trabajo.
+\item Repartir un mismo producto punto entre hilos (reducción paralela): cambia el orden de las sumas, el resultado deja de ser reproducible entre números de hilos, y exige sincronizar cada salida.
+\item \texttt{-ffast-math} o acumuladores parciales a lo largo de k: el compilador vectorizaría, pero el resultado cambiaría con el compilador y las opciones; la referencia de los kernels perdería su valor.
+\item Dejar CPU-seq sin optimizar: la comparación con la GPU exageraría la ventaja de la GPU.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Las pruebas exigen igualdad exacta (tiling frente a la referencia en formas con bordes; 2, 3 y 4 hilos frente a 1 en la lineal, la atención y el motor completo), no una tolerancia. Cuatro mutaciones (suma en otro orden, una salida o una fila sin calcular, un par de la atención saltado) las hacen fallar; cruzar consulta y cabeza en el reparto no, porque recorre los mismos pares en otro orden (mutante equivalente).
+\item \texttt{bench\_\allowbreak{}engine\_\allowbreak{}cpu} mide la referencia, CPU-seq y CPU-mt en la misma sesión, para separar el efecto del tiling del de los hilos (EXP-012).
+\item El orden de las sumas de la CPU sigue siendo el más simple (k creciente): es la referencia natural de los kernels de la etapa 4.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-024: Kernels naive y tolerancia GPU frente a CPU por elemento}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} la etapa 4 lleva a la GPU cada operación de \texttt{ops.\allowbreak{}h}. La primera versión de cada kernel es la base con la que se miden las optimizaciones de la 4.3 (GPU-naive en la tabla del informe), así que debe ser correcta y directa. La GPU no puede reproducir bit a bit a la CPU: las reducciones en paralelo suman en otro orden, y nvcc fusiona \texttt{acc += a * b} en una FMA (un solo redondeo), que g++ no usa en modo ISO (ADR-023). Hace falta una tolerancia, y una global fija (atol/rtol) es arbitraria: demasiado laxa para una suma elemento a elemento y demasiado estricta cuando los términos de un producto punto se cancelan.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{tinyllm:\allowbreak{}:\allowbreak{}engine:\allowbreak{}:\allowbreak{}gpu} (\texttt{ops\_\allowbreak{}gpu.\allowbreak{}h}, \texttt{ops\_\allowbreak{}gpu.\allowbreak{}cu}): las mismas firmas que \texttt{cpu:\allowbreak{}:\allowbreak{}} sobre punteros de la GPU, más un \texttt{cudaStream\_\allowbreak{}t}; cada función valida en el host como la de CPU, lanza y vuelve sin esperar. El motor GPU de la 4.2 llama a las mismas funciones en el mismo orden.
+\item Reparto: un hilo por elemento en \texttt{embed}, \texttt{add}, \texttt{gelu} y la convolución (acceso coalescente); un bloque de 256 hilos por fila en LayerNorm, con reducción en árbol en memoria compartida y dos pasadas como en la CPU; un hilo por salida en \texttt{linear}; un bloque de 128 hilos por par (consulta, cabeza) en la atención, con las puntuaciones de las claves visibles en memoria compartida dinámica (hasta 8192 claves, 32 KB) y las tres fases de la CPU.
+\item Funciones matemáticas de precisión completa (\texttt{expf}, \texttt{erff}, \texttt{1.\allowbreak{}0f /\allowbreak{} sqrtf}), no las intrínsecas rápidas, para no sumar otra diferencia a la del orden. FMA activada (lo normal en nvcc).
+\item Tolerancia por elemento: \textbar{}GPU \ensuremath{-} CPU\textbar{} \ensuremath{\le} c \ensuremath{\cdot} \ensuremath{\surd}k \ensuremath{\cdot} \ensuremath{\varepsilon} \ensuremath{\cdot} magnitud (\texttt{rounding\_\allowbreak{}bound} y \texttt{compare\_\allowbreak{}with\_\allowbreak{}bounds} en \texttt{compare.\allowbreak{}h}), con \ensuremath{\varepsilon} = 2\textsuperscript{\ensuremath{-}}\textsuperscript{2}\textsuperscript{3}, c = 8, k el largo de la reducción y la magnitud el tamaño de lo que se sumó: \ensuremath{\Sigma}\textbar{}x\ensuremath{\cdot}w\textbar{} + \textbar{}b\textbar{} en la lineal y la convolución; \textbar{}w\textbar{}\ensuremath{\cdot}(\textbar{}\ensuremath{\hat{x}}\textbar{} + media(\textbar{}x\textbar{})\ensuremath{\cdot}inv\_std) + \textbar{}b\textbar{} en LayerNorm; \ensuremath{\Sigma} p\ensuremath{\cdot}\textbar{}v\textbar{}\ensuremath{\cdot}(1 + 2\ensuremath{\cdot}S) en la atención, con k = head\_dim + claves visibles y S la mayor \ensuremath{\Sigma}\textbar{}q\ensuremath{\cdot}k\textbar{}\ensuremath{\cdot}escala; (\textbar{}x\textbar{} + \textbar{}y\textbar{}) en GELU; cota 0 (igualdad exacta) en \texttt{embed} y \texttt{add}, que hacen una sola suma en los dos lados.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Una tolerancia global (por ejemplo 1e-4): sin justificación por operación; con cancelación, una rtol relativa al resultado rechaza errores de redondeo normales (la prueba de LayerNorm con media 1000 da un error relativo de 1 \% frente al resultado y usa menos del 1 \% de su cota).
+\item Forzar en la GPU el orden de suma de la CPU y desactivar la FMA (\texttt{--fmad=false}) para volver a la igualdad bit a bit: kernels artificiales, más lentos que lo que se mide en la 4.3, y la 4.3 lo rompería igual.
+\item \texttt{linear} con un warp por salida (lectura coalescente de W y reducción con shuffles): ya es una optimización. El hilo por salida lee W con paso \texttt{in} entre hilos vecinos (no coalescente) a propósito: es la línea base que el tiling de la 4.3 debe mejorar, y ncu lo mostrará.
+\item Atención con un hilo por par (consulta, cabeza): en el decode serían 4–16 hilos para toda la GPU. Con la matriz de puntuaciones en memoria global: 268 MB por capa con contexto 2048 y 16 cabezas.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item \texttt{test\_\allowbreak{}ops\_\allowbreak{}gpu}: 17 pruebas (14 en la emulación; las 3 de tamaño real, con d = 1024, K = 4096 y contexto 2048, solo en la T4). Cada una imprime su margen error/cota, que el notebook 09 reúne. En la emulación (mismo orden que la CPU para la lineal y sin FMA) los errores son 0 o casi; las reducciones en árbol de LayerNorm y la atención usan menos del 3 \% de la cota.
+\item La cota no tapa errores de significado: 13 mutantes típicos (posición del embedding, filtro invertido, historia ignorada, reducción sin el último paso, varianza con d \ensuremath{-} 1, W traspuesta, última salida sin calcular, ventana corrida en uno, consulta que no se ve a sí misma, softmax sin normalizar, sin escala, GELU con tanh, asignar en vez de sumar) hacen fallar las pruebas (\texttt{scripts/\allowbreak{}mutation}, objetivo \texttt{ops\_\allowbreak{}gpu}).
+\item \texttt{DeviceBuffer} pasa a \texttt{include/\allowbreak{}tinyllm/\allowbreak{}common/\allowbreak{}device\_\allowbreak{}buffer.\allowbreak{}h} (se puede mover, con \texttt{upload}/\texttt{download}): lo usan el BPE en GPU, las pruebas y el motor GPU.
+\item Límite de la atención naive: 8192 claves visibles por consulta (std::invalid\_argument por encima); el modelo más grande usa 2048. La atención fusionada de la 4.3 no guarda todas las puntuaciones.
+\item Un token fuera del vocabulario no se valida en la GPU (habría que copiar los tokens al host): \texttt{embed} escribe una fila de NaN en lugar de leer fuera del arreglo, y el motor valida los tokens antes de subirlos.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-025: Motor GPU con interfaz espejo de la CPU}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} con los kernels de ADR-024 hay que armar el forward completo en la GPU: pesos y caché KV en la memoria del dispositivo, prefill y decode, y una forma de validarlo contra PyTorch y medirlo. Quedaban dos pasos del forward de la CPU fuera de \texttt{ops.\allowbreak{}h} (copiar las últimas filas a la historia de la convolución y escribir K y V en la caché), escritos con \texttt{memcpy} dentro de \texttt{CpuEngine}; en la GPU tienen que ser kernels, y sin gemelo CPU no se pueden probar por separado.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{GpuEngine} y \texttt{GpuKvCache} (\texttt{engine\_\allowbreak{}gpu.\allowbreak{}h}, \texttt{engine\_\allowbreak{}gpu.\allowbreak{}cu}) con la misma interfaz que \texttt{CpuEngine} y \texttt{KvCache}: \texttt{prefill}, \texttt{decode\_\allowbreak{}step}, \texttt{generate\_\allowbreak{}greedy}, \texttt{continue\_\allowbreak{}greedy} y un alias \texttt{Engine:\allowbreak{}:\allowbreak{}Cache}. Código genérico como \texttt{tinyllm\_\allowbreak{}generate} es una plantilla sobre el motor y no duplica nada (\texttt{--device cpu\textbar{}gpu}).
+\item El forward es el de la CPU línea por línea, con \texttt{gpu:\allowbreak{}:\allowbreak{}} en lugar de \texttt{cpu:\allowbreak{}:\allowbreak{}}. \texttt{update\_\allowbreak{}conv\_\allowbreak{}history} y \texttt{store\_\allowbreak{}kv} pasan a ser operaciones de \texttt{ops.\allowbreak{}h} con su kernel (un hilo por columna de la historia, que recorre las filas hacia adelante y no pisa nada que vaya a leer; un hilo por elemento de K y V).
+\item Pesos subidos una vez en el constructor, en un solo búfer con el mismo layout que \texttt{weights.\allowbreak{}bin} (\texttt{WeightsLayout}). La cabecera pública no incluye CUDA: los búferes viven en una estructura privada (patrón pimpl), así que \texttt{tinyllm\_\allowbreak{}generate} y las pruebas compilan igual sin \texttt{nvcc}.
+\item Todo en el stream por defecto, sin sincronizar entre kernels. Los logits de la última fila se copian al host (4 KB con V = 1024): la copia es la única espera y devuelve el error de cualquier kernel anterior. El argmax se hace en el host; \texttt{device\_\allowbreak{}logits()} deja los logits en la GPU para el muestreo de la etapa 5.
+\item Validación en dos niveles: \texttt{test\_\allowbreak{}engine\_\allowbreak{}gpu} contra \texttt{CpuEngine} en modelos diminutos (mismo token en cada paso, \emph{teacher forcing}, para comparar logits sin depender de un casi empate), y el notebook 09 contra PyTorch con las 5 exportaciones y el criterio de la CPU (1e-3 absoluto; margen top-2 si el greedy difiere).
+\item \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu}: la lineal naive aislada y el prefill y el decode de punta a punta, con eventos CUDA y las formas de \texttt{bench\_\allowbreak{}engine\_\allowbreak{}cpu}. Es la línea base GPU-naive de la 4.3.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Una clase base abstracta \texttt{Engine} con métodos virtuales: hace falta cuando se elige el motor en tiempo de ejecución desde muchos lugares; aquí basta una plantilla y un \texttt{if} en \texttt{main}, y el servidor de la etapa 6 usará un solo motor.
+\item Argmax en la GPU (reducción) para no copiar los logits: ahorra 4 KB por token, pero la etapa 5 trae el muestreo en GPU, que reemplaza ese paso. Hoy la copia también es el punto de sincronización y de error.
+\item Streams propios y CUDA Graphs para reducir el costo de lanzar unos 80 kernels por token: son optimizaciones (4.3), y primero hay que medir cuánto pesa ese costo.
+\item Mantener la copia a la historia y a la caché con \texttt{cudaMemcpy2D}: no existe en la emulación, y un kernel con gemelo CPU se prueba igual que los demás.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item \texttt{test\_\allowbreak{}ops}: +3 pruebas de los dos gemelos CPU; \texttt{test\_\allowbreak{}ops\_\allowbreak{}gpu}: +2 (igualdad exacta, son copias); \texttt{test\_\allowbreak{}engine\_\allowbreak{}gpu}: 6 (prefill de 1, 5 y 12 tokens y decode hasta llenar el contexto, ventana deslizante, bloques parciales con d = 48, parada del greedy, reinicio de la caché, entradas inválidas). En la emulación, el peor error contra la CPU es 6e-7.
+\item Mutantes nuevos (\texttt{scripts/\allowbreak{}mutation}, objetivo \texttt{engine\_\allowbreak{}gpu} y los de los dos kernels): historia actualizada antes de la convolución, K y V en la posición 0, pesos de la capa 0 en todas, residual olvidado, historia sin borrar al reiniciar, logits de la primera fila. Con ellos, los cuatro objetivos del motor suman 43 mutantes, y las pruebas detectan los 43.
+\item La caché K/V no se borra al reiniciar: solo se leen posiciones ya escritas. La historia de la convolución sí se pone en cero, porque el primer token la lee.
+\item Un token fuera del vocabulario se rechaza en el host antes de subirlo (ADR-024).
+\end{itemize}
+\end{itemize}
+\subsection{ADR-026: Versiones de la lineal según las filas, conservando la naive}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} EXP-016 midió que la lineal es casi todo el tiempo del motor GPU, con dos problemas distintos. Con 1 fila (el decode) hay solo \texttt{out} hilos y cada uno recorre su producto punto en serie: \textasciitilde{}190 ns por elemento de la entrada, la latencia de memoria sin ocultar. Con 256 filas (el prefill) hay hilos de sobra, pero la lectura de W no es coalescente y se queda en 53–61 GFLOP/s. Un solo kernel no resuelve bien los dos. Además, para medir cada optimización hace falta la versión anterior en la misma sesión de Colab, porque los tiempos de sesiones distintas no se comparan.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Varias versiones de la lineal en \texttt{ops\_\allowbreak{}gpu.\allowbreak{}h}, todas con la firma de \texttt{cpu:\allowbreak{}:\allowbreak{}linear}: \texttt{linear\_\allowbreak{}naive} (la de la 4.1, un hilo por salida) y \texttt{linear\_\allowbreak{}warp} (4.3a: un warp por salida; los 32 carriles se reparten k de 32 en 32, leen W y x de forma coalescente y suman con 5 pasos de \texttt{\_\allowbreak{}\_\allowbreak{}shfl\_\allowbreak{}down\_\allowbreak{}sync}). \texttt{gpu:\allowbreak{}:\allowbreak{}linear} elige la versión según la forma; en la 4.3a usa el warp por salida en todas las filas, y el umbral con los mosaicos de la 4.3b sale del barrido de filas de \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu}.
+\item \texttt{GpuEngine} recibe \texttt{GpuKernels:\allowbreak{}:\allowbreak{}naive \textbar{} optimized} (por defecto optimizado): el modo naive usa \texttt{linear\_\allowbreak{}naive}, así \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu} mide el motor de la 4.2 y el optimizado en la misma sesión.
+\item Cada versión se prueba contra \texttt{cpu:\allowbreak{}:\allowbreak{}linear} con la cota de ADR-024 (solo cambia el orden de las sumas) y \texttt{test\_\allowbreak{}engine\_\allowbreak{}gpu} prueba el motor en los dos modos.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Reemplazar el kernel naive: más simple, pero la tabla GPU-naive frente a GPU-optimizado quedaría con números de sesiones distintas.
+\item Un bloque por salida con reducción en memoria compartida: también da paralelismo al decode, pero con 256 hilos por salida el bucle de cada hilo es de 1–16 pasos (in de 256 a 4096) y la reducción con barreras pesa más que el trabajo. Un warp no necesita barreras de bloque.
+\item Varias salidas por warp, o lecturas de 16 bytes (\texttt{float4}): más rendimiento posible, pero más casos de borde (in no múltiplo de 4, alineación). Quedan como un paso medible si el warp por salida no alcanza el piso del ancho de banda.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item 3 versiones en cada prueba de la lineal (naive, warp y la que elige \texttt{gpu:\allowbreak{}:\allowbreak{}linear}), con un caso nuevo de in = 5 (la mayoría de los carriles no suma nada). Mutantes del warp: falta el último paso del shuffle, carriles que saltan de a 16, cualquier carril escribe, el último bloque calcula salidas de más (este último escribe fuera del búfer: en la emulación la prueba se cae, y en la T4 lo detecta memcheck). Los objetivos GPU suman 25 mutantes, y las pruebas detectan los 25.
+\item Ya no hay igualdad bit a bit con la CPU en la lineal (la naive sumaba en el mismo orden): el peor caso en la emulación usa el 3,8 \% de la cota.
+\item En la emulación el warp por salida lanza 32 veces más hilos del sistema: \texttt{test\_\allowbreak{}engine\_\allowbreak{}gpu} pasa de \textasciitilde{}60 a \textasciitilde{}225 s, dentro del límite de 600 s por prueba. En la GPU no hay tal costo.
+\item El modo naive del motor no se distingue del optimizado en las pruebas de corrección (los dos dan lo mismo); lo que los separa es la medición.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-027: Cómo se perfila un kernel: ncu con región marcada}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado; el tiempo por kernel pasa a nsys en ADR-030 (ncu queda para los contadores)
+\item \textbf{Contexto:} los eventos CUDA (ADR-009) dan el tiempo de una fase entera, no por qué tarda ni qué kernel pesa. EXP-016 dejó dos hipótesis (latencia sin ocultar en el decode, lectura no coalescente en el prefill) que solo los contadores de hardware confirman, y no se sabe cuánto pesan la atención, LayerNorm y el costo de lanzar.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{Contadores de la lineal:} ncu sobre \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu --warmup 0 --runs 1} filtrando los kernels \texttt{linear}: una ejecución por forma, filas y versión, con métricas elegidas (duración, ciclos activos de los SM, ocupación lograda, sectores por pedido, bytes útiles por sector, bytes y \% del pico de la DRAM, aciertos de L2, esperas por memoria por instrucción).
+\item \textbf{Tiempo por kernel:} \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu --profile prefill\textbar{}decode} hace una corrida de calentamiento y una sola corrida de la fase entre \texttt{cudaProfilerStart} y \texttt{cudaProfilerStop}; \texttt{ncu --profile-from-start off} mide solo esa región, con una sola métrica (la duración), así cada kernel se ejecuta una vez. Se suma por tipo de kernel y se compara con el tiempo del bench: la diferencia es lo que no es kernel.
+\item Siempre \texttt{--clock-control none}: por defecto ncu fija los relojes en su frecuencia base, y sus duraciones no serían comparables con el bench.
+\item Las tablas de tiempos del informe siguen saliendo del bench (eventos CUDA, mediana); ncu explica, no mide.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item nsys con rangos NVTX: da la línea de tiempo completa, incluidos los huecos entre kernels, pero no los contadores. Llega en la 4.4 junto con NVTX.
+\item Eventos CUDA alrededor de cada kernel dentro del motor: mide en la misma corrida, pero agrega una sincronización por kernel y cambia lo que se mide.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item El notebook 09 (sección 6) guarda los CSV crudos de ncu en \texttt{results/\allowbreak{}raw/\allowbreak{}\textless{}sello\textgreater{}/\allowbreak{}ncu/\allowbreak{}}.
+\item Los nombres de algunas métricas cambian entre versiones de ncu: la celda quita la que no existe, lo informa y sigue.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-028: Lineal con mosaicos en memoria compartida para el prefill}
+\begin{itemize}
+\item \textbf{Fecha:} 14 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} con el warp por salida (ADR-026), el decode quedó limitado por el ancho de banda (W a \textasciitilde{}240 GB/s, EXP-018), pero el prefill no: con 256 filas y d = 1024 el warp por salida lee W 295 veces desde la DRAM, con 1,7 \% de aciertos en L2, y rinde 135 GFLOP/s (EXP-017). W (12,6 MB) no cabe en L2 (4 MB): cuando la siguiente fila de x la necesita, ya salió de la caché. La lineal es el 66–98 \% de los kernels del prefill.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Dos versiones más de la lineal, con la firma de las otras: \texttt{linear\_\allowbreak{}tiled} (un bloque de 1024 hilos por mosaico de 32 \ensuremath{\times} 32 de la salida, trozos de k de 32, una salida por hilo) y \texttt{linear\_\allowbreak{}tiled4x4} (un bloque de 256 hilos por mosaico de 64 \ensuremath{\times} 64, trozos de k de 16, 4 \ensuremath{\times} 4 salidas por hilo con sus valores de x y W en registros). Los trozos de x y de W se copian a memoria compartida con lecturas coalescentes; cada valor copiado sirve a todo un lado del mosaico, así W se lee rows / 64 veces en lugar de rows.
+\item Las matrices compartidas llevan una columna de relleno (33 o 65 floats por fila), para que las lecturas de un warp caigan en bancos distintos.
+\item Cada salida suma k en orden creciente, como \texttt{cpu:\allowbreak{}:\allowbreak{}linear}. Los bordes se cargan como ceros y todos los hilos recorren los mismos trozos de k, así nadie sale antes de una barrera.
+\item \texttt{gpu:\allowbreak{}:\allowbreak{}linear} usa \texttt{linear\_\allowbreak{}tiled4x4} o el warp por salida según \texttt{linear\_\allowbreak{}uses\_\allowbreak{}tiles(rows,\allowbreak{} in,\allowbreak{} out)}: mosaicos desde \textbf{16 filas si W (in \ensuremath{\cdot} out floats) ocupa más de la mitad de la caché L2} y desde \textbf{128 si ocupa como mucho la mitad}. La mitad, y no la L2 entera, porque la L2 también guarda x, y y los datos de otros kernels: con el límite en la L2 entera, la proyección de salida de d = 1024 (W de 4 MB, exactamente la L2 de la T4) pasó al warp con 64 filas y el prefill del 154 M empeoró de 16,9 a 20,0 ms. Las mediciones solo fijan los extremos (\ensuremath{\le} 1 MB se comporta como si cupiera; 4 MB, no); la forma de 4 MB se agregó al barrido para medirla directamente. Medida aislada, esa forma (\texttt{o d1024}) cruza recién en 64 filas: con 16–32 filas los mosaicos tardan hasta 2,2 veces más (0,134 contra 0,061 ms). Se mantiene igual el límite en la mitad de la L2, porque dentro del motor el resultado es el contrario: con esa W en el warp, el prefill de 64 tokens del 154 M empeoró un 18 \% (la L2 la comparten los demás kernels, y el bench aislado la tiene para ella sola). El costo aceptado: hasta \textasciitilde{}0,07 ms por capa en prompts de 16–63 tokens del modelo de d = 1024. \emph{Split-K} quitaría ese costo de raíz (los mosaicos pierden con pocas filas por lanzar pocos bloques). El tamaño de la L2 se lee de la GPU (\texttt{cudaDevAttrL2CacheSize}); en la emulación, y si CUDA no lo informa, se usa el de la T4 (4 MB), para que el camino elegido sea el mismo en los dos modos.
+\item Por qué esa regla (EXP-019): el diseño preveía un umbral fijo (16, provisional), pero el barrido en la T4 dio que los mosaicos ganan desde 8–16 filas con W de 12,6–16,8 MB y desde 32–256 con W de \textasciitilde{}1 MB. El warp por salida solo sufre cuando relee W desde la DRAM, y eso pasa cuando W no cabe en L2; si cabe, aguanta muchas filas. Una regla basada en esa causa vale también para formas no medidas (d = 512 o 768); una tabla de umbrales por forma ajustaría mejor las 5 medidas pero no diría nada de las demás. Con 128 filas, fc2 de d = 256 todavía pierde un 7 \% (0,122 contra 0,114 ms): se acepta a cambio de una regla de dos números.
+\item Las cuatro versiones se conservan y se miden en la misma sesión, como en ADR-026.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Solo la versión de 64 \ensuremath{\times} 64 con bloqueo en registros: menos código, pero sin el paso intermedio no se ve cuánto aporta la memoria compartida y cuánto el bloqueo en registros.
+\item Mosaicos más grandes (128 \ensuremath{\times} 128, 8 \ensuremath{\times} 8 por hilo, lecturas \texttt{float4}): más rendimiento en matrices grandes, pero el prefill del 154 M (64 filas) tendría aún menos bloques para 40 SM, y \texttt{float4} exige \texttt{in} múltiplo de 4 y punteros alineados. Queda como paso medible si EXP-019 lo justifica.
+\item cuBLAS: fuera de alcance; el motor no usa bibliotecas de álgebra lineal, para que cada kernel tenga su gemelo CPU y su prueba.
+\item \emph{Split-K} (repartir k entre varios bloques y sumar los parciales): ataca la causa de que los mosaicos pierdan con pocas filas, que es lanzar pocos bloques (fc2 de d = 256: 4 bloques para 40 SM, ocupación del 25 \%, EXP-019). Necesita un segundo kernel o sumas atómicas y cambia el orden de las sumas; queda como idea medible para después, no para este PR.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item En la emulación los mosaicos dan el resultado de la CPU bit a bit (mismo orden de suma, sin FMA). En la T4 la diferencia es solo la FMA, dentro de la cota de ADR-024.
+\item Prueba nueva con formas que no son múltiplos de ningún mosaico, otra justo en el umbral y una del motor con un prompt de \texttt{kTiledMinRows} + 4 tokens, que pasa por los mosaicos en el prefill y vuelve al warp en el decode.
+\item Mutantes de los mosaicos: W con la fila de x, x sin la guarda de k, k que avanza dos trozos, filas de x equivocadas en los registros, trozo de W desde la fila del mosaico, sesgo de la primera salida. Falta una barrera no se incluye como mutante: en la emulación el error depende del orden de los hilos y no siempre aparece; lo cubren racecheck y synccheck en la T4. La regla es una función pública (\texttt{linear\_\allowbreak{}uses\_\allowbreak{}tiles}) con su propia prueba en los dos umbrales, así que sus mutantes sí se detectan (umbrales intercambiados, W que cabe si ocupa toda la L2, una fila de más). Con ellos, \texttt{ops\_\allowbreak{}gpu} suma 28 mutantes y las pruebas detectan los 28; el de las filas de x equivocadas solo lo detecta la prueba de bordes nueva, porque con 5 filas o menos la fila equivocada también es un relleno de ceros.
+\item La prueba del motor con prompt largo usa 132 tokens: las W del modelo diminuto caben en L2.
+\end{itemize}
+\item \textbf{Actualización (16 dic, EXP-023):} desde EXP-022 el warp por salida agrupa los warps de una misma salida y lee W una vez para todas las filas, así que aguanta más filas. Nuevo barrido en la T4 (warp frente a \texttt{tiled4x4}): los mosaicos ganan desde \textbf{32 filas} en qkv de d = 1024 y desde \textbf{48} en fc2 y en la proyección de salida; con 16 filas el warp es 1,7–2,5\ensuremath{\times} más rápido. El umbral de W grande pasa de 16 a \textbf{32} filas (con 32, la suma de las tres formas empata entre las dos versiones). El de W chica (128) no cambia. Con pocas filas, \texttt{tiled4x4} pierde por lanzar pocos bloques (fc2: 16 bloques de 64 \ensuremath{\times} 64 para 40 SM, 0,77 ms con 1 fila o con 128); split-K sigue siendo la solución de fondo.
+\end{itemize}
+\subsection{ADR-029: Atención del decode con las claves repartidas (split-K)}
+\begin{itemize}
+\item \textbf{Fecha:} 16 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} tras la 4.3b, la atención es el 55–56 \% de los kernels del decode del modelo entrenado (EXP-017, EXP-019). El kernel naive lanza un bloque por (consulta, cabeza): en el decode, 4 bloques (entrenado) o 16 (154 M) para 40 SM, el mismo problema de paralelismo que tenía la lineal. Además guarda todas las puntuaciones en memoria compartida, de ahí el límite de 8192 claves.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \texttt{attention\_\allowbreak{}split}: las claves visibles se reparten en trozos de \texttt{kAttentionSplitKeys} = 32; un warp (bloque de 32 hilos) por (trozo, consulta, cabeza). Por cada clave, los 32 carriles se reparten las columnas de q\ensuremath{\cdot}k (fila de K leída de forma coalescente) y suman con \texttt{\_\allowbreak{}\_\allowbreak{}shfl\_\allowbreak{}xor\_\allowbreak{}sync}. \textbf{Softmax en línea:} el warp lleva m (máximo), l (\ensuremath{\Sigma} exp(s \ensuremath{-} m)) y o (\ensuremath{\Sigma} exp(s \ensuremath{-} m)\ensuremath{\cdot}v); con un máximo nuevo reescala lo acumulado por exp(m\_viejo \ensuremath{-} m\_nuevo). No guarda puntuaciones: no hay límite de claves.
+\item \texttt{attention\_\allowbreak{}combine}: une los trozos con w\_s = exp(m\_s \ensuremath{-} M): salida = \ensuremath{\Sigma} w\_s\ensuremath{\cdot}o\_s / \ensuremath{\Sigma} w\_s\ensuremath{\cdot}l\_s.
+\item \texttt{gpu:\allowbreak{}:\allowbreak{}attention} usa split-K con hasta \texttt{kAttentionSplitMaxQueries} = 8 consultas (el decode y prompts muy cortos) y el kernel naive en el prefill. El motor naive usa siempre \texttt{attention\_\allowbreak{}naive} (línea base).
+\item El búfer de trabajo de los parciales (o, m, l por trozo) lo reserva \texttt{GpuEngine} una vez, para el peor caso: un \texttt{cudaMalloc} dentro del forward sincronizaría la GPU en cada token.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Además, prefill fusionado con mosaicos de consultas (tipo FlashAttention): reduce la relectura de K y V en el prefill largo (la atención es el 67 \% del prefill de 1024 tokens del 154 M). \textbf{Se recorta} por calendario: el decode es lo que usa el servidor en cada token, y el prefill naive ya está validado. Queda como trabajo futuro; mientras, el prefill conserva el límite de 8192 claves (ningún modelo pasa de 2048).
+\item Un bloque de 4 warps por trozo con reducción en memoria compartida: más trabajo por bloque, pero barreras y una reducción más; con 1 warp por bloque no hay \texttt{\_\allowbreak{}\_\allowbreak{}syncthreads}.
+\item Puntuaciones del trozo en memoria compartida y un solo exp por trozo: menos exp, más código; en el decode el costo está en leer K y V.
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Las pruebas de la atención corren las tres entradas (naive, split, \texttt{attention}) contra la CPU con la cota de ADR-024, con casos de 1 clave, \texttt{head\_\allowbreak{}dim} que no es múltiplo de 32, \texttt{head\_\allowbreak{}dim} = 128 y 8492 claves (más que el límite de la naive).
+\item El orden de las sumas cambia (por trozos y con reescalados); en la emulación el peor caso usa el 1 \% de la cota.
+\end{itemize}
+\end{itemize}
+\subsection{ADR-030: Línea de tiempo con nsys y marcas NVTX}
+\begin{itemize}
+\item \textbf{Fecha:} 16 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} los tiempos por kernel de ncu suman más que el bench (P-013): ncu detiene la GPU entre kernels y el reloj baja (\textasciitilde{}800 MHz en el decode, frente a 1590).
+\item \textbf{Decisión:}
+\begin{itemize}
+\item Tiempo por kernel con \textbf{nsys} (\texttt{--capture-range=cudaProfilerApi} sobre \texttt{bench\_\allowbreak{}engine\_\allowbreak{}gpu --profile}): registra inicio y fin de cada kernel sin detener la GPU. ncu queda para los contadores de hardware (ADR-027).
+\item Marcas \textbf{NVTX} en \texttt{GpuEngine} (\texttt{prefill}, \texttt{decode}, \texttt{capa}, \texttt{logits}) con \texttt{TINYLLM\_\allowbreak{}NVTX\_\allowbreak{}RANGE} (\texttt{common/\allowbreak{}nvtx.\allowbreak{}h}): un objeto local que hace push al crearse y pop al destruirse. NVTX3 es solo cabeceras y viene con el CUDA Toolkit; en la emulación la macro no hace nada.
+\end{itemize}
+\item \textbf{Alternativas:} eventos CUDA por kernel dentro del motor (agrega sincronizaciones y cambia lo que se mide); seguir con ncu y escalar por el reloj (supone que el tiempo es proporcional al reloj, falso en kernels limitados por memoria).
+\item \textbf{Consecuencias:} el notebook 09 (sección 7) guarda los \texttt{.\allowbreak{}nsys-rep} en Drive para abrirlos en Nsight Systems, y compara la suma de los kernels con el bench.
+\end{itemize}
+\subsection{ADR-031: Muestreo con un sorteo dado por el host y orden bitónico en la GPU}
+\begin{itemize}
+\item \textbf{Fecha:} 16 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} la etapa 5 elige el siguiente token con greedy, temperatura, top-k y top-p, en CPU y en GPU, reproducible con una semilla. Top-k y top-p necesitan los logits ordenados y su masa acumulada; el vocabulario es de 1024.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{Una sola definición} para las dos versiones (\texttt{sampling.\allowbreak{}h}): T \textless{}= 0 es greedy; e = exp((l \ensuremath{-} máx)/T); orden por e descendente y, ante un empate, índice ascendente; top-k toma los K primeros; top-p, sobre la distribución de los K, deja la posición r si la masa de las anteriores es menor que p (la regla de \texttt{bench\_\allowbreak{}torch.\allowbreak{}py}); el token es el primero cuya masa acumulada supera u \ensuremath{\cdot} M.
+\item \textbf{El número aleatorio lo da el host:} \texttt{uniform(seed,\allowbreak{} step)} con splitmix64, 24 bits. Es una función pura: la CPU y la GPU sortean con el mismo u y la misma semilla repite el texto. Generar números en la GPU (cuRAND o un generador por hilo) daría secuencias distintas en cada lado y no se podría comparar token por token.
+\item \textbf{GPU, un bloque de 256 hilos por fila:} máximo con una reducción, orden bitónico de (e, índice) en memoria compartida (la fila completa cabe: hasta 2048 tokens, 24 KB), masa acumulada con un scan por trozos y de Hillis–Steele, y conteos con reducciones (el prefijo que queda y la posición elegida). Greedy usa un kernel aparte con una reducción del máximo.
+\item \textbf{Tolerancia:} el mismo token. Como la GPU suma la masa acumulada en otro orden, solo se acepta otro token si u \ensuremath{\cdot} M (o el corte de top-p) cae a menos de 1e-5 de un límite; la prueba lo comprueba en double.
+\item Con \texttt{--device gpu}, \texttt{tinyllm\_\allowbreak{}generate} sortea con el kernel sobre los logits que ya están en la GPU y baja un solo entero.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Selección parcial (top-k con un montículo, o umbral por búsqueda binaria sobre los logits) en lugar del orden completo: menos trabajo, pero top-p necesita la masa en orden y para 1024 tokens el orden completo cuesta 55 pasos con barrera.
+\item Radix sort o CUB: más rápido en filas largas, pero el muestreo no usa bibliotecas y para 1024 elementos el bitónico en memoria compartida es lo más simple.
+\item Muestrear siempre en la CPU (bajar los logits): con una fila cuesta lo mismo, pero en un lote de 64 filas la copia y el orden secuencial crecen con el lote.
+\end{itemize}
+\item \textbf{Consecuencias:} marca NVTX \texttt{sample} en el lanzador. Pruebas: 10 de CPU (definición, frecuencias de 200 000 sorteos contra la softmax con temperatura, semilla) y 4 de GPU contra CPU. El servidor (etapa 6) usa los mismos parámetros para todas las peticiones de un lote.
+\end{itemize}
+\subsection{ADR-032: Servidor con un planificador dueño del motor y decode en lote real en la GPU}
+\begin{itemize}
+\item \textbf{Fecha:} 16 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} la etapa 6 atiende peticiones de varios clientes a la vez. La GPU tiene un solo contexto y el motor guarda estado (búferes, cachés): si varios hilos lanzaran kernels sin orden, se pisarían. Además, el decode de una secuencia en la T4 es casi todo costo fijo (EXP-018: 0,68 ms por token, decenas de lanzamientos y la lectura de los pesos), así que atender las peticiones de a una desperdicia la GPU.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{Un solo hilo planificador es dueño del motor} (la estructura de \texttt{server\_\allowbreak{}example/\allowbreak{}tiny\_\allowbreak{}server.\allowbreak{}cpp}). Los clientes llaman a \texttt{submit} desde cualquier hilo: la petición entra en una cola protegida por un mutex, se avisa a una variable de condición y el cliente recibe un \texttt{std:\allowbreak{}:\allowbreak{}future}. El planificador espera en la variable de condición solo cuando no tiene nada que hacer (sin espera activa).
+\item \textbf{Batching continuo:} en cada vuelta, el planificador admite de la cola tantas peticiones como lugares libres haya (tokeniza y hace el prefill, que ya sortea el primer token), da \textbf{un paso de decode para todo el lote} y completa las peticiones terminadas (\texttt{promise.\allowbreak{}set\_\allowbreak{}value}), liberando su lugar. Las peticiones entran y salen entre pasos.
+\item \textbf{Decode en lote real:} \texttt{GpuEngine:\allowbreak{}:\allowbreak{}decode\_\allowbreak{}batch} procesa las B filas en un solo forward. Las lineales y las LayerNorm ven B filas (los pesos se leen una vez por paso, no una por secuencia); embed, convolución, historia, \texttt{store\_\allowbreak{}kv} y atención usan kernels \textbf{por filas} (\texttt{*\_\allowbreak{}rows}): cada fila tiene su caché y su posición, pasadas como tablas de punteros en la GPU. La atención por filas reutiliza el trozo split-K de ADR-029 (una función de dispositivo común). Cada kernel tiene su gemelo CPU en \texttt{ops.\allowbreak{}h} y una prueba que los compara.
+\item \textbf{\texttt{BatchEngine}} separa al servidor del dispositivo: \texttt{CpuBatchEngine} (CpuEngine, recorre las filas una por una) y \texttt{GpuBatchEngine} (decode\_batch y el muestreo en la GPU: por el bus solo pasan los ids y los tokens). El muestreo usa la semilla de cada petición y el número de paso (\texttt{uniform(seed,\allowbreak{} paso)}), así que una petición genera lo mismo sola que dentro de un lote.
+\item \textbf{Métricas con \texttt{std:\allowbreak{}:\allowbreak{}atomic}} (tokens, peticiones hechas, en curso, pasos y filas por paso): las escribe el planificador y las lee el hilo que las imprime, sin carreras ni bloqueos. Se actualizan \textbf{antes} de cumplir la promesa de la respuesta, para que un cliente que vuelve de \texttt{future.\allowbreak{}get()} ya vea su petición contada (P-014).
+\item \textbf{Errores:} una petición inválida (prompt vacío, más largo que el contexto, token fuera del vocabulario) termina solo su \texttt{future} con la excepción; un error del motor en un paso termina las peticiones del lote, no el proceso. \texttt{shutdown} cierra la cola, deja terminar lo pendiente y espera al planificador.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Un hilo por petición con un mutex sobre el motor: las peticiones se serializan y nunca comparten un paso; además, el orden de los lanzamientos dependería del sistema operativo.
+\item Batching estático (esperar a juntar B peticiones y procesarlas hasta que termine la más larga): más simple, pero una petición corta espera a la más larga y una petición sola espera a que se llene el lote.
+\item Un lote con relleno (todas las secuencias alineadas a la misma posición, con máscara): evita las tablas de punteros, pero gasta cómputo en el relleno y obliga a mover las cachés cuando una secuencia termina.
+\item Un mutex para las métricas: correcto, pero el lector bloquearía al planificador; con contadores independientes, los atomics bastan (se mide el costo de los dos en \texttt{bench\_\allowbreak{}server}).
+\end{itemize}
+\item \textbf{Consecuencias:} nueva biblioteca \texttt{tinyllm\_\allowbreak{}serving} (\texttt{src/\allowbreak{}server/\allowbreak{}}), app \texttt{tinyllm\_\allowbreak{}server} (demo con métricas en vivo), \texttt{bench\_\allowbreak{}server} (lote 1/4/16/64, latencia p50/p95 con 1/4/16 clientes, atomic frente a mutex) y el notebook \texttt{11\_\allowbreak{}server} (pruebas en la T4, compute-sanitizer, ThreadSanitizer, nsys). Rango NVTX \texttt{tokenize} en el planificador. El lote máximo está limitado por la memoria de las cachés: 3 MB por lugar en el modelo entrenado y 201 MB en el de 154 M. Todas las peticiones de un servidor comparten los parámetros de muestreo.
+\end{itemize}
+\subsection{ADR-033: encode multihilo por bordes seguros y encode en GPU por fusiones en orden de rango}
+\begin{itemize}
+\item \textbf{Fecha:} 16 dic 2026 \ensuremath{\cdot} \textbf{Estado:} Aceptado
+\item \textbf{Contexto:} la medición del tokenizer compara la codificación de todo el corpus en CPU-seq, CPU-mt y GPU, con el mismo resultado que \texttt{encode} (montículo de candidatos, O(n log n), ADR-014). El BPE no tiene pretokenización: cualquier fusión puede cruzar cualquier posición del texto, así que partirlo en trozos fijos cambiaría los tokens.
+\item \textbf{Decisión:}
+\begin{itemize}
+\item \textbf{CPU-mt (\texttt{Tokenizer:\allowbreak{}:\allowbreak{}encode\_\allowbreak{}mt}):} el texto se parte solo entre dos bytes (x, y) que no aparecen juntos \textbf{dentro de ningún token del vocabulario} (una tabla de 256 \ensuremath{\times} 256 calculada al construir el tokenizer). Una fusión que cruzara ese borde crearía un token que contiene x\ensuremath{\cdot}y, y no existe ninguno: cada trozo se codifica con \texttt{encode} por su cuenta y se concatenan. Cada corte se busca desde n\ensuremath{\cdot}k/T hacia adelante; si no aparece un borde seguro, ese trozo queda más largo (con un texto que el vocabulario puede fusionar entero, no se parte).
+\item \textbf{GPU (\texttt{encode\_\allowbreak{}gpu}):} las fusiones se aplican en orden de rango, cada una sobre toda la secuencia, con los tres kernels de fusión del entrenamiento (contar \ensuremath{\rightarrow} prefijo \ensuremath{\rightarrow} escribir, ADR-017). Equivale al montículo porque fusionar el par de rango r solo crea pares que contienen el token nuevo (256 + r), y todo par que lo contiene tiene un rango mayor que r: ningún candidato de rango menor aparece después. Tras contar y hacer el prefijo se lee la nueva longitud (4 bytes); si no cambió, el par no aparece y se salta la escritura.
+\end{itemize}
+\item \textbf{Alternativas:}
+\begin{itemize}
+\item Partir por tamaño fijo y corregir los bordes después: hay que re-codificar una zona alrededor de cada borde de largo no acotado (una racha puede seguir fusionándose); más código para el mismo resultado.
+\item Montículo en la GPU: secuencial por naturaleza (un candidato por vez), sin paralelismo que aprovechar.
+\item Pretokenizar (como los tokenizers de Hugging Face) para paralelizar por palabras: cambia las reglas del BPE y el tokenizer ya entrenado (ADR-013).
+\end{itemize}
+\item \textbf{Consecuencias:}
+\begin{itemize}
+\item Las dos versiones dan exactamente los tokens de \texttt{encode} (pruebas con 1, 2, 3 y 7 hilos, un texto sin bordes seguros, rachas y bytes no vistos; la GPU en la emulación y en la T4).
+\item La GPU hace O(fusiones \ensuremath{\cdot} n) trabajo en paralelo con una espera por fusión (768 lecturas de 4 bytes): pierde con textos chicos por los lanzamientos y gana con el corpus entero (EXP-023).
+\end{itemize}
+\end{itemize}

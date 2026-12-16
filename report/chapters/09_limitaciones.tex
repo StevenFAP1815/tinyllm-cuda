@@ -1,0 +1,41 @@
+\chapter{Limitaciones y lo que se haría después}
+\label{cap:limitaciones}
+
+\section{Limitaciones}
+
+\begin{itemize}
+\item \textbf{La atención del prefill es naive.} Un bloque por (consulta, cabeza) que relee todas
+  las claves y valores: es el 74~\% del prefill de 2048 tokens y la razón de que PyTorch gane S3
+  (0,16\x) y S4 (0,03\x).
+\item \textbf{La lineal llega al 29~\% del pico} con muchas filas; cuBLAS llega más lejos con
+  mosaicos más grandes, doble búfer y carga vectorizada. Con pocas filas y W grande, los mosaicos
+  lanzan pocos bloques (4 para 40 SM en fc2 de $d = 256$, 16 en fc2 de $d = 1024$).
+\item \textbf{CPU-mt se midió en Colab con un solo núcleo físico}: no muestra el escalado real. Los
+  barridos de la laptop (4 núcleos) se reportan aparte y no se comparan con Colab.
+\item \textbf{El modelo es pequeño y está sobreajustado al corpus}: genera texto con la forma del
+  libro pero sin sentido. No afecta a la validación del motor, sí a la calidad de la demo.
+\item \textbf{Pendientes de verificación en la corrida final del notebook maestro}: el umbral de
+  los mosaicos recalibrado a 32 filas (el paso de 16 filas del 154~M costaba 16,1~ms); S1 y el lote 1
+  con el calentamiento de 0,5~s (el primer caso de cada proceso de \tl{bench\_server} salía lento,
+  P-013); y una medición con ruido (la atención con ventana y N = 2048 con copias resultó más
+  rápida que sin copias).
+\item \textbf{La línea de tiempo de nsys de PyTorch no se capturó}: la explicación del despacho se
+  apoya en los tiempos medidos y en la línea de tiempo propia.
+\end{itemize}
+
+\section{Lo que se haría después}
+
+\begin{enumerate}
+\item \textbf{Prefill de la atención con mosaicos (tipo FlashAttention)}: trozos de K y V en
+  memoria compartida reutilizados por 64 consultas, con el mismo softmax en línea del decode. Con
+  N = 2048, la lectura baja de $\sim$17 a $\sim$0,3~GB por capa; el techo de la mejora es el 74~\%
+  del prefill largo. Es lo que más acercaría S3 y S4 a PyTorch.
+\item \textbf{Prefill en lote en el servidor}: hoy las admisiones hacen su prefill de a una (20~\%
+  de la línea de tiempo con 16 clientes); juntarlas bajaría la espera del primer token.
+\item \textbf{Split-K en la lineal con pocas filas}: más bloques cuando los mosaicos lanzan pocos.
+\item \textbf{Fusionar operaciones del decode} (LayerNorm con la convolución, la suma residual con
+  la lineal siguiente) y capturar el paso con CUDA Graphs, para bajar el costo fijo de $\sim$80
+  lanzamientos por token.
+\item \textbf{Más datos de dominio público} con el mismo tokenizer, para atacar la causa del
+  sobreajuste.
+\end{enumerate}

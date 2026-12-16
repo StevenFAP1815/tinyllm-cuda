@@ -1,0 +1,84 @@
+\chapter{Experimentos}
+\label{cap:experimentos}
+
+El proyecto avanzó con un experimento por pregunta, con la predicción escrita antes de medir. El
+registro completo (23 experimentos, en orden) está en el capítulo~\ref{cap:registro}; aquí se
+discuten los que más enseñaron y cómo cada uno llevó al siguiente.
+
+\section{Las preguntas de cada etapa}
+
+\paragraph{Fundaciones (EXP-001).} ¿Cuánto ancho de banda hay de verdad? La copia en la T4 alcanzó
+230~GB/s (72~\% del pico), PCIe con memoria fijada 12--13~GB/s y la CPU de Colab 10--11~GB/s. Estos
+tres números sirvieron después para todas las estimaciones: un decode limitado por memoria debía
+ganar por un factor del orden de 20 en la GPU, y las copias de los logits debían usar memoria
+fijada o evitarse.
+
+\paragraph{Tokenizer (EXP-003 a EXP-006).} La predicción de que los acentos serían las primeras
+fusiones falló, y el porqué (manda la frecuencia del par) fijó cómo leer el vocabulario. El BPE
+multihilo no aceleró en Colab: llevó a descubrir que las 2 vCPU son un solo núcleo físico, y desde
+entonces toda comparación de CPU se hizo dentro de una misma sesión y con la topología registrada
+(ADR-016). En la GPU, el costo por fusión resultó constante: lo que domina es el trabajo fijo de
+cada iteración, no el texto.
+
+\paragraph{Entrenamiento (EXP-007 y EXP-008).} El sobreajuste se predijo antes de entrenar
+contando las épocas (39) y los tokens por parámetro (0,12). Se cumplió, y el barrido de la duración
+del calendario eligió 1000 pasos. La predicción sobre el orden de las otras duraciones falló: un
+calendario demasiado corto deja el modelo subentrenado, no afinado.
+
+\paragraph{Motor en CPU (EXP-011 a EXP-015).} El primer motor reprodujo a PyTorch con un error de
+$10^{-5}$, pero el prefill costaba por token lo mismo que el decode: la lineal releía W para cada
+fila. El bloque de $4\times4$ en registros dio 2,6--4,4\x{} y separó por fin las dos fases. En la
+laptop, 8 hilos rendían el doble que 4 con 4 núcleos: la hipótesis del estacionamiento de núcleos
+de Windows se confirmó cambiando solo el modo de energía (EXP-015).
+
+\paragraph{Motor en GPU (EXP-016 a EXP-020).} Este fue el tramo que más enseñó, porque dos
+predicciones fallaron y cada fallo apuntó a la siguiente optimización:
+\begin{itemize}
+\item EXP-016: el decode naive no estaba limitado por lanzar kernels, como se suponía, sino por la
+  latencia sin ocultar de la lineal ($\sim$190~ns por elemento de entrada, independiente de la
+  salida). \textrightarrow{} un warp por salida.
+\item EXP-017: ncu confirmó la coalescencia con números exactos (16,5 frente a 4 sectores por
+  pedido) y mostró algo no previsto: con muchas filas, el warp releía W de la DRAM 295 veces.
+  También mostró que una métrica elegida para comprobar la hipótesis medía otra cosa.
+  \textrightarrow{} mosaicos.
+\item EXP-019: los mosaicos bajaron la DRAM de 3,7~GB a 85~MB, pero el umbral fijo de filas falló:
+  depende de si W cabe en la L2. \textrightarrow{} regla de la L2, y una segunda corrida que mostró
+  que el límite debía ser la mitad de la L2.
+\item EXP-020: tras la lineal, la atención era el 56~\% del decode. Split-K la bajó 9,7\x{} con
+  contexto largo.
+\end{itemize}
+
+\paragraph{Muestreo, servidor y mediciones finales (EXP-021 a EXP-023).} El muestreo en GPU costó
+más de lo previsto con una fila (el orden bitónico son 55 barreras) y las copias más de lo
+previsto: de ahí la decisión de muestrear donde están los logits. El servidor reveló un problema
+que el motor aislado no mostraba: con lote 4 del 154~M, el paso costaba 3\x{} el de lote 1, por el
+orden de los warps (EXP-022). La sesión final midió todo junto y dejó dos sorpresas favorables (el
+encode en GPU y GELU ganan desde mucho antes de lo previsto) y una limitación clara (la atención del
+prefill).
+
+\section{Predicciones: aciertos y fallos}
+
+\begin{table}[htbp]\centering\small
+\caption{Algunas predicciones escritas antes de medir, y lo que se midió.}
+\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Exp.} & \textbf{Predicción} & \textbf{Resultado} \\
+\midrule
+EXP-006 & BPE en GPU, 15--40\x{} CPU-seq & 36\x{} (se cumple) \\
+EXP-008 & mejor duración: 1000 pasos, validación 3,55--3,65 & 1000 pasos, 3,642 (se cumple) \\
+EXP-012 & bloque $4\times4$: 2--4\x & 2,6--4,4\x{} (se cumple) \\
+EXP-016 & decode naive 0,5--1~ms/token & 2,63 (falla: latencia, no lanzamientos) \\
+EXP-016 & lineal naive 100--500~GFLOP/s & 53--61 (falla: transacciones) \\
+EXP-018 & decode con warp 0,6--0,9~ms/token & 0,68 (se cumple) \\
+EXP-019 & mosaicos ganan desde 8--16 filas & 8--256 según la L2 (falla) \\
+EXP-020 & split-K 5\x{} el kernel & 9,7\x{} con contexto largo, 1,7\x{} con corto \\
+EXP-021 & muestreo GPU, 20--40~µs con 1 fila & 53~µs (falla en el número) \\
+EXP-023 & encode GPU sin ventaja sobre CPU-seq & 11\x{} (falla, a favor) \\
+EXP-023 & S1 frente a PyTorch, 2--4\x & 6--13\x{} (falla, a favor) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Escribir la predicción antes de medir tuvo un efecto práctico: cada fallo obligó a explicar la
+diferencia con un mecanismo concreto, y esa explicación casi siempre era la siguiente
+optimización.

@@ -1,0 +1,185 @@
+% Generado por report/tools/md2tex.py desde docs/journal.md. No editar a mano.
+\subsection{P-001: GoogleTest no se descargaba como .tar.gz}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 0.1
+\item \textbf{Síntoma:} \texttt{cmake} fallaba al configurar: \texttt{FetchContent} recibía HTTP 403 al bajar \texttt{googletest/\allowbreak{}archive/\allowbreak{}refs/\allowbreak{}tags/\allowbreak{}v1.\allowbreak{}15.\allowbreak{}2.\allowbreak{}tar.\allowbreak{}gz}.
+\item \textbf{Diagnóstico:} el log de configuración mostraba el 403 en la descarga; el mismo repositorio por \texttt{git} sí era accesible.
+\item \textbf{Causa:} el proxy del entorno de desarrollo rechazaba la URL del archivo comprimido.
+\item \textbf{Solución:} \texttt{FetchContent} con \texttt{GIT\_\allowbreak{}REPOSITORY} y \texttt{GIT\_\allowbreak{}TAG v1.\allowbreak{}15.\allowbreak{}2} (ADR-004).
+\item \textbf{Verificación:} configuración limpia y 4/4 pruebas pasando.
+\item \textbf{Aprendizaje:} fijar la versión por etiqueta mantiene la reproducibilidad aunque cambie el método de descarga.
+\end{itemize}
+\subsection{P-002: carrera de datos en \texttt{atomicAdd(float)} emulado}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 0.5
+\item \textbf{Síntoma:} las pruebas pasaban, pero ThreadSanitizer reportó una \emph{data race} en \texttt{atomic\_\allowbreak{}cas\_\allowbreak{}loop\_\allowbreak{}add\textless{}float\textgreater{}} durante \texttt{AtomicHistogram}.
+\item \textbf{Diagnóstico:} el reporte señalaba una lectura simple contra una escritura atómica sobre la misma dirección.
+\item \textbf{Causa:} el bucle CAS leía el valor inicial con \texttt{*address}, una lectura no atómica.
+\item \textbf{Solución:} leer con \texttt{\_\allowbreak{}\_\allowbreak{}atomic\_\allowbreak{}load} antes del bucle.
+\item \textbf{Verificación:} 3 corridas de la prueba bajo TSan sin advertencias.
+\item \textbf{Aprendizaje:} que una prueba pase no prueba que no haya carreras; TSan se corre sobre todo código concurrente.
+\end{itemize}
+\subsection{P-003: pruebas CUDA fallaban con nvcc en una máquina sin GPU}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 0.5
+\item \textbf{Síntoma:} con \texttt{USE\_\allowbreak{}CUDA=ON} y sin GPU, 10 pruebas abortaban con "CUDA driver version is insufficient for CUDA runtime version".
+\item \textbf{Diagnóstico:} el error salía de la primera llamada a \texttt{cudaMalloc}; el entorno no tiene driver ni GPU.
+\item \textbf{Causa:} las pruebas asumían que siempre hay una GPU cuando el código se compila con nvcc.
+\item \textbf{Solución:} \texttt{cuda\_\allowbreak{}compat:\allowbreak{}:\allowbreak{}device\_\allowbreak{}available()} y \texttt{GTEST\_\allowbreak{}SKIP()} en las pruebas que ejecutan kernels.
+\item \textbf{Verificación:} el build CUDA sin GPU termina con las pruebas de kernels marcadas como omitidas.
+\item \textbf{Aprendizaje:} separar "compila con nvcc" de "corre en GPU" permite comprobar lo primero en cualquier máquina.
+\end{itemize}
+\subsection{P-004: \texttt{float4} no existía en la emulación}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 0.3
+\item \textbf{Síntoma:} \texttt{bench\_\allowbreak{}memory\_\allowbreak{}gpu.\allowbreak{}cu} no compilaba en modo CPU: "'float4' does not name a type".
+\item \textbf{Causa:} \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} no definía los tipos vectoriales de CUDA.
+\item \textbf{Solución:} \texttt{float2}, \texttt{float4}, \texttt{int2}, \texttt{int4} con la misma alineación que en CUDA (8 y 16 bytes).
+\item \textbf{Verificación:} compila en ambos modos; 50/50 pruebas.
+\item \textbf{Aprendizaje:} la alineación importa: con \texttt{alignas(16)} la copia \texttt{float4} emulada se comporta como un acceso de 16 bytes.
+\end{itemize}
+\subsection{P-005: código de error distinto en la T4 para un bloque de 2048 hilos}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 0.4 (primera corrida en Colab)
+\item \textbf{Síntoma:} en la T4, \texttt{CudaCompat.\allowbreak{}InvalidLaunchConfigurationIsReported} falló: \texttt{cudaGetLastError()} devolvió 1 (\texttt{cudaErrorInvalidValue}) y la prueba esperaba 9 (\texttt{cudaErrorInvalidConfiguration}). Las otras 49 pruebas pasaron en CPU y en GPU.
+\item \textbf{Diagnóstico:} el mismo archivo pasaba emulado; la diferencia estaba en el código que devuelve el runtime real, no en el kernel.
+\item \textbf{Causa:} la emulación y la prueba asumían el código de error de la documentación antigua; el runtime de CUDA 12 en la T4 informa un bloque de más de 1024 hilos como valor inválido.
+\item \textbf{Solución:} la emulación devuelve \texttt{cudaErrorInvalidValue} en ese caso, y la prueba exige que el lanzamiento se rechace y que el código coincida con el observado en la T4.
+\item \textbf{Verificación:} 50/50 en CPU y 50/50 en la T4 (sesión \texttt{20261213-031859}).
+\item \textbf{Aprendizaje:} la emulación se calibra contra el hardware real, no contra suposiciones; por eso cada archivo de pruebas corre en los dos modos.
+\end{itemize}
+\subsection{P-006: el chequeo del índice detectó una región de 0 caracteres}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 1.2 (primera corrida de \texttt{02\_\allowbreak{}bpe\_\allowbreak{}cpu.\allowbreak{}ipynb})
+\item \textbf{Síntoma:} "Región del índice: 0 caracteres" y, por eso, 0 tokens sospechosos: el chequeo no medía nada.
+\item \textbf{Diagnóstico:} se buscaba la segunda aparición exacta del primer título (\texttt{Capítulo primero.\allowbreak{} Que trata de\ldots{}}) como párrafo completo; esa segunda aparición no existe tal cual en el cuerpo.
+\item \textbf{Causa:} el chequeo suponía que el título del índice y el encabezado del cuerpo son el mismo párrafo, y no se verificó con el texto real (solo con un corpus sintético que sí cumplía esa suposición).
+\item \textbf{Solución:} la región preliminar se define como todo lo anterior al primer párrafo de más de 400 caracteres, y el notebook imprime su inicio, su final y cuántos títulos contiene para comprobarla a ojo.
+\item \textbf{Verificación:} con el corpus sintético detecta el índice y marca los títulos memorizados; con el corpus real encuentra 143 párrafos que van de la portada a la «Tasa», con el último título del índice justo antes. Además se vio por qué falló la primera versión: los títulos del índice no llevan la palabra «Capítulo».
+\item \textbf{Aprendizaje:} un chequeo que devuelve "0 problemas" tiene que mostrar también qué miró; si no, un fallo silencioso parece un éxito.
+\end{itemize}
+\subsection{P-007: \emph{false sharing} en las listas de celdas tocadas del BPE multihilo}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 1.4
+\item \textbf{Síntoma:} CPU-mt casi no aceleraba: con 2 y 4 hilos el entrenamiento tardaba lo mismo que CPU-seq (0,93\ensuremath{\times} a 1,08\ensuremath{\times}), aunque un conteo aleatorio de prueba escalaba 3,4\ensuremath{\times} con 4 hilos en la misma máquina.
+\item \textbf{Diagnóstico:} se cronometró cada fase. El conteo, que es la fase paralela más grande, casi no bajaba con más hilos.
+\item \textbf{Causa:} cada hilo hacía \texttt{push\_\allowbreak{}back} en \texttt{touched[k]}. Los objetos \texttt{std:\allowbreak{}:\allowbreak{}vector} de ese arreglo están contiguos, así que sus punteros de tamaño comparten una línea de caché de 64 bytes, y cada \texttt{push\_\allowbreak{}back} de un hilo invalidaba la línea en los demás núcleos.
+\item \textbf{Solución:} cada hilo saca su vector con \texttt{std:\allowbreak{}:\allowbreak{}move}, lo llena como variable local y lo devuelve al final del tramo.
+\item \textbf{Verificación:} el conteo con 4 hilos bajó de 1 428 a \textasciitilde{}820 ms en total; el entrenamiento completo pasó de \textasciitilde{}1,0\ensuremath{\times} a \textasciitilde{}1,5\ensuremath{\times} con 4 hilos. Las 18 pruebas siguen pasando, también con TSan.
+\item \textbf{Aprendizaje:} el \emph{false sharing} no aparece en las pruebas ni en TSan (no es una carrera); solo se ve midiendo cada fase por separado.
+\end{itemize}
+\subsection{P-008: \texttt{04\_\allowbreak{}bpe\_\allowbreak{}cpu\_\allowbreak{}mt} terminaba con código 2 sin mostrar el motivo}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 1.4 (primera corrida en Colab)
+\item \textbf{Síntoma:} \texttt{CalledProcessError:\allowbreak{} .\allowbreak{}.\allowbreak{}.\allowbreak{} returned non-zero exit status 2} en la celda de medición, sin ningún mensaje del programa.
+\item \textbf{Diagnóstico:} el código 2 es el de \texttt{usage()} en \texttt{tinyllm\_\allowbreak{}bpe\_\allowbreak{}train}. Con el binario de \texttt{main} se reproduce: \texttt{error:\allowbreak{} opción desconocida:\allowbreak{} --threads}.
+\item \textbf{Causa:} el notebook clonó \texttt{BRANCH = "main"}, que todavía no tiene la 1.4; y \texttt{subprocess.\allowbreak{}run(.\allowbreak{}.\allowbreak{}.\allowbreak{},\allowbreak{} capture\_\allowbreak{}output=True,\allowbreak{} check=True)} se tragaba el stderr con el mensaje.
+\item \textbf{Solución:} el notebook muestra stderr y stdout cuando el programa falla y sugiere revisar \texttt{BRANCH}; el comentario de \texttt{BRANCH} indica la rama del PR.
+\item \textbf{Verificación:} con el binario de \texttt{main} el error ahora dice "opción desconocida: --threads"; con la rama de la 1.4 la celda corre.
+\item \textbf{Aprendizaje:} al capturar la salida de un programa, mostrar siempre su stderr cuando falla; un código de salida solo no dice nada.
+\end{itemize}
+\subsection{P-009: compilar en la laptop (Windows, MSYS2 GCC 16) rompe dos cabeceras}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 1.5 (primera compilación en la laptop)
+\item \textbf{Síntoma:} dos errores distintos. (1) En \texttt{bpe\_\allowbreak{}trainer\_\allowbreak{}gpu.\allowbreak{}cu} emulado: \texttt{'noinline' was not declared in this scope}, señalando \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h:\allowbreak{}61}. (2) En \texttt{bench\_\allowbreak{}memory.\allowbreak{}cpp} y \texttt{test\_\allowbreak{}tensor}: \texttt{'aligned\_\allowbreak{}alloc' is not a member of 'std'} en \texttt{tensor.\allowbreak{}h}.
+\item \textbf{Diagnóstico:} ninguno aparece en Colab (GCC 11, Linux). (1) depende del orden de los \texttt{\#include}: con \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} primero falla, con las cabeceras estándar primero compila. (2) pasa con cualquier orden.
+\item \textbf{Causa:} (1) en modo emulado \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} define la macro \texttt{\_\allowbreak{}\_\allowbreak{}noinline\_\allowbreak{}\_\allowbreak{}}, y la biblioteca estándar de GCC reciente usa \texttt{\_\allowbreak{}\_\allowbreak{}attribute\_\allowbreak{}\_\allowbreak{}((\_\allowbreak{}\_\allowbreak{}noinline\_\allowbreak{}\_\allowbreak{}))} en sus cabeceras: la macro la reescribe. (2) la biblioteca de C de Windows no implementa \texttt{aligned\_\allowbreak{}alloc} (usa \texttt{\_\allowbreak{}aligned\_\allowbreak{}malloc}).
+\item \textbf{Solución:} (1) primero, en \texttt{bpe\_\allowbreak{}trainer\_\allowbreak{}gpu.\allowbreak{}cu}, \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} se incluyó después de las cabeceras estándar. Resuelto de raíz en la 2.1b: la cabecera provista no define \texttt{\_\allowbreak{}\_\allowbreak{}noinline\_\allowbreak{}\_\allowbreak{}} y la capa propia tampoco (ADR-019); \texttt{bpe\_\allowbreak{}trainer\_\allowbreak{}gpu.\allowbreak{}cu} compila con \texttt{cuda\_\allowbreak{}compat.\allowbreak{}h} en cualquier posición. (2) Resuelto en la 3.1, cuando el motor necesitó \texttt{Tensor} en la laptop: \texttt{AlignedAllocator} usa \texttt{:\allowbreak{}:\allowbreak{}operator new(bytes,\allowbreak{} std:\allowbreak{}:\allowbreak{}align\_\allowbreak{}val\_\allowbreak{}t\{64\})}, la reserva alineada estándar de C++17, que funciona en Linux y en Windows sin \texttt{\#ifdef}. Desde entonces compila todo el proyecto en la laptop y pasan las 93 pruebas (salvo un problema aparte de Windows, P-010).
+\item \textbf{Verificación:} \texttt{tinyllm\_\allowbreak{}tokenizer}, \texttt{tinyllm\_\allowbreak{}bpe\_\allowbreak{}train} y \texttt{test\_\allowbreak{}bpe\_\allowbreak{}trainer} compilan sin advertencias en la laptop y sus 24 pruebas pasan (las de GPU, emuladas).
+\item \textbf{Aprendizaje:} una cabecera que define macros con nombres reservados (\texttt{\_\allowbreak{}\_\allowbreak{}algo\_\allowbreak{}\_\allowbreak{}}) puede chocar con la biblioteca estándar de otra versión del compilador. Compilar en una segunda plataforma saca a la luz supuestos que una sola máquina oculta.
+\end{itemize}
+\subsection{P-010: una prueba del harness falla solo en Windows al borrar su carpeta temporal}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 13 dic 2026 \ensuremath{\cdot} 3.1 (primera compilación completa en la laptop)
+\item \textbf{Síntoma:} \texttt{Results.\allowbreak{}CsvWriterCreatesDirectoriesAndRows} lanza \texttt{filesystem error:\allowbreak{} cannot remove all:\allowbreak{} El proceso no tiene acceso al archivo porque está siendo utilizado por otro proceso}, señalando el CSV que la prueba acaba de leer.
+\item \textbf{Diagnóstico:} la prueba pasa en Colab. Es la primera vez que se compila en la laptop: antes \texttt{tensor.\allowbreak{}h} lo impedía (P-009).
+\item \textbf{Causa:} la prueba llama a \texttt{std:\allowbreak{}:\allowbreak{}filesystem:\allowbreak{}:\allowbreak{}remove\_\allowbreak{}all} con el \texttt{std:\allowbreak{}:\allowbreak{}ifstream} del CSV todavía abierto. Linux permite borrar un archivo abierto (se borra la entrada del directorio y los datos viven hasta el último \texttt{close}); Windows lo impide.
+\item \textbf{Solución:} cerrar el \texttt{ifstream} antes de borrar la carpeta.
+\item \textbf{Verificación:} la prueba pasa tres veces seguidas en la laptop, y la suite completa (93 pruebas) también.
+\item \textbf{Aprendizaje:} un recurso abierto es estado compartido con el sistema operativo; cerrarlo antes de borrar lo que usa hace que el código no dependa de la semántica de una plataforma.
+\end{itemize}
+\subsection{P-011: ThreadSanitizer no compila las pruebas en Colab}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 14 dic 2026 \ensuremath{\cdot} 3.5 (notebook 08, sección 3)
+\item \textbf{Síntoma:} \texttt{cmake --build build-tsan --target test\_\allowbreak{}ops test\_\allowbreak{}engine} falla en Colab. La celda mostraba solo el final del log (el progreso de la compilación), sin el mensaje de error.
+\item \textbf{Diagnóstico:} el mismo código, compilado y ejecutado con ThreadSanitizer en Ubuntu sobre WSL (GCC 15), compila y pasa con 0 avisos: el fallo es del entorno, no del motor. Colab usa GCC 11, cuyo ThreadSanitizer aborta al arrancar ("unexpected memory mapping") con la aleatorización de direcciones (ASLR) de los kernels recientes. Además, \texttt{gtest\_\allowbreak{}discover\_\allowbreak{}tests} ejecuta cada binario de prueba al compilarlo para listar sus pruebas, así que ese aborto aparece como un error de compilación.
+\item \textbf{Causa:} el runtime de ThreadSanitizer de GCC 11 reserva regiones fijas de memoria sombra que chocan con la aleatorización amplia de los kernels nuevos; el descubrimiento de pruebas en tiempo de compilación lo dispara durante el build.
+\item \textbf{Solución:} en la celda, \texttt{-DCMAKE\_\allowbreak{}GTEST\_\allowbreak{}DISCOVER\_\allowbreak{}TESTS\_\allowbreak{}DISCOVERY\_\allowbreak{}MODE=PRE\_\allowbreak{}TEST} (las pruebas se listan al ejecutarlas) y las pruebas corren con \texttt{setarch x86\_\allowbreak{}64 -R} (sin aleatorización, solo para ese proceso). También \texttt{-j 2} en lugar de \texttt{-j} sin límite y, si falla, la celda muestra las líneas con \texttt{error}, \texttt{FATAL}, \texttt{ThreadSanitizer} o \texttt{Killed} en lugar del final del log.
+\item \textbf{Verificación:} en Colab, las pruebas multihilo de \texttt{test\_\allowbreak{}ops} y \texttt{test\_\allowbreak{}engine} compilan con ThreadSanitizer y pasan con 0 avisos; los mismos comandos funcionan en WSL.
+\item \textbf{Aprendizaje:} una celda que muestra el final de un log puede esconder el error; mostrar las líneas relevantes ahorra una vuelta. Reproducir en otra máquina con otro compilador separa los problemas del código de los del entorno.
+\item \textbf{Actualización (16 dic, etapa 6, notebook 11):} Colab pasó a Ubuntu 24.04 con GCC 13 y \texttt{vm.\allowbreak{}mmap\_\allowbreak{}rnd\_\allowbreak{}bits = 31}. \texttt{setarch -R} ahora falla ("failed to set personality: Operation not permitted") y \texttt{vm.\allowbreak{}mmap\_\allowbreak{}rnd\_\allowbreak{}bits} es de solo lectura, así que ninguno de los dos desactiva la aleatorización. El aborto ("unexpected memory mapping 0x5c5a\ldots{}") ocurre solo cuando el programa queda cargado fuera del rango que espera el ThreadSanitizer, y la dirección cambia en cada ejecución: la celda reintenta el arranque (hasta 40 veces) si el mensaje es exactamente ese, e informa cuántos arranques se abortaron. Una vez que arranca, el análisis es completo. Verificación: \texttt{test\_\allowbreak{}server} \ensuremath{\times} 100 arrancó al primer intento, 0 avisos, 100 de 100.
+\end{itemize}
+\subsection{P-012: \texttt{ctest -j} hace fallar las pruebas del cargador de pesos}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 14 dic 2026 \ensuremath{\cdot} 4.1
+\item \textbf{Síntoma:} con \texttt{ctest -j4}, \texttt{Weights.\allowbreak{}RejectsTruncatedFile} falla; sola, o con la suite en serie, pasa (170 de 170).
+\item \textbf{Diagnóstico:} solo falla en paralelo y no siempre la misma prueba: apunta a un recurso compartido entre procesos. Todas las pruebas del fixture \texttt{Weights} usaban la misma carpeta, \texttt{\textless{}temp\textgreater{}/\allowbreak{}tinyllm\_\allowbreak{}test\_\allowbreak{}weights/\allowbreak{}weights.\allowbreak{}bin}.
+\item \textbf{Causa:} CTest corre cada prueba de GoogleTest en su propio proceso; con \texttt{-j}, varias a la vez. Una prueba escribía \texttt{weights.\allowbreak{}bin} mientras otra lo sobrescribía, o su \texttt{TearDown} borraba la carpeta entera (\texttt{remove\_\allowbreak{}all}) a mitad de la lectura de otra.
+\item \textbf{Solución:} una carpeta por prueba, con el nombre de la suite y de la prueba (\texttt{current\_\allowbreak{}test\_\allowbreak{}info()}).
+\item \textbf{Verificación:} la suite completa con \texttt{ctest -j8} pasa 3 veces seguidas (170 de 170).
+\item \textbf{Aprendizaje:} las pruebas que tocan el sistema de archivos comparten estado aunque el código no lo parezca; cada una necesita su propio espacio. Correr la suite en paralelo de vez en cuando destapa esos acoplamientos (y además tarda menos).
+\end{itemize}
+\subsection{P-013: la suma de los tiempos por kernel de ncu supera el tiempo del bench}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 14 dic 2026 \ensuremath{\cdot} 4.3a (abierto; sigue en la 4.3b y la 4.4; verificación final en la 7.3)
+\item \textbf{Síntoma:} en el notebook 09 (sección 6.2), la suma de las duraciones de los kernels de un paso de decode del modelo entrenado con kernels optimizados es \textasciitilde{}1,2 ms, y el bench mide 0,68 ms para el paso entero, kernels y copias incluidos. Una parte no puede durar más que el todo. La comprobación automática del notebook (la suma de cada fase frente al bench) da del 100 \% al 242 \% según la fase.
+\item \textbf{Primera hipótesis, refutada: la caché.} Por defecto ncu vacía las cachés antes de medir cada kernel (\texttt{--cache-control all}), y en el motor cada kernel lee lo que el anterior dejó en L2. En la 4.3b se repitió con \texttt{--cache-control none} y no cambió nada de forma consistente:
+\item[]
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\hspace{0pt}\textbf{Fase (naive /\allowbreak{} optimizado)} & \hspace{0pt}\textbf{Caché vaciada (4.3a)} & \hspace{0pt}\textbf{\texttt{--cache-control none} (4.3b)} \\
+\midrule
+\hspace{0pt}\texttt{trained}, prefill & \hspace{0pt}129 \% / 137 \% & \hspace{0pt}100 \% / 172 \% \\
+\hspace{0pt}\texttt{trained}, decode & \hspace{0pt}242 \% / 182 \% & \hspace{0pt}241 \% / 175 \% \\
+\hspace{0pt}154 M, prefill & \hspace{0pt}112 \% / 102 \% & \hspace{0pt}152 \% / 144 \% \\
+\hspace{0pt}154 M, decode & \hspace{0pt}232 \% / 118 \% & \hspace{0pt}232 \% / 128 \% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\item \textbf{Segunda hipótesis, casi confirmada: el reloj de la GPU.} Con \texttt{--clock-control none} ncu deja que la T4 regule su frecuencia, y entre kernel y kernel se detiene a leer contadores: la GPU baja el reloj en esa pausa y el siguiente kernel arranca más lento. En el bench los kernels van seguidos y el reloj se mantiene alto. Encaja con dos cosas medidas: el exceso es mayor en las fases de muchos kernels cortos (el decode) y la misma fase varía entre corridas (el prefill naive del entrenado, 129 \% y luego 100 \%). El notebook 09 mide ahora el reloj de cada kernel (\texttt{gpc\_\allowbreak{}\_\allowbreak{}cycles\_\allowbreak{}elapsed.\allowbreak{}avg.\allowbreak{}per\_\allowbreak{}second}). Resultado (sello \texttt{20261215-011203}): el reloj mediano bajo ncu es de \textasciitilde{}800 MHz en el decode (mínimo 610) y de 924–1080 MHz en los prefill del entrenado, contra los 1590 MHz de la T4. Si se escala cada suma de kernels a 1590 MHz (tiempo \ensuremath{\times} reloj medido / 1590):
+\item[]
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\hspace{0pt}\textbf{Fase (naive /\allowbreak{} optimizado)} & \hspace{0pt}\textbf{Suma bruta /\allowbreak{} bench} & \hspace{0pt}\textbf{Escalada a 1590 MHz} \\
+\midrule
+\hspace{0pt}\texttt{trained}, prefill & \hspace{0pt}145 \% / 167 \% & \hspace{0pt}98 \% / 97 \% \\
+\hspace{0pt}\texttt{trained}, decode & \hspace{0pt}191 \% / 155 \% & \hspace{0pt}96 \% / 78 \% \\
+\hspace{0pt}154 M, prefill & \hspace{0pt}121 \% / 147 \% & \hspace{0pt}\textbf{119 \%} / 86 \% \\
+\hspace{0pt}154 M, decode & \hspace{0pt}183 \% / 118 \% & \hspace{0pt}93 \% / 60 \% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+7 de 8 fases quedan por debajo del 100 \%. La que no, el prefill naive del 154 M, corre a 1557 MHz de mediana: sus kernels son largos y mantienen el reloj alto, pero están limitados por la memoria, que tiene su propio reloj y no se midió. Escalar por el reloj de los SM también exagera la corrección en los kernels que esperan memoria (el 60 \% del decode del 154 M, donde la lineal lee W a \textasciitilde{}240 GB/s).
+\item \textbf{Solución (4.4):} los tiempos por kernel no se toman de ncu, que se detiene entre kernels, sino de una línea de tiempo de nsys, que no se detiene; ncu queda para los contadores de un kernel aislado. Se verifica en la 4.4 con la misma comprobación (la suma de kernels por debajo del bench). Mientras tanto, de la sección 6.2 valen las proporciones entre kernels de una misma corrida, y los tiempos del informe salen del bench (ADR-027).
+\item \textbf{Tercera medición, con nsys (4.4, EXP-020):} nsys registra los kernels sin detenerse entre ellos, así que la hipótesis de las pausas no aplica. Aun así:
+\item[]
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\hspace{0pt}\textbf{Fase} & \hspace{0pt}\textbf{Región perfilada} & \hspace{0pt}\textbf{naive} & \hspace{0pt}\textbf{optimizado} \\
+\midrule
+\hspace{0pt}\texttt{trained}, prefill de 256 & \hspace{0pt}44 ms / 4 ms & \hspace{0pt}100 \% & \hspace{0pt}\textbf{206 \%} \\
+\hspace{0pt}\texttt{trained}, decode (32 pasos) & \hspace{0pt}84 ms / 14 ms & \hspace{0pt}102 \% & \hspace{0pt}\textbf{154 \%} \\
+\hspace{0pt}\texttt{trained}, decode tras 224 & \hspace{0pt}91 ms / 14 ms & \hspace{0pt}97 \% & \hspace{0pt}\textbf{165 \%} \\
+\hspace{0pt}154 M, prefill de 64 & \hspace{0pt}338 ms / 17 ms & \hspace{0pt}106 \% & \hspace{0pt}\textbf{161 \%} \\
+\hspace{0pt}154 M, decode (8 pasos) & \hspace{0pt}141 ms / 26 ms & \hspace{0pt}98 \% & \hspace{0pt}105 \% \\
+\hspace{0pt}154 M, decode tras 1900 & \hspace{0pt}211 ms / 34 ms & \hspace{0pt}96 \% & \hspace{0pt}86 \% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+El exceso no depende de la versión de los kernels sino de \textbf{cuánto dura la región perfilada}: las de menos de 20 ms dan 154–206 \%, las de 26–34 ms, 86–105 \%, y las de más de 80 ms, \textasciitilde{}100 \%. El modo \texttt{--profile} hacía \textbf{una sola} corrida de calentamiento antes de la perfilada; con 4 ms de calentamiento la T4 todavía no subió el reloj (el bench, en cambio, calienta 3 corridas y mide 10). Es la misma causa que la segunda hipótesis, sin ncu de por medio: el reloj bajo.
+\item \textbf{Solución (4.4):} el modo \texttt{--profile} calienta repitiendo la fase durante al menos 0,5 s antes de perfilar. Se verifica en la 7.3, al repetir la sección 7 del notebook 09 (la comprobación debe quedar por debajo del 100 \% en todas las fases). Hasta entonces, de nsys valen las proporciones entre kernels de una misma corrida; los tiempos absolutos del informe salen del bench (ADR-027).- \textbf{Aprendizaje:} una hipótesis que explica un síntoma no está confirmada hasta que un cambio que la ataca hace desaparecer el síntoma. Aquí el cambio (no vaciar la caché) no lo hizo, y la comprobación automática que se agregó por este mismo problema fue la que lo mostró.
+\item \textbf{Cierre (16 dic, EXP-023):} con 0,5 s de calentamiento antes de la región perfilada, la suma de los kernels de nsys es el 85–92 \% del bench en las cuatro fases (prefill y decode del entrenado y del 154 M): \textbf{resuelto}. El mismo efecto apareció en \texttt{bench\_\allowbreak{}server}: el primer lote medido de cada proceso salía \textasciitilde{}1,5\ensuremath{\times} más lento (2 corridas de calentamiento son \textasciitilde{}15 ms); ahora también calienta al menos 0,5 s.
+\end{itemize}
+\subsection{P-014: el cliente recibía su respuesta antes de que las métricas la contaran}
+\begin{itemize}
+\item \textbf{Fecha \ensuremath{\cdot} subetapa:} 16 dic 2026 \ensuremath{\cdot} 6 (notebook 11, ThreadSanitizer)
+\item \textbf{Síntoma:} con ThreadSanitizer, \texttt{Server.\allowbreak{}AnswersEveryRequestExactlyOnce} falló en 1 de 20 repeticiones: tras recibir las 30 respuestas, \texttt{requests\_\allowbreak{}done} valía 29 e \texttt{in\_\allowbreak{}flight} 1. ThreadSanitizer no informó ninguna carrera (0 avisos) y el código de salida fue 1. En la laptop no apareció en 3000 repeticiones.
+\item \textbf{Diagnóstico:} las métricas son \texttt{std:\allowbreak{}:\allowbreak{}atomic}, así que no hay carrera de datos. El fallo es de orden: al terminar una petición, el planificador cumplía la promesa (\texttt{set\_\allowbreak{}value}, que despierta al cliente) y después actualizaba las métricas. En esa ventana, un cliente que ya tenía su respuesta podía leer métricas que todavía no la contaban. ThreadSanitizer hace todo más lento y agranda la ventana.
+\item \textbf{Causa:} el orden de dos operaciones correctas por separado. \texttt{set\_\allowbreak{}value} publica para el cliente todo lo escrito antes de llamarlo (relación \emph{happens-before} entre la promesa y \texttt{future.\allowbreak{}get()}), pero nada de lo escrito después.
+\item \textbf{Solución:} en los tres lugares donde se entrega una respuesta (petición terminada, petición inválida, error del motor), primero las métricas y después la promesa. Prueba nueva: \texttt{Server.\allowbreak{}MetricsCountAnAnswerBeforeTheClientGetsIt} (300 respuestas seguidas, las métricas deben contarlas al volver de \texttt{get()}); en la laptop no detecta el orden anterior (la ventana es demasiado corta), queda como protección bajo ThreadSanitizer.
+\item \textbf{Verificación:} \texttt{test\_\allowbreak{}server} con ThreadSanitizer, 100 repeticiones en Colab: 100 de 100, 0 avisos.
+\item \textbf{Aprendizaje:} "sin carreras de datos" no es "sin errores de concurrencia": ThreadSanitizer detecta accesos sin sincronizar, no un orden equivocado entre operaciones sincronizadas. Una prueba que falla 1 de cada 20 veces es un error hasta que se demuestre lo contrario. Regla: todo lo que el receptor deba ver se escribe antes de entregarle el resultado.
+\end{itemize}

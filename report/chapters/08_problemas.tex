@@ -1,0 +1,81 @@
+\chapter{Lo que salió mal y lo que salió bien}
+\label{cap:problemas}
+
+\section{Problemas}
+
+Cada problema se registró cuando ocurrió, con el síntoma, cómo se acotó, la causa, la solución y
+cómo se comprobó. La tabla resume los 14; el registro completo sigue a continuación.
+
+\begin{table}[htbp]\centering\footnotesize
+\caption{Resumen de los problemas encontrados.}
+\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Id} & \textbf{Síntoma} & \textbf{Causa} & \textbf{Cómo se encontró} \\
+\midrule
+P-002 & carrera en \tl{atomicAdd(float)} emulado & lectura no atómica antes del bucle CAS & ThreadSanitizer \\
+P-005 & otro código de error en la T4 & el runtime informa \emph{invalid value} & correr las pruebas en los dos modos \\
+P-006 & chequeo del índice con 0 caracteres & suposición no verificada con el texto real & el chequeo ahora muestra qué miró \\
+P-007 & BPE multihilo sin aceleración & \emph{false sharing} en cabeceras de \tl{std::vector} & tiempo por fase \\
+P-009 & no compila en Windows & macro \tl{\_\_noinline\_\_}; falta \tl{aligned\_alloc} & segunda plataforma \\
+P-011 & ThreadSanitizer no arranca en Colab & aleatorización de direcciones del kernel & reproducir en WSL \\
+P-012 & \tl{ctest -j} falla & pruebas comparten una carpeta temporal & falla solo en paralelo \\
+P-013 & suma de kernels > bench & la GPU no había subido el reloj & 3 hipótesis, 2 refutadas \\
+P-014 & métricas sin contar una respuesta & métricas escritas después de \tl{set\_value} & prueba que falló 1 de 20 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Dos de ellos resumen lo aprendido. \textbf{P-013} tomó cuatro subetapas: la primera hipótesis (la
+caché vaciada por ncu) se atacó y no cambió nada; la segunda (el reloj bajo en las pausas de ncu)
+casi encajaba; con nsys, que no hace pausas, el exceso seguía, y al ordenar las fases por duración
+de la región perfilada apareció la causa: la T4 no sube el reloj en 4~ms de calentamiento. Medio
+segundo de calentamiento lo cerró (los kernels suman el 85--92~\% del bench). \textbf{P-014} es un
+error de concurrencia que ThreadSanitizer no puede ver, porque no hay carrera de datos: dos
+operaciones sincronizadas en el orden equivocado. Se encontró porque una prueba que fallaba 1 de
+cada 20 veces se trató como un error y no como ruido.
+
+\input{generated/journal}
+
+\section{Decisiones}
+
+Cada decisión de diseño importante se registró como un ADR con su contexto, la decisión, las
+alternativas consideradas y sus consecuencias. El registro completo está en el
+apéndice~\ref{ap:decisiones}; estas son las que más pesaron:
+
+\begin{itemize}
+\item \textbf{Reglas del BPE comunes a CPU y GPU} (ADR-013): desempate y fusión definidos de forma
+  que el resultado no dependa del orden en que los hilos cuenten. Sin esto, "las mismas fusiones"
+  no se podría comprobar.
+\item \textbf{Pesos en un único búfer con disposición calculada} (ADR-020): una sola copia a la GPU
+  y la misma función de punteros en los dos dispositivos.
+\item \textbf{Tolerancia por elemento} (ADR-024) en lugar de una fija: la misma prueba acepta el
+  redondeo de una suma de 4096 términos y rechaza los mutantes.
+\item \textbf{Conservar la versión naive} de cada kernel (ADR-026): cada optimización se midió
+  contra ella en la misma sesión.
+\item \textbf{Versión de la lineal según las filas y la L2} (ADR-026, ADR-028): warp por salida para
+  pocas filas, mosaicos desde 32 filas si W no cabe en la mitad de la L2 (128 si cabe).
+\item \textbf{El número aleatorio lo da el host} (ADR-031): CPU y GPU sortean con el mismo valor y se
+  pueden comparar token por token.
+\item \textbf{Un planificador dueño del motor y decode en lote real} (ADR-032).
+\item \textbf{Modelo de 1000 pasos} (ADR-018) y \textbf{Colab como máquina de medición}, con CPU y
+  GPU en la misma sesión (ADR-016).
+\end{itemize}
+
+\section{Lo que salió bien}
+
+\begin{itemize}
+\item \textbf{El gemelo de CPU para cada kernel y la emulación sin GPU.} Casi todos los errores de
+  los kernels se encontraron en la laptop, sin gastar sesiones de Colab; en la T4 solo quedó medir.
+\item \textbf{Predecir antes de medir.} Los fallos de predicción orientaron la optimización
+  (capítulo~\ref{cap:experimentos}).
+\item \textbf{Un paso de optimización a la vez, con la línea base en la misma sesión.} Cada número
+  del capítulo~\ref{cap:partes} tiene un antes y un después comparables.
+\item \textbf{Pruebas de mutación}: comprobaron que las pruebas detectan errores, no solo que pasan.
+\item \textbf{Registrar todo al momento} (experimentos, problemas, decisiones): este informe se
+  armó desde esos registros.
+\end{itemize}
+
+Lo que se haría igual: el orden corrección \textrightarrow{} medición \textrightarrow{}
+optimización, la emulación de la GPU para depurar, y un PR pequeño por subetapa. Lo que se haría
+distinto: medir el tiempo por kernel con nsys desde el principio (no con ncu, que se detiene entre
+kernels) y planificar el prefill fusionado de la atención junto con el del decode.

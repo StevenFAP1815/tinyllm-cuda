@@ -515,3 +515,19 @@ Un ADR no se borra: si una decisión cambia, se marca como **Reemplazado por ADR
   - Marcas **NVTX** en `GpuEngine` (`prefill`, `decode`, `capa`, `logits`) con `TINYLLM_NVTX_RANGE` (`common/nvtx.h`): un objeto local que hace push al crearse y pop al destruirse. NVTX3 es solo cabeceras y viene con el CUDA Toolkit; en la emulación la macro no hace nada.
 - **Alternativas:** eventos CUDA por kernel dentro del motor (agrega sincronizaciones y cambia lo que se mide); seguir con ncu y escalar por el reloj (supone que el tiempo es proporcional al reloj, falso en kernels limitados por memoria).
 - **Consecuencias:** el notebook 09 (sección 7) guarda los `.nsys-rep` en Drive para abrirlos en Nsight Systems, y compara la suma de los kernels con el bench.
+
+## ADR-031: Muestreo con un sorteo dado por el host y orden bitónico en la GPU
+
+- **Fecha:** 16 dic 2026 · **Estado:** Aceptado
+- **Contexto:** la etapa 5 elige el siguiente token con greedy, temperatura, top-k y top-p, en CPU y en GPU, reproducible con una semilla. Top-k y top-p necesitan los logits ordenados y su masa acumulada; el vocabulario es de 1024.
+- **Decisión:**
+  - **Una sola definición** para las dos versiones (`sampling.h`): T <= 0 es greedy; e = exp((l − máx)/T); orden por e descendente y, ante un empate, índice ascendente; top-k toma los K primeros; top-p, sobre la distribución de los K, deja la posición r si la masa de las anteriores es menor que p (la regla de `bench_torch.py`); el token es el primero cuya masa acumulada supera u · M.
+  - **El número aleatorio lo da el host:** `uniform(seed, step)` con splitmix64, 24 bits. Es una función pura: la CPU y la GPU sortean con el mismo u y la misma semilla repite el texto. Generar números en la GPU (cuRAND o un generador por hilo) daría secuencias distintas en cada lado y no se podría comparar token por token.
+  - **GPU, un bloque de 256 hilos por fila:** máximo con una reducción, orden bitónico de (e, índice) en memoria compartida (la fila completa cabe: hasta 2048 tokens, 24 KB), masa acumulada con un scan por trozos y de Hillis–Steele, y conteos con reducciones (el prefijo que queda y la posición elegida). Greedy usa un kernel aparte con una reducción del máximo.
+  - **Tolerancia:** el mismo token. Como la GPU suma la masa acumulada en otro orden, solo se acepta otro token si u · M (o el corte de top-p) cae a menos de 1e-5 de un límite; la prueba lo comprueba en double.
+  - Con `--device gpu`, `tinyllm_generate` sortea con el kernel sobre los logits que ya están en la GPU y baja un solo entero.
+- **Alternativas:**
+  - Selección parcial (top-k con un montículo, o umbral por búsqueda binaria sobre los logits) en lugar del orden completo: menos trabajo, pero top-p necesita la masa en orden y para 1024 tokens el orden completo cuesta 55 pasos con barrera.
+  - Radix sort o CUB: más rápido en filas largas, pero el muestreo no usa bibliotecas y para 1024 elementos el bitónico en memoria compartida es lo más simple.
+  - Muestrear siempre en la CPU (bajar los logits): con una fila cuesta lo mismo, pero en un lote de 64 filas la copia y el orden secuencial crecen con el lote.
+- **Consecuencias:** marca NVTX `sample` en el lanzador. Pruebas: 10 de CPU (definición, frecuencias de 200 000 sorteos contra la softmax con temperatura, semilla) y 4 de GPU contra CPU. El servidor (etapa 6) usa los mismos parámetros para todas las peticiones de un lote.

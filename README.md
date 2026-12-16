@@ -11,7 +11,8 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > caché KV (prefill, decode y greedy), validado contra PyTorch, en uno o varios hilos; kernels
 > GPU naive de cada operación, comparados con sus gemelos CPU, y el motor completo en GPU con la
 > misma interfaz que el de CPU; sus optimizaciones (lineal con un warp por salida y con mosaicos,
-> atención del decode con las claves repartidas) y la línea de tiempo con nsys y NVTX.
+> atención del decode con las claves repartidas) y la línea de tiempo con nsys y NVTX; muestreo del
+> siguiente token (greedy, temperatura, top-k y top-p) en CPU y GPU, reproducible con una semilla.
 
 ## Requisitos
 
@@ -123,6 +124,11 @@ Para generar con el motor en CPU o en GPU:
 ./build/apps/tinyllm_generate --weights export/trained/weights.bin --prompts prompts.txt --out out.txt
 # --threads N reparte las lineales y la atención entre N hilos; el resultado es el mismo bit a bit
 # --device gpu usa el motor en GPU (build con -DUSE_CUDA=ON); misma salida, logits dentro de 1e-3
+# muestreo en lugar de greedy (en la GPU con --device gpu); la misma semilla repite el texto
+./build/apps/tinyllm_generate --weights export/trained/weights.bin --tokenizer quijote-1024.bpe \
+    --text "En un lugar de la Mancha" --temperature 0.8 --top-k 40 --top-p 0.9 --seed 1
+# muestreo CPU frente a GPU, con y sin copias (escenario S5)
+./build/bench/bench_sampling --out results/sampling --rows 1,4,16,64
 # medición de la lineal y del prefill/decode, CPU-seq frente a CPU-mt
 ./build/bench/bench_engine_cpu --out results/engine --threads 1,2 --weights export/trained/weights.bin --name trained
 # lo mismo en GPU (eventos CUDA): kernels naive frente a optimizados, 4 versiones de la lineal de 1 a 256 filas

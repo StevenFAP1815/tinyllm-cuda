@@ -80,8 +80,8 @@ flowchart TB
         RS[CSV + entorno JSON]
     end
     TOK[tinyllm_tokenizer<br/>entrenamiento CPU-seq y CPU-mt · encode/decode · .bpe]
-    ENG[tinyllm_engine<br/>pesos · operaciones CPU y GPU · motor CPU · motor GPU *pendiente*]
-    SMP[sampling *pendiente*]
+    ENG[tinyllm_engine<br/>pesos · operaciones CPU y GPU · motor CPU · motor GPU]
+    SMP[tinyllm_sampling<br/>greedy · temperatura · top-k · top-p, CPU y GPU]
     SRV[server *pendiente*]
     bench --> common
     bench --> CC
@@ -90,7 +90,8 @@ flowchart TB
     CC --> EMU
     ENG --> common
     ENG --> CC
-    SMP --> ENG
+    SMP --> common
+    SMP --> CC
     SRV --> ENG
     SRV --> TOK
     SRV --> SMP
@@ -100,17 +101,18 @@ flowchart TB
 | --- | --- | --- |
 | `include/tinyllm/common`, `src/common` | build_info, device_info, ModelConfig, Tensor, compare (también con cota de redondeo por elemento), Stopwatch, ThreadPool, cuda_compat.h (capa sobre la cabecera provista, [ADR-019](design-decisions.md#adr-019-emulación-de-cuda-con-la-cabecera-provista-y-una-capa-fina-propia)), DeviceBuffer (memoria de la GPU con RAII) | Hecho (0.1, 0.2, 0.5, 2.1b, 4.1) |
 | `include/tinyllm/bench`, `bench/` | estadísticas, medición CPU/GPU, CSV, `bench_memory` | Hecho (0.3) |
-| `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode`, `tinyllm_weights` (pesos por tensor), `tinyllm_generate` (validación contra PyTorch y demo) | Creciendo (0.1, 1.2, 1.3, 3.1, 3.4) |
+| `apps/` | `tinyllm_info`, `tinyllm_bpe_train`, `tinyllm_encode`, `tinyllm_weights` (pesos por tensor), `tinyllm_generate` (validación contra PyTorch y demo, greedy o con muestreo) | Creciendo (0.1, 1.2, 1.3, 3.1, 3.4, 5) |
 | `tests/unit` | una prueba por componente | Creciendo |
 | `include/tinyllm/tokenizer`, `src/tokenizer` | BPE a nivel de bytes: entrenamiento CPU-seq, CPU-mt y GPU ([ADR-013](design-decisions.md#adr-013-reglas-del-bpe-compartidas-por-cpu-y-gpu), [ADR-015](design-decisions.md#adr-015-bpe-multihilo-histogramas-locales-y-fusión-con-prefijo), [ADR-017](design-decisions.md#adr-017-bpe-en-gpu-histograma-con-atómicas-reducción-con-clave-de-64-bits-y-compactación-con-scan)), encode/decode, streaming UTF-8 y formato `.bpe` ([ADR-014](design-decisions.md#adr-014-encode-por-rango-y-formatos-del-tokenizer-y-de-los-ids)) | En curso (1.2 a 1.5) |
 | `include/tinyllm/engine`, `src/engine` | motor de inferencia: pesos (`WeightsLayout`, `ModelWeights`, [ADR-020](design-decisions.md#adr-020-pesos-del-motor-en-un-único-búfer-con-disposición-calculada)); operaciones en CPU (`ops.h`, [ADR-021](design-decisions.md#adr-021-operaciones-del-motor-como-funciones-sobre-punteros-con-stride)); `KvCache` y `CpuEngine` con prefill, decode y greedy ([ADR-022](design-decisions.md#adr-022-caché-kv-por-secuencia-fuera-del-motor)); CPU-mt con un `ThreadPool` ([ADR-023](design-decisions.md#adr-023-cpu-seq-con-bloques-en-registros-y-cpu-mt-por-salidas-idénticos-bit-a-bit)); operaciones en GPU, versión naive (`ops_gpu.h`, [ADR-024](design-decisions.md#adr-024-kernels-naive-y-tolerancia-gpu-frente-a-cpu-por-elemento)); `GpuKvCache` y `GpuEngine`, con la interfaz de la CPU ([ADR-025](design-decisions.md#adr-025-motor-gpu-con-interfaz-espejo-de-la-cpu)) y kernels naive u optimizados ([ADR-026](design-decisions.md#adr-026-versiones-de-la-lineal-según-las-filas-conservando-la-naive), [ADR-028](design-decisions.md#adr-028-lineal-con-mosaicos-en-memoria-compartida-para-el-prefill)) | Hecho en CPU (3.1–3.5) y GPU naive (4.1, 4.2); optimizaciones en curso |
-| `src/sampling`, `src/server` | muestreo y servidor | *(pendiente)* |
+| `include/tinyllm/sampling`, `src/sampling` | muestreo con una definición común ([ADR-031](design-decisions.md#adr-031-muestreo-con-un-sorteo-dado-por-el-host-y-orden-bitónico-en-la-gpu)): en CPU, orden completo e inversa de la acumulada; en GPU, un bloque por fila con orden bitónico y scan en memoria compartida; el uniforme lo da el host (`uniform(seed, step)`) | Hecho (5) |
+| `src/server` | servidor | *(pendiente)* |
 | `scripts/` | `prepare_corpus.py` | Hecho (1.1) |
 | `tests/python` | pruebas de los scripts y de la integridad de los materiales de referencia (unittest, registradas en CTest) | Creciendo |
 | `reference/` | modelo (especificación del forward), entrenamiento, exportación y medición en PyTorch; copia sin modificar con `SOURCE.md` y `SHA256SUMS` ([ADR-001](design-decisions.md#adr-001-materiales-de-referencia-provistos-y-su-integración)) | Integrado (2.1a) |
 | `server_example/` | servidor de ejemplo con modelo de juguete, base del servidor de la etapa 6; copia sin modificar | Integrado (2.1a) |
 | `external/course/ec2/common/` | `cuda_compat.h` provisto; copia sin modificar que hace toda la emulación de CUDA en CPU | Integrado (2.1b) |
-| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer), `06_train.ipynb` (entrenamiento del modelo a Drive), `07_export.ipynb` (exportaciones para el motor), `08_engine_cpu.ipynb` (motor en CPU contra PyTorch), `09_engine_gpu.ipynb` (kernels y motor GPU contra la CPU y PyTorch, compute-sanitizer, línea base GPU-naive) | Hecho (0.4, 1.1 a 1.5, 2.1a, 2.3, 3.1–3.5); 09 en curso (4.1, 4.2) |
+| `notebooks/` | `00_setup_colab.ipynb` (entorno y pruebas), `01_corpus.ipynb` (corpus a Drive), `02_bpe_cpu.ipynb` (BPE sobre el corpus), `03_tokenizer.ipynb` (tokenizer e ids a Drive), `04_bpe_cpu_mt.ipynb` (seq contra mt), `05_bpe_gpu.ipynb` (GPU contra seq y mt, compute-sanitizer), `06_train.ipynb` (entrenamiento del modelo a Drive), `07_export.ipynb` (exportaciones para el motor), `08_engine_cpu.ipynb` (motor en CPU contra PyTorch), `09_engine_gpu.ipynb` (kernels y motor GPU contra la CPU y PyTorch, compute-sanitizer, bench, nsys), `10_sampling.ipynb` (muestreo: pruebas, sanitizer, CPU frente a GPU y PyTorch S5) | Hecho (0.4, 1.1 a 1.5, 2.1a, 2.3, 3.1–3.5, 4, 5) |
 | `docs/` | arquitectura, ADR, herramientas, `journal.md` (problemas) y `experiments.md` | Vivo |
 
 ### Entrenamiento del BPE (CPU-seq)

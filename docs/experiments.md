@@ -654,3 +654,40 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **La 4 falla con el contexto corto:** con 128–224 claves el kernel solo gana 1,7–2,4×. Con pocas claves hay pocos trozos (4–7 por cabeza) y el segundo kernel (combine) agrega un lanzamiento: el costo fijo pesa tanto como el trabajo.
   - **P-013 sigue abierto, con una explicación nueva** (journal): nsys no se detiene entre kernels y aun así la suma de los kernels supera al bench en las fases optimizadas (86–206 %), no en las naive (96–106 %).
 - **Qué probar después:** repetir la sección 7 con el calentamiento de 0,5 s (en la 7.3); el prefill con mosaicos en la atención (FlashAttention, ADR-029, trabajo futuro).
+
+## EXP-021: Muestreo en CPU y en GPU, y PyTorch (escenario S5)
+- **Fecha · subetapa · máquina:** 16 dic 2026 · 5 · Colab, Tesla T4 (CPU de la misma sesión). Resultados en `MyDrive/tinyllm/results/raw/20261216-194702/sampling/`.
+- **Pregunta y lo que esperaba:** ¿elige la GPU el mismo token que la CPU, y desde cuántas filas conviene sortear en la GPU? Predicciones escritas antes de medir (notebook 10, sección 2):
+  1. ninguna fila cae a menos de un redondeo de un límite (mismo token siempre);
+  2. CPU con top-p: 30–60 µs por fila; greedy ~1 µs;
+  3. GPU con 1 fila: 20–40 µs, casi todo costo fijo; con 1 fila apenas gana o pierde, con 64 gana 10× o más; en greedy la CPU gana con pocas filas;
+  4. subir 64 filas de logits agrega 20–40 µs.
+- **Qué cambié:** el caso (greedy; top-p 0,9; top-k 50 + top-p 0,9 con T 0,8), las filas (1, 4, 16, 64) y la implementación (CPU-seq; GPU con los logits ya en la GPU; GPU+copia: subir los logits y bajar los tokens).
+- **Cómo lo medí:** `bench_sampling` (CPU con `steady_clock`, GPU con eventos CUDA; mediana de 10 tras 3 de calentamiento), vocabulario 1024, logits normales con desvío 3. PyTorch: `reference/bench_torch.py --only S5` (top-p 0,9 con `sort`, `cumsum` y `multinomial`) en la GPU y en la CPU con 2 hilos. Corrección: 10 pruebas de CPU, 4 de GPU contra CPU y compute-sanitizer (4 herramientas).
+- **Resultado:**
+
+  | Caso, filas | CPU-seq | GPU | GPU+copia | GPU / CPU |
+  | --- | --- | --- | --- | --- |
+  | greedy, 1 | 1,5 µs | 6,2 | 20,9 | 0,24× |
+  | greedy, 16 | 21,9 | 6,2 | 47,3 | 3,5× |
+  | greedy, 64 | 87,5 | 6,3 | 99,2 | 13,8× |
+  | top-p 0,9, 1 | 62,8 | 52,9 | 70,3 | 1,2× |
+  | top-p 0,9, 4 | 281 | 52,7 | 73,6 | 5,3× |
+  | top-p 0,9, 64 | 5440 | 66,8 | 156 | **81×** |
+  | top-k 50 + top-p 0,9 (T 0,8), 64 | 4400 | 63,5 | 157 | 69× |
+
+  | Escenario S5 (top-p 0,9, vocabulario 1024) | Lote 1 | Lote 64 |
+  | --- | --- | --- |
+  | Nuestro, GPU (solo el kernel) | **0,053 ms** | **0,067 ms** |
+  | PyTorch GPU, eager | 0,373 | 0,361 |
+  | PyTorch GPU, `torch.compile` | 0,342 | 0,418 |
+  | Nuestro, CPU-seq (1 hilo) | 0,063 | 5,44 |
+  | PyTorch CPU, 2 hilos | 0,253 | 6,82 |
+
+  Corrección: mismo token en CPU y GPU en todas las filas de todos los casos (también con vocabularios de 10, 1000 y 2048), 0 filas en un límite; compute-sanitizer sin errores ni conflictos. La demo da el mismo texto en CPU y en GPU con la semilla 1, y otro con la semilla 2.
+- **Conclusión:**
+  - **Predicciones 1 y 2 se cumplen** (CPU con top-p: 63–85 µs por fila, algo por encima de lo previsto).
+  - **La 3 se cumple en la forma pero no en el número:** la GPU tarda 53 µs con 1 fila, no 20–40. El orden bitónico de 1024 elementos son 55 pasos con barrera, y el scan y los conteos suman unas 20 más; con un solo bloque no hay otro trabajo que oculte esas esperas. Como el costo es fijo, con 64 filas (64 bloques) casi no sube: 67 µs, 81× la CPU. En greedy la CPU gana hasta ~4 filas.
+  - **La 4 falla:** las copias de 64 filas cuestan ~90 µs, no 20–40 (256 KB desde memoria paginable, ~5 GB/s según EXP-001, más la bajada de los tokens y la espera). Por eso el muestreo se hace donde ya están los logits: en el motor GPU, por el bus solo baja un entero por fila.
+  - **Frente a PyTorch (S5), 5–7× más rápido en la GPU.** PyTorch lanza varios kernels por paso (softmax, `sort`, `cumsum`, máscara, `multinomial`), y con 1024 elementos el tiempo es casi todo lanzamientos y esperas: 0,34–0,42 ms con cualquier lote. El kernel propio hace todo en un bloque por fila, sin salir de la memoria compartida.
+- **Qué probar después:** con 1 fila, el orden bitónico completo es lo que domina: un top-k con selección (sin ordenar todo) bajaría el costo fijo, a cambio de complicar top-p (ADR-031, alternativas).

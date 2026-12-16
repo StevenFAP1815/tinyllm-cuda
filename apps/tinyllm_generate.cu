@@ -4,6 +4,9 @@
 //   tinyllm_generate --weights W.bin --tokenizer T.bpe --text "En un lugar" [--tokens 50]
 //   --threads N reparte las lineales y la atención entre N hilos (CPU-mt); el resultado no cambia.
 //   --device gpu usa GpuEngine (4.2); la salida tiene el mismo formato (por defecto, cpu).
+//   --temperature T [--top-k K] [--top-p P] [--seed S] muestrea en lugar de greedy (etapa 5):
+//   en la CPU con --device cpu y con el kernel de muestreo con --device gpu. La misma semilla da
+//   el mismo texto (salvo un sorteo justo en un límite, ADR-031). Sin --temperature: greedy.
 //
 // Modo validación (--prompts): un prompt por línea, ids separados por espacios. Para cada uno
 // escribe en --out cuatro líneas:
@@ -16,12 +19,7 @@
 // Modo demo (--text): codifica el texto con el tokenizer, genera y muestra el texto decodificado.
 // Errores: mensaje en stderr y código 1; uso incorrecto, código 2.
 
-#include "tinyllm/common/stopwatch.h"
-#include "tinyllm/engine/engine.h"
-#include "tinyllm/engine/engine_gpu.h"
-#include "tinyllm/engine/weights.h"
-#include "tinyllm/tokenizer/tokenizer.h"
-
+// La biblioteca estándar y las cabeceras sin CUDA van antes que cuda_compat.h (ADR-019).
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -29,7 +27,19 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#include "tinyllm/common/stopwatch.h"
+#include "tinyllm/engine/engine.h"
+#include "tinyllm/engine/engine_gpu.h"
+#include "tinyllm/engine/weights.h"
+#include "tinyllm/sampling/sampling.h"
+#include "tinyllm/tokenizer/tokenizer.h"
+
+#include "tinyllm/common/cuda_compat.h"
+#include "tinyllm/common/device_buffer.h"
+#include "tinyllm/sampling/sampling_gpu.h"
 
 using namespace tinyllm;
 using namespace tinyllm::engine;
@@ -41,11 +51,14 @@ struct Args {
     std::string device = "cpu";
     int tokens = 50;
     int threads = 1;  // 1 = CPU-seq; más = CPU-mt (mismo resultado, ADR-023)
+    sampling::SamplingParams sampling;  // temperatura 0 = greedy
+    std::uint64_t seed = 0;
 };
 
 [[noreturn]] void usage(const char* why) {
     std::fprintf(stderr,
                  "error: %s\nuso: tinyllm_generate --weights W.bin --prompts prompts.txt --out out.txt [--tokens N] [--threads N] [--device cpu|gpu]\n"
+                 "     (y en los dos: [--temperature T] [--top-k K] [--top-p P] [--seed S])\n"
                  "     tinyllm_generate --weights W.bin --tokenizer T.bpe --text \"...\" [--tokens N] [--threads N] [--device cpu|gpu]\n",
                  why);
     std::exit(2);
@@ -80,6 +93,23 @@ Args parse(int argc, char** argv) {
                 usage("--threads debe ser un entero");
             }
             if (a.threads < 1) usage("--threads debe ser >= 1");
+        } else if (k == "--temperature" || k == "--top-p") {
+            float x = 0;
+            try {
+                x = std::stof(v);
+            } catch (const std::exception&) {
+                usage((k + " debe ser un número").c_str());
+            }
+            (k == "--temperature" ? a.sampling.temperature : a.sampling.top_p) = x;
+        } else if (k == "--top-k" || k == "--seed") {
+            long long x = 0;
+            try {
+                x = std::stoll(v);
+            } catch (const std::exception&) {
+                usage((k + " debe ser un entero").c_str());
+            }
+            if (k == "--top-k") a.sampling.top_k = static_cast<int>(x);
+            else a.seed = static_cast<std::uint64_t>(x);
         } else usage(("opción desconocida: " + k).c_str());
     }
     if (a.weights.empty()) usage("--weights es obligatorio");
@@ -88,6 +118,11 @@ Args parse(int argc, char** argv) {
     if (validation && a.out.empty()) usage("--prompts necesita --out");
     if (demo && a.tokenizer.empty()) usage("--text necesita --tokenizer");
     if (a.device == "gpu" && a.threads > 1) usage("--threads solo vale con --device cpu");
+    try {
+        a.sampling.validate();
+    } catch (const std::exception& e) {
+        usage(e.what());
+    }
     return a;
 }
 
@@ -110,14 +145,33 @@ std::vector<std::vector<int>> read_prompts(const std::string& path) {
 
 struct Generation {
     std::vector<float> logits;  // de la última posición del prompt
-    std::vector<int> greedy;
+    std::vector<int> greedy;  // los tokens generados (greedy o muestreados)
     double prefill_ms = 0, decode_ms_per_token = 0;
 };
+
+// El token del paso step con muestreo: en la CPU sobre los logits del host, o con el kernel sobre
+// los logits que GpuEngine deja en la GPU (solo baja un entero).
+template <typename Engine>
+int sample_token(Engine& engine, const float* host_logits, const Args& a, int step) {
+    const int vocab = engine.config().vocab_size;
+    const float u = sampling::uniform(a.seed, static_cast<std::uint64_t>(step));
+    if constexpr (std::is_same_v<Engine, GpuEngine>) {
+        DeviceBuffer<float> du(1);
+        DeviceBuffer<int> dt(1);
+        du.upload(&u, 1);
+        sampling::gpu::sample_batch(engine.device_logits(), 1, vocab, a.sampling, du.get(), dt.get());
+        int token = 0;
+        dt.download(&token, 1);
+        return token;
+    } else {
+        return sampling::sample(host_logits, vocab, a.sampling, u);
+    }
+}
 
 // Engine: CpuEngine o GpuEngine (misma interfaz). Con GpuEngine los tiempos incluyen la copia de
 // los logits al host, que espera a la GPU: el reloj del host mide el trabajo terminado.
 template <typename Engine>
-Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new) {
+Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new, const Args& a) {
     const ModelConfig& c = engine.config();
     typename Engine::Cache cache(c);
     Generation g;
@@ -126,7 +180,15 @@ Generation generate(Engine& engine, const std::vector<int>& prompt, int n_new) {
     g.prefill_ms = sw.elapsed_ms();
     g.logits.assign(logits, logits + c.vocab_size);
     sw.restart();
-    g.greedy = engine.continue_greedy(cache, logits, n_new);
+    if (a.sampling.greedy()) {
+        g.greedy = engine.continue_greedy(cache, logits, n_new);
+    } else {
+        for (int i = 0; i < n_new; ++i) {
+            g.greedy.push_back(sample_token(engine, logits, a, i));
+            if (cache.full()) break;
+            logits = engine.decode_step(g.greedy.back(), cache);
+        }
+    }
     // Pasos de decode = tokens generados menos el último, que no se vuelve a procesar
     // (o que ya no cabe en la caché).
     const int steps = static_cast<int>(g.greedy.size()) - 1;
@@ -140,7 +202,7 @@ int run_validation(const Args& a, Engine& engine) {
     std::FILE* out = std::fopen(a.out.c_str(), "w");
     if (!out) throw std::runtime_error("no se pudo escribir " + a.out);
     for (std::size_t i = 0; i < prompts.size(); ++i) {
-        const Generation g = generate(engine, prompts[i], a.tokens);
+        const Generation g = generate(engine, prompts[i], a.tokens, a);
         std::fprintf(out, "prompt %zu %zu\nlogits", i, prompts[i].size());
         for (float v : g.logits) std::fprintf(out, " %.9g", v);
         std::fprintf(out, "\ngreedy");
@@ -163,7 +225,7 @@ int run_demo(const Args& a, Engine& engine) {
     }
     const auto ids = tok.encode(a.text);
     const std::vector<int> prompt(ids.begin(), ids.end());
-    const Generation g = generate(engine, prompt, a.tokens);
+    const Generation g = generate(engine, prompt, a.tokens, a);
     const std::vector<tokenizer::TokenId> out(g.greedy.begin(), g.greedy.end());
     std::printf("prompt   : %s\ngenerado : %s\n\n", a.text.c_str(), tok.decode(out).c_str());
     std::printf("prompt %zu tokens · prefill %.1f ms · %zu tokens generados · decode %.2f ms/token\n", prompt.size(),

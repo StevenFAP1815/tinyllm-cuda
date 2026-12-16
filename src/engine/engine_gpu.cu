@@ -7,6 +7,7 @@
 // error de cualquiera de ellos que haya fallado durante la ejecución.
 
 // La biblioteca estándar y las cabeceras del proyecto van antes que cuda_compat.h (ADR-019).
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@
 
 #include "tinyllm/common/cuda_compat.h"
 #include "tinyllm/common/device_buffer.h"
+#include "tinyllm/common/nvtx.h"
 #include "tinyllm/engine/ops_gpu.h"
 
 namespace tinyllm::engine {
@@ -66,6 +68,7 @@ struct GpuEngine::Buffers {
     DeviceBuffer<float> weights;
     DeviceBuffer<int> tokens;
     DeviceBuffer<float> x, normed, tmp, qkv, attn, hidden, logits;
+    DeviceBuffer<float> attn_workspace;  // parciales de la atención split-K (ADR-029)
 };
 
 GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
@@ -85,6 +88,10 @@ GpuEngine::GpuEngine(const ModelWeights& weights, GpuKernels kernels)
     b.attn = DeviceBuffer<float>(rows_of(N, d));
     b.hidden = DeviceBuffer<float>(rows_of(N, config_.d_ff()));
     b.logits = DeviceBuffer<float>(static_cast<std::size_t>(config_.vocab_size));
+    // Se reserva una vez para el peor caso (kAttentionSplitMaxQueries consultas que ven todo el
+    // contexto): un cudaMalloc dentro del forward sincronizaría la GPU en cada token.
+    b.attn_workspace = DeviceBuffer<float>(gpu::attention_split_workspace_floats(
+        std::min(gpu::kAttentionSplitMaxQueries, N), config_.n_heads, config_.head_dim, N));
 }
 
 GpuEngine::~GpuEngine() = default;
@@ -101,6 +108,7 @@ void GpuEngine::check_cache(const GpuKvCache& cache) const {
 }
 
 const float* GpuEngine::prefill(const int* tokens, int n, GpuKvCache& cache) {
+    TINYLLM_NVTX_RANGE("prefill");
     check_cache(cache);
     if (cache.pos() != 0) throw std::invalid_argument("prefill: la caché no está vacía (usar reset())");
     if (n < 1 || n > config_.max_seq_len) {
@@ -111,6 +119,7 @@ const float* GpuEngine::prefill(const int* tokens, int n, GpuKvCache& cache) {
 }
 
 const float* GpuEngine::decode_step(int token, GpuKvCache& cache) {
+    TINYLLM_NVTX_RANGE("decode");
     check_cache(cache);
     if (cache.full()) throw std::runtime_error("decode: la caché está llena (" + std::to_string(cache.capacity()) + " posiciones)");
     return forward(&token, 1, cache);
@@ -149,7 +158,7 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     const float* W = b.weights.get();
     float *x = b.x.get(), *normed = b.normed.get(), *tmp = b.tmp.get();
     float *qkv = b.qkv.get(), *attn = b.attn.get(), *hidden = b.hidden.get();
-    // La única operación con versión optimizada por ahora es la lineal (4.3a).
+    // Las operaciones con versión optimizada son la lineal (4.3a, 4.3b) y la atención (4.3c).
     const bool naive = kernels_ == GpuKernels::naive;
     auto linear = [naive](const float* in_x, const float* w_, const float* bias, float* y, int rows, int in, int out) {
         if (naive) gpu::linear_naive(in_x, w_, bias, y, rows, in, out);
@@ -159,6 +168,7 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     gpu::embed(b.tokens.get(), n, pos, W + layout_.tok_emb(), c.vocab_size, W + layout_.pos_emb(), c.max_seq_len, d, x);
 
     for (int l = 0; l < c.n_layers; ++l) {
+        TINYLLM_NVTX_RANGE("capa");
         const LayerWeights w = layer_weights(layout_, W, l);
 
         gpu::layernorm(x, w.ln1_w, w.ln1_b, normed, n, d, c.layernorm_eps);
@@ -170,8 +180,9 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
         gpu::layernorm(x, w.ln2_w, w.ln2_b, normed, n, d, c.layernorm_eps);
         linear(normed, w.qkv_w, w.qkv_b, qkv, n, d, 3 * d);
         gpu::store_kv(qkv, n, d, cache.k(l), cache.v(l), pos);
-        gpu::attention(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d,
-                       {n, pos + n, pos, c.n_heads, c.head_dim, c.window});
+        const gpu::AttentionShape shape{n, pos + n, pos, c.n_heads, c.head_dim, c.window};
+        if (naive) gpu::attention_naive(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d, shape);
+        else gpu::attention(qkv, 3 * d, cache.k(l), cache.v(l), d, attn, d, shape, b.attn_workspace.get(), b.attn_workspace.size());
         linear(attn, w.proj_w, w.proj_b, tmp, n, d, d);
         gpu::add(x, tmp, nd);
 
@@ -183,6 +194,7 @@ const float* GpuEngine::forward(const int* tokens, int n, GpuKvCache& cache) {
     }
     cache.advance(n);
 
+    TINYLLM_NVTX_RANGE("logits");
     const float* last = x + rows_of(n - 1, d);
     gpu::layernorm(last, W + layout_.ln_f_w(), W + layout_.ln_f_b(), normed, 1, d, c.layernorm_eps);
     linear(normed, W + layout_.tok_emb(), nullptr, b.logits.get(), 1, d, c.vocab_size);

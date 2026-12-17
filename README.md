@@ -103,7 +103,7 @@ clona la rama indicada en `BRANCH`):
 | `11_server.ipynb` (`make_nb11.py`) | servidor con batching continuo: pruebas, ThreadSanitizer, compute-sanitizer, demo, lotes, latencia y nsys | `results/raw/<sello>/server/` |
 | `12_benchmarks.ipynb` (`make_nb12.py`) | todas las mediciones de la etapa 7 y el marcador S1–S7 contra PyTorch | `results/raw/<sello>/bench/` |
 | **`master.ipynb`** (`make_master.py`) | **notebook maestro:** `run_all_tests.sh`, corrección contra PyTorch y todas las tablas y figuras del informe, con un resumen final | `results/raw/<sello>/bench/` |
-| `13_demo.ipynb` (`make_nb13.py`) | demo: 8 clientes con 3 prompts cada uno, servidor con lote máximo 4 y métricas en vivo; la misma carga en GPU y en CPU | (solo salida en pantalla) |
+| `13_demo.ipynb` (`make_nb13.py`) | demo: 8 clientes con 4 prompts cada uno (20–200 tokens), servidor con lote máximo 4 y métricas en vivo; la misma carga en GPU y en CPU | (solo salida en pantalla) |
 
 ## Modelo de referencia
 

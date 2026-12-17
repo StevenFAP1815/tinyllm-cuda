@@ -362,7 +362,9 @@ TEST_F(OpsGpu, LinearChoosesTilesByRowsAndWeightSize) {
     EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW - 1, in, out_large));
     EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW, in, out_large));
     EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));
-    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
+    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) {
+        EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
+    }
     EXPECT_GT(gpu::l2_cache_bytes(), 0u);
 }
 

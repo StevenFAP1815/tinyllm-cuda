@@ -22,6 +22,7 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 | Informe, con las gráficas y el resumen de todos los experimentos | [`report/report.pdf`](report/report.pdf) |
 | Pruebas: build CPU y build CUDA, todo CTest | `./run_all_tests.sh` |
 | Notebook que clona, compila, prueba y reproduce cada tabla y figura del informe | [`notebooks/master.ipynb`](notebooks/master.ipynb) |
+| Demo: el servidor atiende a varios clientes a la vez, con métricas en vivo | [`notebooks/13_demo.ipynb`](notebooks/13_demo.ipynb) |
 | Pesos entrenados y tokenizer | se reproducen con los notebooks `01`, `03`, `06` y `07` (sección [Colab](#colab)); el corpus, el tokenizer y los pesos quedan en `MyDrive/tinyllm/` |
 | Registro completo de experimentos, problemas y decisiones | `docs/experiments.md`, `docs/journal.md`, `docs/design-decisions.md` |
 
@@ -102,6 +103,7 @@ clona la rama indicada en `BRANCH`):
 | `11_server.ipynb` (`make_nb11.py`) | servidor con batching continuo: pruebas, ThreadSanitizer, compute-sanitizer, demo, lotes, latencia y nsys | `results/raw/<sello>/server/` |
 | `12_benchmarks.ipynb` (`make_nb12.py`) | todas las mediciones de la etapa 7 y el marcador S1–S7 contra PyTorch | `results/raw/<sello>/bench/` |
 | **`master.ipynb`** (`make_master.py`) | **notebook maestro:** `run_all_tests.sh`, corrección contra PyTorch y todas las tablas y figuras del informe, con un resumen final | `results/raw/<sello>/bench/` |
+| `13_demo.ipynb` (`make_nb13.py`) | demo: 8 clientes con 3 prompts cada uno, servidor con lote máximo 4 y métricas en vivo; la misma carga en GPU y en CPU | (solo salida en pantalla) |
 
 ## Modelo de referencia
 

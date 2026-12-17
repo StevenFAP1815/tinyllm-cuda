@@ -17,7 +17,7 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 > decode en lote para todas las peticiones activas; mediciones del informe y marcador S1–S7 contra
 > PyTorch en una sola sesión (notebook `12_benchmarks`, EXP-023); informe y notebook maestro.
 
-| Entregable | Dónde |
+| Qué | Dónde |
 | --- | --- |
 | Informe, con las gráficas y el resumen de todos los experimentos | [`report/report.pdf`](report/report.pdf) |
 | Pruebas: build CPU y build CUDA, todo CTest | `./run_all_tests.sh` |

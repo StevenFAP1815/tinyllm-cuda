@@ -1,29 +1,3 @@
-// Mide el motor en GPU: kernels naive (4.1, 4.2) frente a optimizados (4.3) (ADR-009, ADR-026, ADR-028).
-//
-//   bench_engine_gpu --out DIR [--warmup 3] [--runs 10] [--skip-linear 1]
-//                    [--rows 1,2,4,...] [--linear naive,warp,tiled,tiled4x4] [--kernels naive,optimized]
-//                    [--profile prefill|decode]
-//                    [--weights W.bin --name NOMBRE [--prefill 256[,512,...]] [--decode-from 128[,...]] [--decode 32]] ...
-//
-// 1. La lineal aislada, cada versión de --linear, con las formas de bench_engine_cpu y las filas de
-//    --rows (de 1, el decode, a 256, un prefill): solo el kernel, con los datos ya en la GPU. El
-//    barrido de filas dice desde cuántas filas conviene cada versión.
-// 2. Por cada --weights y cada modo de --kernels: prefill de cada largo de --prefill y decode de
-//    --decode tokens tras un prompt de cada largo de --decode-from (el costo por token según crece
-//    el contexto), de punta a punta: subir los ids, todos los kernels y bajar los logits (en el
-//    decode, también el argmax en el host entre pasos). Los largos que no caben en el contexto
-//    del modelo se recortan a lo que cabe.
-//
-// Tiempos con eventos CUDA (bench/gpu_timer.h): mediana de --runs corridas tras --warmup.
-// Escribe DIR/engine_gpu.csv y DIR/engine_gpu.env.json. GFLOP/s cuenta solo las lineales, como
-// bench_engine_cpu, para comparar las dos tablas fila por fila.
-//
-// --profile prefill|decode no mide: para cada modelo y modo hace una corrida de calentamiento y
-// después una sola corrida de esa fase entre cudaProfilerStart y cudaProfilerStop, para que
-// `ncu --profile-from-start off` perfile solo esos kernels (tiempos por kernel, ADR-027).
-// Sin GPU corre emulado: sirve para comprobar que funciona, nunca para medir (ADR-019); con
-// --skip-linear 1 se salta la sección 1, que emulada lanzaría cientos de miles de hilos del sistema.
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -36,7 +10,7 @@
 #include <vector>
 
 #include "tinyllm/bench/results.h"
-#include "tinyllm/engine/engine.h"  // argmax
+#include "tinyllm/engine/engine.h"
 #include "tinyllm/engine/engine_gpu.h"
 #include "tinyllm/engine/weights.h"
 
@@ -172,9 +146,6 @@ void report(bench::CsvWriter& csv, const bench::Record& r) {
     std::fflush(stdout);
 }
 
-// ---- 1. La lineal aislada ------------------------------------------------------------------------
-
-// Las versiones de la lineal que mide --linear, con su nombre en el CSV.
 struct LinearVersion {
     const char* name;
     const char* impl;
@@ -188,14 +159,14 @@ const LinearVersion kLinearVersions[] = {{"naive", "GPU-naive", gpu::linear_naiv
 const LinearVersion& linear_version(const std::string& name) {
     for (const LinearVersion& v : kLinearVersions)
         if (name == v.name) return v;
-    throw std::invalid_argument("versión de la lineal desconocida: " + name);  // --linear ya se validó
+    throw std::invalid_argument("versión de la lineal desconocida: " + name);
 }
 
 void bench_linear(const Args& a, bench::CsvWriter& csv) {
     struct Shape { const char* what; int in, out; };
     const Shape shapes[] = {{"qkv d256", 256, 768},   {"fc1 d256", 256, 1024},   {"fc2 d256", 1024, 256},
                             {"qkv d1024", 1024, 3072}, {"fc2 d1024", 4096, 1024},
-                            {"o d1024", 1024, 1024}};  // W de 4 MB: toda la L2 de la T4 (ADR-028)
+                            {"o d1024", 1024, 1024}};
     std::mt19937 rng(0);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     for (const Shape& s : shapes) {
@@ -225,15 +196,13 @@ void bench_linear(const Args& a, bench::CsvWriter& csv) {
     }
 }
 
-// ---- 2. Prefill y decode de punta a punta --------------------------------------------------------
-
 double linear_flops_per_token(const ModelConfig& c) {
     const double d = c.d_model;
     return 2.0 * c.n_layers * (3 * d * d + d * d + 2 * 4 * d * d);
 }
 
 struct ModelInputs {
-    std::vector<int> prefill, decode_from;  // recortados al contexto, sin repetidos
+    std::vector<int> prefill, decode_from;
     std::vector<int> prompt;
 };
 
@@ -282,8 +251,6 @@ void bench_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, b
     for (int from : in.decode_from) bench_decode(m, c, engine, cache, in.prompt, from, kernels, csv);
 }
 
-// Decode: el prefill de `from` tokens va antes de cada medición y queda fuera; se mide el bloque
-// de `decode` pasos (con un evento antes y otro después) y se informa por token.
 void bench_decode(const ModelRun& m, const ModelConfig& c, GpuEngine& engine, GpuKvCache& cache,
                   const std::vector<int>& prompt, int from, GpuKernels kernels, bench::CsvWriter& csv) {
     const double per_token = linear_flops_per_token(c), logits = 2.0 * c.d_model * c.vocab_size;
@@ -316,10 +283,6 @@ void bench_decode(const ModelRun& m, const ModelConfig& c, GpuEngine& engine, Gp
     report(csv, d);
 }
 
-// Calentamiento (sin perfilar) y una corrida de la fase pedida entre cudaProfilerStart y
-// cudaProfilerStop. En el decode, el prefill previo queda fuera de la región perfilada.
-// El calentamiento repite la fase durante al menos 0,5 s: la T4 sube el reloj de a poco, y con una
-// sola corrida corta (4 ms) la fase perfilada corría todavía a reloj bajo (EXP-020, P-013).
 void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels, const std::string& phase) {
     const ModelConfig& c = w.config();
     const ModelInputs in = model_inputs(m, c);
@@ -345,7 +308,7 @@ void profile_model(const ModelRun& m, const ModelWeights& w, GpuKernels kernels,
                 phase == "prefill" ? in.prefill.front() : m.decode, phase == "prefill" ? "tokens" : "pasos");
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
@@ -361,7 +324,6 @@ int main(int argc, char** argv) {
         }
         bench::CsvWriter csv(a.out + "/engine_gpu.csv");
         bench::write_environment(a.out + "/engine_gpu.env.json");
-        // gpu::linear elige su versión con este dato (ADR-028): se informa para poder revisarlo.
         std::printf("caché L2: %.1f MB (mosaicos desde %d filas si W no cabe, desde %d si cabe)\n",
                     gpu::l2_cache_bytes() / 1048576.0, gpu::kTiledMinRowsLargeW, gpu::kTiledMinRowsSmallW);
         if (!a.skip_linear) bench_linear(a, csv);

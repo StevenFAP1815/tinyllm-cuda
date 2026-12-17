@@ -741,7 +741,7 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
 
 ## EXP-023: Mediciones del informe y marcador S1–S7 en una sola sesión
 - **Fecha · subetapa · máquina:** 16 dic 2026 · 7 · Colab: Tesla T4 (driver 580.82.07, CUDA 13.0, reloj máx. 1590 MHz), Intel Xeon @ 2,00 GHz con 2 vCPU (1 núcleo físico con 2 hilos), PyTorch 2.14.1+cu130. Notebook `12_benchmarks`, resultados en `MyDrive/tinyllm/results/raw/20261216-210149/bench/`.
-- **Pregunta y lo que esperaba:** las mediciones obligatorias del informe y el marcador contra PyTorch, en la misma sesión para poder compararlas. Cada sección del notebook tiene su predicción escrita antes de medir; las principales: la lineal en GPU gana desde 1 fila aun con copias; LayerNorm/GELU/convolución con copias cruzan entre 64 y 256 filas; la atención entre 16 y 64; el umbral de los mosaicos sube de 16 a 32–64 filas; el encode en GPU, sin ventaja clara sobre CPU-seq; ganamos S1 (2–4×), S5 y S7, perdemos S3 (0,3–0,6×) y S4.
+- **Pregunta y lo que esperaba:** todas las mediciones del informe y el marcador contra PyTorch, en la misma sesión para poder compararlas. Cada sección del notebook tiene su predicción escrita antes de medir; las principales: la lineal en GPU gana desde 1 fila aun con copias; LayerNorm/GELU/convolución con copias cruzan entre 64 y 256 filas; la atención entre 16 y 64; el umbral de los mosaicos sube de 16 a 32–64 filas; el encode en GPU, sin ventaja clara sobre CPU-seq; ganamos S1 (2–4×), S5 y S7, perdemos S3 (0,3–0,6×) y S4.
 - **Qué cambié:** nada del motor durante la medición; las mediciones nuevas usan `bench_ops`, `bench_tokenizer` y el encode CPU-mt/GPU de ADR-033.
 - **Cómo lo medí:** mediana de 10 corridas tras el calentamiento (CPU-seq del 154 M y entrenar el BPE en CPU: 3 corridas tras 1, indicado en el CSV); GPU con eventos CUDA, CPU con `steady_clock`. Corrección en la misma sesión: motor GPU contra PyTorch 10/10 (peor error 7,6e-6, mismos 50 tokens greedy) y encode CPU-mt/GPU iguales a `encode`.
 - **Resultado:**
@@ -809,3 +809,34 @@ en el orden en que se ejecutaron. Los datos crudos están en `results/raw/<sello
   - **Servidor:** la GPU pasa el 22–28 % del tiempo sin trabajo (previsto 40–60 %), esperando al host entre pasos.
   - **Una anomalía de medición:** el primer caso de cada proceso de `bench_server` salió lento (lote 1: 0,754 ms por paso, frente a 0,508 con lote 4 en el mismo proceso y 0,474 en EXP-022; S1 con contexto 32: 0,825 frente a 0,504 con 256). Es la subida del reloj de P-013: 2 corridas de calentamiento de 16 pasos son ~15 ms. `bench_server` ahora calienta al menos 0,5 s; S1 se vuelve a medir en el notebook maestro. Otra: la atención con ventana y 2048 filas dio 25 ms solo el kernel y 17,8 con copias; una medición con copias no puede ser más rápida, así que alguno de los dos números tiene ruido (a revisar en la corrida maestra).
 - **Qué probar después:** prefill de la atención con mosaicos de K y V en memoria compartida (FlashAttention) para S3/S4; prefill en lote en el servidor (EXP-022); split-K en la lineal con pocas filas; repetir S1 y el lote 1 con el calentamiento nuevo.
+
+## EXP-024: Notebook maestro: todas las pruebas y todas las mediciones del informe
+- **Fecha · subetapa · máquina:** 16 dic 2026 · 8.2 · Colab: Tesla T4 (driver 580.82.07, CUDA 13.0, reloj máx. 1590 MHz), Intel Xeon @ 2,00 GHz con 2 vCPU (1 núcleo físico), PyTorch 2.14.1+cu130. Notebook `master`, resultados y `resumen.txt` en `MyDrive/tinyllm/results/raw/20261216-234447/bench/`.
+- **Pregunta y lo que esperaba:** reproducir el informe entero desde un solo notebook (clonar, compilar, `run_all_tests.sh`, corrección y mediciones) y cerrar lo pendiente de EXP-023. Predicciones: el cruce de los mosaicos en 24–48 filas para d = 1024; con 0,5 s de calentamiento, S1 y el lote 1 bajan hasta un 10 %; el resto, los números de EXP-023 con ±10 %.
+- **Qué cambié:** nada del motor. El notebook dibuja además la línea de tiempo de nsys del servidor (`nsys_lote16.png`) a partir de las trazas.
+- **Cómo lo medí:** igual que EXP-023 (mediana de 10 tras calentamiento; eventos CUDA en GPU, `steady_clock` en CPU), todo en la misma sesión. Corrección: 10/10 contra PyTorch, peor error 7,6e-6, mismos 50 tokens greedy; todas las pruebas de los builds CPU y CUDA en verde.
+- **Resultado:**
+
+  | Medición | EXP-023 | EXP-024 |
+  | --- | --- | --- |
+  | S1 decode del entrenado, contexto 32 / 256 (ms) | 0,825 / 0,504 | 0,527 / 0,540 |
+  | S1, Torch-GPU / nuestro | 6,4 / 13,2 | 9,1 / 8,9 |
+  | S2 lote 1 / 16 (ms) | 4,20 / 33,9 | 4,16 / 28,4 |
+  | S3 prefill 154 M, 512 / 2048 (ms) | 162 / 1938 | 154 / 1805 |
+  | S4 atención causal / ventana 128, N = 2048 (ms) | 119 / 25,1 | 111 / 16,5 |
+  | S5 top-p, Torch / nuestro, lote 1 / 64 | 7,8 / 8,9 | 6,9 / 6,0 |
+  | S6 entrenar 768 fusiones (ms) y frente a HF | 146,5 · 7,1× | 146,2 · 9,9× |
+  | S7 16 clientes (tokens/s) y frente a Torch | 10 140 · 3,7× | 10 410 · 4,4× |
+  | Servidor, lote 1 / 64 (tokens/s) | 2110 / 31 480 | 2130 / 31 490 |
+  | Cruce de los mosaicos, d = 1024 (filas) | 32–48 | 32–48 |
+  | nsys: kernels / bench | 85–92 % | 86–97 % |
+  | Servidor: GPU sin trabajo, 1 petición / lote 16 | 28 / 22 % | 41 / 26 % |
+
+- **Conclusión:**
+  - **El umbral de 32 filas se confirma** (predicción cumplida): en qkv d1024 los mosaicos ganan desde 32 filas, en fc2 y o d1024 desde 48.
+  - **Hallazgo: el umbral de 128 filas (W cabe en la mitad de la L2) es alto para d = 256.** Desde que los warps de una misma salida van juntos (EXP-022), el warp también crece con las filas: qkv y fc1 de d = 256 cruzan en 32–48 filas, y con 96 filas el warp es 2,3–3× más lento que los mosaicos. Solo fc2 d256 cruza tarde, en 192: con solo 256 salidas, los mosaicos de 64 × 64 lanzan pocos bloques (4 para 40 SM con 64 filas). Afecta al prefill del modelo entrenado con 48–127 tokens; con 256 ya usa mosaicos.
+  - **El caso lento de S1 era un artefacto** (la predicción falló por quedarse corta): con el calentamiento de 0,5 s, el contexto 32 bajó un 36 % y ahora cuesta lo mismo que el de 256, como corresponde a un decode con caché cuyo costo casi no depende del contexto.
+  - **El reparto del marcador no cambia:** ganamos S1, S2, S5, S6 y S7; PyTorch gana S3 y S4 por la atención naive del prefill (74 % del prefill de 2048 tokens).
+  - **La anomalía de las copias no desapareció:** con ventana y N = 2048 ya es coherente (16,5 solo el kernel, 17,2 con copias), pero la atención con N = 512 y 1024 volvió a medir menos con copias que sin ellas (7,9 frente a 13,0 ms con N = 512). La explicación más probable es la frecuencia de la T4, que cambia según la temperatura y su límite de 70 W; la sesión no registró el reloj de cada medición. Se reporta como limitación y las diferencias menores al ~10 % se tratan como empates.
+  - **Servidor con una petición:** la GPU pasa más tiempo sin trabajo (41 %) que en EXP-023 (28 %): con una sola petición, el host (muestreo, bajar el token, lanzar los kernels) es lo que marca el ritmo.
+- **Qué probar después:** bajar el umbral de W pequeña de 128 a ~48 filas, salvo cuando los mosaicos lanzan pocos bloques (fc2 d256); registrar el reloj de la GPU junto a cada medición (`nvidia-smi --query-gpu=clocks.sm`) para separar el ruido del reloj de las diferencias reales; prefill de la atención con mosaicos (FlashAttention).

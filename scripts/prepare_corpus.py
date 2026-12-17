@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 
 GUTENBERG_URL = "https://www.gutenberg.org/cache/epub/2000/pg2000.txt"
-MIN_CORPUS_BYTES = 1_000_000  # piso de tamaño: con 1,9 MB el modelo ya sobreajusta (EXP-007)
+MIN_CORPUS_BYTES = 1_000_000
 
 _START_RE = re.compile(r"^\*\*\*\s*START OF (THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.MULTILINE)
 _END_RE = re.compile(r"^\*\*\*\s*END OF (THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.MULTILINE)
@@ -85,7 +85,7 @@ def split_train_val(paragraphs: list[str], val_fraction: float) -> tuple[list[st
     """
     if not 0.0 < val_fraction < 1.0:
         raise ValueError("val_fraction debe estar en (0, 1)")
-    sizes = [len(p.encode("utf-8")) + 1 for p in paragraphs]  # +1 por el salto de línea
+    sizes = [len(p.encode("utf-8")) + 1 for p in paragraphs]
     target = (1.0 - val_fraction) * sum(sizes)
     acc = 0
     for i, size in enumerate(sizes):

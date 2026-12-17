@@ -11,7 +11,7 @@ void require(bool condition, const std::string& message) {
     if (!condition) throw std::invalid_argument("ModelConfig: " + message);
 }
 
-}  // namespace
+}
 
 void ModelConfig::validate() const {
     require(vocab_size > 0, "vocab_size debe ser > 0");
@@ -28,13 +28,13 @@ void ModelConfig::validate() const {
 std::int64_t ModelConfig::num_parameters() const {
     const std::int64_t d = d_model, ff = d_ff();
     const std::int64_t embeddings = std::int64_t{vocab_size} * d + std::int64_t{max_seq_len} * d;
-    const std::int64_t layernorms = 3 * 2 * d;                 // 3 LN por capa: gamma y beta
-    const std::int64_t conv = std::int64_t{conv_width} * d + d;  // filtro depthwise + sesgo
-    const std::int64_t attention = 4 * d * d + 4 * d;          // Wq, Wk, Wv, Wo con sesgos
-    const std::int64_t mlp = d * ff + ff + ff * d + d;         // d -> 4d -> d con sesgos
+    const std::int64_t layernorms = 3 * 2 * d;
+    const std::int64_t conv = std::int64_t{conv_width} * d + d;
+    const std::int64_t attention = 4 * d * d + 4 * d;
+    const std::int64_t mlp = d * ff + ff + ff * d + d;
     const std::int64_t per_layer = layernorms + conv + attention + mlp;
     const std::int64_t final_ln = 2 * d;
-    return embeddings + n_layers * per_layer + final_ln;  // la proyección de salida está atada
+    return embeddings + n_layers * per_layer + final_ln;
 }
 
 std::size_t ModelConfig::kv_cache_bytes(int batch, int seq_len) const {
@@ -65,4 +65,4 @@ ModelConfig ModelConfig::scale(int d_model, int n_layers, int max_seq_len, int w
     return c;
 }
 
-}  // namespace tinyllm
+}

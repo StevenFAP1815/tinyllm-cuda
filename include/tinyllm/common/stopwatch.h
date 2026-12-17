@@ -1,7 +1,4 @@
 #pragma once
-// Cronómetro de pared con std::chrono::steady_clock (monótono: no salta si cambia la hora
-// del sistema). Por eso es el reloj de todos los tiempos de CPU.
-// Los tiempos de GPU se toman con eventos CUDA, no con esto.
 
 #include <chrono>
 
@@ -26,7 +23,6 @@ private:
     Clock::time_point start_;
 };
 
-// Tiempo en milisegundos de una sola llamada a fn().
 template <typename Fn>
 double time_ms(Fn&& fn) {
     Stopwatch sw;
@@ -34,4 +30,4 @@ double time_ms(Fn&& fn) {
     return sw.elapsed_ms();
 }
 
-}  // namespace tinyllm
+}

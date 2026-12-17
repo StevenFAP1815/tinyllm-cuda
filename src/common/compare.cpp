@@ -12,7 +12,6 @@ CompareResult compare(const float* actual, const float* expected, std::size_t n,
     for (std::size_t i = 0; i < n; ++i) {
         const double a = actual[i], b = expected[i];
         if (!std::isfinite(a) || !std::isfinite(b)) {
-            // Dos NaN o dos infinitos iguales no cuentan como iguales: un NaN siempre es un error.
             if (!(std::isinf(a) && std::isinf(b) && a == b)) ++r.mismatches;
             continue;
         }
@@ -50,7 +49,6 @@ CompareResult compare_with_bounds(const float* actual, const float* expected, co
         if (std::fabs(b) > 1e-12) r.max_rel_error = std::fmax(r.max_rel_error, abs_err / std::fabs(b));
         if (abs_err > bound) {
             ++r.mismatches;
-            // Con cota 0 y error > 0, el cociente es infinito: queda claro que debía ser exacto.
             r.max_bound_ratio = bound > 0 ? std::fmax(r.max_bound_ratio, abs_err / bound) : INFINITY;
         } else if (bound > 0) {
             r.max_bound_ratio = std::fmax(r.max_bound_ratio, abs_err / bound);
@@ -69,4 +67,4 @@ std::string CompareResult::summary() const {
     return os.str();
 }
 
-}  // namespace tinyllm
+}

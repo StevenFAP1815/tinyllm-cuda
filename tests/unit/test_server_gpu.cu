@@ -1,8 +1,3 @@
-// El servidor con el motor en lote de la GPU (etapa 6): mismas respuestas que con el de la CPU.
-// Greedy, con peticiones que entran y salen del lote (decode_batch con 1, 2 y 3 filas). Los logits
-// difieren en el redondeo (cota de 1e-3, test_engine_gpu); con pesos aleatorios los dos mejores
-// logits no están casi empatados, así que el greedy coincide.
-
 #include <gtest/gtest.h>
 
 #include <future>
@@ -51,4 +46,4 @@ TEST(ServerGpu, SameAnswersAsTheCpuEngine) {
     EXPECT_EQ(run(gpu), run(cpu));
 }
 
-}  // namespace
+}

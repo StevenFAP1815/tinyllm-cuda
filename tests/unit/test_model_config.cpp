@@ -19,13 +19,10 @@ TEST(ModelConfig, TrainedConfigMatchesReferenceModel) {
 }
 
 TEST(ModelConfig, TrainedParameterCountIsAboutFiveMillion) {
-    // Desglose a mano para d=256, V=1024, N=256, 6 capas:
-    //   embeddings 327 680 + 6 x 791 552 por capa + LN final 512 = 5 077 504
     EXPECT_EQ(ModelConfig::trained().num_parameters(), 5'077'504);
 }
 
 TEST(ModelConfig, LargestScaleConfigIsAbout150M) {
-    // d_model 1024, 12 capas, contexto 2048: unos 150 M de parámetros, 0,6 GB en FP32.
     const ModelConfig c = ModelConfig::scale(1024, 12, 2048);
     EXPECT_EQ(c.n_heads, 16);
     const double params = static_cast<double>(c.num_parameters());
@@ -35,8 +32,6 @@ TEST(ModelConfig, LargestScaleConfigIsAbout150M) {
 }
 
 TEST(ModelConfig, ParameterCountsMatchExportedModels) {
-    // Suma de numel() de cada modelo de PyTorch exportado en notebooks/07_export.ipynb. Si el
-    // conteo de C++ se desalinea, el cargador de pesos leería tensores corridos.
     struct Case {
         ModelConfig config;
         long long pytorch_params;
@@ -44,7 +39,7 @@ TEST(ModelConfig, ParameterCountsMatchExportedModels) {
     const Case cases[] = {
         {ModelConfig::trained(), 5'077'504},
         {ModelConfig::scale(512, 6, 512), 19'723'264},
-        {ModelConfig::scale(512, 6, 512, 128), 19'723'264},  // la ventana no agrega parámetros
+        {ModelConfig::scale(512, 6, 512, 128), 19'723'264},
         {ModelConfig::scale(768, 12, 1024), 86'693'376},
         {ModelConfig::scale(1024, 12, 2048), 154'388'480},
     };
@@ -55,14 +50,13 @@ TEST(ModelConfig, ParameterCountsMatchExportedModels) {
 
 TEST(ModelConfig, KvCacheBytes) {
     const ModelConfig c = ModelConfig::trained();
-    // 2 (K y V) x 6 capas x 1 petición x 256 posiciones x 256 canales x 4 bytes = 3 MiB
     EXPECT_EQ(c.kv_cache_bytes(1, 256), 3u * 1024 * 1024);
     EXPECT_EQ(c.kv_cache_bytes(64, 256), 64u * c.kv_cache_bytes(1, 256));
 }
 
 TEST(ModelConfig, ValidateRejectsInconsistentHeads) {
     ModelConfig c;
-    c.n_heads = 3;  // 3 x 64 != 256
+    c.n_heads = 3;
     EXPECT_THROW(c.validate(), std::invalid_argument);
 }
 

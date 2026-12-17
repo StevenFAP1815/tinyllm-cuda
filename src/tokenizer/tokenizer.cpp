@@ -49,7 +49,6 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
     for (std::size_t i = 0; i < n; ++i) tok[i] = static_cast<unsigned char>(text[i]);
     if (n < 2 || merges_.empty()) return tok;
 
-    // Lista doblemente enlazada sobre las posiciones originales.
     constexpr std::size_t kNone = static_cast<std::size_t>(-1);
     std::vector<std::size_t> next(n), prev(n);
     std::vector<char> alive(n, 1);
@@ -58,8 +57,6 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
         prev[i] = i > 0 ? i - 1 : kNone;
     }
 
-    // Candidatos (rango, posición): sale primero el menor rango y, a igual rango, la posición
-    // más a la izquierda. Así se reproduce "fusión por fusión, de izquierda a derecha".
     using Cand = std::pair<int, std::size_t>;
     std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> heap;
     auto push = [&](std::size_t i) {
@@ -72,7 +69,6 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
     while (!heap.empty()) {
         const auto [r, i] = heap.top();
         heap.pop();
-        // Candidato obsoleto: la posición ya fue absorbida o su vecino cambió.
         if (!alive[i] || next[i] == kNone || rank_of(tok[i], tok[next[i]]) != r) continue;
 
         const std::size_t j = next[i];
@@ -81,8 +77,8 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
         next[i] = next[j];
         if (next[j] != kNone) prev[next[j]] = i;
 
-        push(prev[i]);  // (anterior, nuevo)
-        push(i);        // (nuevo, siguiente)
+        push(prev[i]);
+        push(i);
     }
 
     std::vector<TokenId> out;
@@ -94,8 +90,6 @@ std::vector<TokenId> Tokenizer::encode_mt(std::string_view text, ThreadPool& poo
     const std::size_t n = text.size(), T = pool.num_threads();
     if (T <= 1 || n < 2 * T) return encode(text);
 
-    // Bordes: desde el corte n·k/T, la primera posición i cuyo par (text[i-1], text[i]) no
-    // aparece dentro de ningún token. Ahí ninguna fusión puede unir los dos lados.
     std::vector<std::size_t> cuts = {0};
     for (std::size_t k = 1; k < T; ++k) {
         std::size_t i = std::max(n * k / T, cuts.back() + 1);
@@ -123,11 +117,10 @@ std::string Tokenizer::decode(const std::vector<TokenId>& tokens) const {
     return decode_tokens(vocab_, tokens);
 }
 
-// ------------------------------------------------------------------ serialización
 namespace {
 constexpr const char* kMagic = "tinyllm-bpe";
 constexpr int kVersion = 1;
-}  // namespace
+}
 
 std::string Tokenizer::serialize() const {
     std::ostringstream out;
@@ -179,9 +172,7 @@ Tokenizer Tokenizer::load(const std::string& path) {
     return deserialize(data);
 }
 
-// ------------------------------------------------------------------ streaming
 namespace {
-// Longitud esperada de la secuencia UTF-8 que empieza con `lead`; 0 si no es byte inicial.
 int utf8_seq_len(unsigned char lead) {
     if (lead < 0x80) return 1;
     if (lead >= 0xC2 && lead <= 0xDF) return 2;
@@ -189,8 +180,8 @@ int utf8_seq_len(unsigned char lead) {
     if (lead >= 0xF0 && lead <= 0xF4) return 4;
     return 0;
 }
-const std::string kReplacement = "\xEF\xBF\xBD";  // U+FFFD
-}  // namespace
+const std::string kReplacement = "\xEF\xBF\xBD";
+}
 
 std::string Utf8StreamDecoder::push(TokenId token) {
     pending_ += tokenizer_->token_bytes(token);
@@ -198,13 +189,12 @@ std::string Utf8StreamDecoder::push(TokenId token) {
     std::size_t i = 0;
     while (i < pending_.size()) {
         const int len = utf8_seq_len(static_cast<unsigned char>(pending_[i]));
-        if (len == 0) {  // byte que no puede iniciar un carácter
+        if (len == 0) {
             out += kReplacement;
             ++i;
             continue;
         }
         if (i + len > pending_.size()) {
-            // Quizá llega el resto en el próximo token, salvo que ya se vea un byte inválido.
             bool ok = true;
             for (std::size_t k = i + 1; k < pending_.size(); ++k) {
                 ok = ok && (static_cast<unsigned char>(pending_[k]) & 0xC0) == 0x80;
@@ -235,4 +225,4 @@ std::string Utf8StreamDecoder::flush() {
     return out;
 }
 
-}  // namespace tinyllm::tokenizer
+}

@@ -19,7 +19,6 @@ std::string random_text(std::mt19937& rng, std::size_t n, const std::string& alp
     return s;
 }
 
-// Oráculo directo: aplica cada fusión en orden de rango sobre toda la secuencia.
 std::vector<TokenId> reference_encode(const Tokenizer& tok, const std::string& text) {
     std::vector<TokenId> seq;
     for (unsigned char c : text) seq.push_back(c);
@@ -41,7 +40,7 @@ std::vector<TokenId> reference_encode(const Tokenizer& tok, const std::string& t
 
 const std::string kAlphabet = "el quijote, dijo sancho. ñáé—¿?\n";
 
-}  // namespace
+}
 
 TEST(Tokenizer, ByteOnlyTokenizerIsIdentity) {
     const Tokenizer tok;
@@ -51,7 +50,6 @@ TEST(Tokenizer, ByteOnlyTokenizerIsIdentity) {
     EXPECT_EQ(tok.decode({0xC3, 0xB1}), "ñ");
 }
 
-// encode sobre el texto de entrenamiento reproduce exactamente la tokenización del entrenamiento.
 TEST(Tokenizer, EncodeMatchesTrainingTokens) {
     std::mt19937 rng(11);
     for (int trial = 0; trial < 4; ++trial) {
@@ -62,18 +60,15 @@ TEST(Tokenizer, EncodeMatchesTrainingTokens) {
     }
 }
 
-// Sobre texto nuevo, encode coincide con el oráculo de "una fusión a la vez".
 TEST(Tokenizer, EncodeMatchesReferenceOnUnseenText) {
     std::mt19937 rng(12);
     const auto tok = Tokenizer::from_training(train_bpe(random_text(rng, 8000, kAlphabet), {256 + 200, 2}));
     for (std::size_t n : {0u, 1u, 2u, 3u, 50u, 3000u}) {
-        const auto text = random_text(rng, n, kAlphabet + "xyz");  // incluye bytes no vistos
+        const auto text = random_text(rng, n, kAlphabet + "xyz");
         EXPECT_EQ(tok.encode(text), reference_encode(tok, text)) << "n=" << n;
     }
 }
 
-// encode_mt da lo mismo que encode con cualquier número de hilos, también cuando un borde cae
-// dentro de una racha o cerca del final.
 TEST(Tokenizer, EncodeMtMatchesEncode) {
     std::mt19937 rng(13);
     const auto tok = Tokenizer::from_training(train_bpe(random_text(rng, 8000, kAlphabet), {256 + 200, 2}));
@@ -86,8 +81,6 @@ TEST(Tokenizer, EncodeMtMatchesEncode) {
     }
 }
 
-// Sin ningún borde seguro (todo el texto es una racha que el vocabulario puede fusionar), encode_mt
-// no parte el texto y sigue dando lo mismo.
 TEST(Tokenizer, EncodeMtWithoutSafeBoundaries) {
     const std::string text(1000, 'a');
     const auto tok = Tokenizer::from_training(train_bpe(text, {256 + 6, 2}));
@@ -95,7 +88,6 @@ TEST(Tokenizer, EncodeMtWithoutSafeBoundaries) {
     EXPECT_EQ(tok.encode_mt(text, pool), tok.encode(text));
 }
 
-// encode_gpu (emulado sin nvcc) da lo mismo que encode, con rachas y bytes no vistos.
 TEST(Tokenizer, EncodeGpuMatchesEncode) {
     if (!bpe_gpu_available()) GTEST_SKIP() << "sin GPU";
     std::mt19937 rng(14);
@@ -118,7 +110,6 @@ TEST(Tokenizer, OverlappingRunsMergeLeftToRight) {
 }
 
 TEST(Tokenizer, LowerRankWinsOverLeftmost) {
-    // (b, c) tiene rango 0 y (a, b) rango 1: en "abc" se fusiona primero "bc".
     const Tokenizer tok({{'b', 'c'}, {'a', 'b'}});
     EXPECT_EQ(tok.encode("abc"), (std::vector<TokenId>{'a', 256}));
 }
@@ -135,8 +126,8 @@ TEST(Tokenizer, RoundTripArbitraryBytes) {
 }
 
 TEST(Tokenizer, RejectsInvalidMerges) {
-    EXPECT_THROW(Tokenizer({{300, 'a'}}), std::invalid_argument);           // id futuro
-    EXPECT_THROW(Tokenizer({{'a', 'b'}, {'a', 'b'}}), std::invalid_argument);  // repetida
+    EXPECT_THROW(Tokenizer({{300, 'a'}}), std::invalid_argument);
+    EXPECT_THROW(Tokenizer({{'a', 'b'}, {'a', 'b'}}), std::invalid_argument);
     EXPECT_NO_THROW(Tokenizer({{'a', 'b'}, {256, 'c'}}));
 }
 
@@ -163,14 +154,14 @@ TEST(Tokenizer, SaveAndLoadFile) {
 
 TEST(Tokenizer, DeserializeRejectsBadFiles) {
     const std::vector<std::string> bad = {
-        "",                                       // vacío
-        "otro-formato 1\nmerges 0\n",             // cabecera
-        "tinyllm-bpe 2\nmerges 0\n",              // versión
-        "tinyllm-bpe 1\nfusiones 0\n",            // clave
-        "tinyllm-bpe 1\nmerges 2\n97 98\n",       // faltan fusiones
-        "tinyllm-bpe 1\nmerges 1\n97 98\n1 2\n",  // sobran datos
-        "tinyllm-bpe 1\nmerges 1\n97 -1\n",       // id negativo
-        "tinyllm-bpe 1\nmerges 1\n999 98\n",      // id inexistente
+        "",
+        "otro-formato 1\nmerges 0\n",
+        "tinyllm-bpe 2\nmerges 0\n",
+        "tinyllm-bpe 1\nfusiones 0\n",
+        "tinyllm-bpe 1\nmerges 2\n97 98\n",
+        "tinyllm-bpe 1\nmerges 1\n97 98\n1 2\n",
+        "tinyllm-bpe 1\nmerges 1\n97 -1\n",
+        "tinyllm-bpe 1\nmerges 1\n999 98\n",
     };
     for (const auto& data : bad) {
         EXPECT_THROW(Tokenizer::deserialize(data), std::runtime_error) << data;
@@ -178,7 +169,7 @@ TEST(Tokenizer, DeserializeRejectsBadFiles) {
 }
 
 TEST(Utf8StreamDecoder, HoldsSplitCharactersUntilComplete) {
-    const Tokenizer tok;  // solo bytes: "ñ" llega como C3 y luego B1
+    const Tokenizer tok;
     Utf8StreamDecoder dec(tok);
     EXPECT_EQ(dec.push('a'), "a");
     EXPECT_EQ(dec.push(0xC3), "");
@@ -194,13 +185,12 @@ TEST(Utf8StreamDecoder, InvalidBytesBecomeReplacementCharacter) {
     Utf8StreamDecoder dec(tok);
     EXPECT_EQ(dec.push(0xFF), "\xEF\xBF\xBD");
     EXPECT_EQ(dec.push(0xC3), "");
-    EXPECT_EQ(dec.push('x'), "\xEF\xBF\xBDx");  // el carácter partido nunca se completó
+    EXPECT_EQ(dec.push('x'), "\xEF\xBF\xBDx");
     EXPECT_EQ(dec.push(0xC3), "");
     EXPECT_EQ(dec.flush(), "\xEF\xBF\xBD");
 }
 
 TEST(Utf8StreamDecoder, StreamingEqualsDecodeForValidText) {
-    // Texto UTF-8 válido: se eligen caracteres completos, no bytes sueltos.
     const std::vector<std::string> chars = {"e", "a", " ", "ñ", "á", "é", "—", "¿", "q", "u", ",", "\n"};
     std::mt19937 rng(15);
     std::uniform_int_distribution<std::size_t> pick(0, chars.size() - 1);

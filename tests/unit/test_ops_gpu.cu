@@ -1,25 +1,3 @@
-// Pruebas de las operaciones del motor en GPU (4.1): cada kernel contra su gemelo CPU (3.2).
-//
-// Tolerancia (ADR-024): una cota por elemento, c · √k · ε · magnitud (rounding_bound), donde k es
-// el largo de la reducción y la magnitud es el tamaño de lo que se sumó, no el del resultado. Así
-// la prueba no falla sin motivo cuando los términos se cancelan, y tampoco deja pasar un error de
-// significado: un índice o una máscara equivocados dan errores del tamaño de los valores mismos,
-// miles de veces por encima de la cota. Cada prueba imprime "error/cota máx": el margen que sobró.
-//   - embed, add: una sola suma por elemento en los dos lados, mismo redondeo IEEE: cota 0.
-//   - gelu: erff de CUDA y std::erf difieren en unos pocos ulp; el error de erf se multiplica por
-//     0,5·|x|, así que la magnitud es |x| + |y|.
-//   - conv, linear: k = términos + sesgo; magnitud Σ|w·x| + |b|.
-//   - layernorm: la media y la varianza suman d términos; magnitud |w|·(|x̂| + media(|x|)·inv_std)
-//     + |b| (el primer término por el error relativo de inv_std, el segundo por el de la media).
-//   - attention: el error de cada puntuación (head_dim términos) se vuelve error relativo de su
-//     probabilidad al pasar por exp; la suma ponderada agrega n_visible términos. k = head_dim +
-//     n_visible; magnitud Σ p_j·|v_j|·(1 + 2·S), con S la mayor Σ|q·k|·escala (entran dos
-//     puntuaciones en cada p_j: la propia y el máximo).
-//
-// Con la emulación (sin GPU) los kernels corren en la CPU, en el mismo orden y sin FMA: los
-// errores son casi nulos. La comparación de verdad es en la T4; las pruebas con los tamaños del
-// modelo (RealSizes) solo corren ahí, porque la emulación crea un hilo del sistema por hilo CUDA.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -44,8 +22,6 @@ namespace gpu = tinyllm::engine::gpu;
 using tinyllm::DeviceBuffer;
 using tinyllm::rounding_bound;
 
-// ---- Utilidades -----------------------------------------------------------------------------------
-
 std::vector<float> random_vector(std::size_t n, unsigned seed, float scale = 1.0f) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> dist(0.0f, scale);
@@ -67,7 +43,6 @@ std::vector<float> to_host(const DeviceBuffer<float>& d) {
     return h;
 }
 
-// Compara con la cota por elemento e imprime el margen (lo lee el notebook 09).
 void expect_within(const std::string& what, const std::vector<float>& actual, const std::vector<float>& expected,
                    const std::vector<double>& bounds) {
     ASSERT_EQ(actual.size(), expected.size());
@@ -85,7 +60,6 @@ protected:
     }
 };
 
-// Tamaños del modelo: en la emulación serían minutos (un hilo del sistema por hilo CUDA).
 class OpsGpuRealSizes : public OpsGpu {
 protected:
     void SetUp() override {
@@ -94,9 +68,6 @@ protected:
     }
 };
 
-// ---- Casos por operación (los usan las pruebas pequeñas y las de tamaño real) ---------------------
-
-// Las versiones de la lineal (ADR-026): cada prueba de la lineal corre con todas, contra la misma CPU.
 using LinearFn = void (*)(const float*, const float*, const float*, float*, int, int, int, cudaStream_t);
 struct LinearVersion {
     const char* name;
@@ -172,13 +143,10 @@ void check_layernorm(int rows, int d, unsigned seed, float offset = 0.0f) {
     expect_within("layernorm " + std::to_string(rows) + "x" + std::to_string(d), to_host(dy), expected, bounds);
 }
 
-// q, k y v dentro de un búfer qkv [n_keys, 3·d] como la salida de la capa qkv (paso 3·d), o k y v
-// en una caché aparte (paso d), como en el motor.
 void check_attention(int n_queries, int n_keys, int heads, int hd, int window, bool cache_layout, unsigned seed) {
     const int d = heads * hd;
     const int first = n_keys - n_queries;
     const auto qkv = random_vector(static_cast<std::size_t>(n_keys) * 3 * d, seed);
-    // Las consultas son las últimas n_queries filas de qkv.
     const float* q_host = qkv.data() + static_cast<std::size_t>(first) * 3 * d;
     std::vector<float> k_cache, v_cache;
     const float *k_host = qkv.data() + d, *v_host = qkv.data() + 2 * d;
@@ -210,7 +178,6 @@ void check_attention(int n_queries, int n_keys, int heads, int hd, int window, b
         dkp = dk.get();
         dvp = dv.get();
     }
-    // Las tres entradas de la atención (ADR-029): naive (si las claves caben), split y attention().
     const int max_visible = window > 0 ? std::min(window, n_keys) : n_keys;
     const std::size_t ws_floats = gpu::attention_split_workspace_floats(n_queries, heads, hd, max_visible);
     DeviceBuffer<float> workspace(ws_floats);
@@ -226,7 +193,6 @@ void check_attention(int n_queries, int n_keys, int heads, int hd, int window, b
         results.emplace_back(name, to_host(dout));
     }
 
-    // Cotas desde las entradas, en double.
     const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
     std::vector<double> bounds(expected.size());
     for (int i = 0; i < n_queries; ++i) {
@@ -267,8 +233,6 @@ void check_attention(int n_queries, int n_keys, int heads, int hd, int window, b
                       actual, expected, bounds);
 }
 
-// ---- embed, add, gelu ------------------------------------------------------------------------------
-
 TEST_F(OpsGpu, EmbedIsExact) {
     const int V = 50, P = 20, d = 70, n = 7, first = 9;
     const auto tok = random_vector(static_cast<std::size_t>(V) * d, 1);
@@ -287,7 +251,7 @@ TEST_F(OpsGpu, EmbedIsExact) {
 TEST_F(OpsGpu, EmbedMarksInvalidTokensWithNan) {
     const int V = 4, d = 3;
     const std::vector<float> tok(V * d, 1.0f), pos(2 * d, 0.5f);
-    const std::vector<int> tokens = {2, 7};  // 7 no existe
+    const std::vector<int> tokens = {2, 7};
     auto dtokens = to_device(tokens);
     auto dtok = to_device(tok), dpos = to_device(pos);
     DeviceBuffer<float> dx(2 * d);
@@ -300,7 +264,7 @@ TEST_F(OpsGpu, EmbedMarksInvalidTokensWithNan) {
 }
 
 TEST_F(OpsGpu, AddIsExactAcrossPartialBlocks) {
-    const std::size_t n = 1000;  // 3 bloques llenos de 256 y uno parcial
+    const std::size_t n = 1000;
     auto x = random_vector(n, 3);
     const auto y = random_vector(n, 4);
     auto dx = to_device(x), dy = to_device(y);
@@ -309,9 +273,8 @@ TEST_F(OpsGpu, AddIsExactAcrossPartialBlocks) {
     expect_within("add", to_host(dx), x, std::vector<double>(n, 0.0));
 }
 
-// Las dos copias de la caché no hacen cuentas: GPU y CPU deben coincidir bit a bit (cota 0).
 TEST_F(OpsGpu, ConvHistoryIsExactForPrefillAndDecode) {
-    const int d = 300, width = 4;  // d no múltiplo de 256: un bloque parcial
+    const int d = 300, width = 4;
     for (int rows : {1, 2, 3, 7}) {
         auto history = random_vector(static_cast<std::size_t>(width - 1) * d, 40 + rows);
         const auto x = random_vector(static_cast<std::size_t>(rows) * d, 50 + rows);
@@ -336,7 +299,7 @@ TEST_F(OpsGpu, StoreKvIsExactAndLeavesOtherPositionsAlone) {
 
 TEST_F(OpsGpu, GeluMatchesCpuIncludingTails) {
     auto x = random_vector(777, 5, 3.0f);
-    x[0] = 0.0f, x[1] = -8.0f, x[2] = 8.0f, x[3] = -3.0f;  // cero y colas donde 1 + erf se cancela
+    x[0] = 0.0f, x[1] = -8.0f, x[2] = 8.0f, x[3] = -3.0f;
     auto dx = to_device(x);
     gpu::gelu(dx.get(), x.size());
     std::vector<float> expected = x;
@@ -355,15 +318,12 @@ TEST_F(OpsGpu, EmptyInputsLaunchNothing) {
     EXPECT_NO_THROW(gpu::causal_conv1d(d.get(), nullptr, d.get(), d.get(), d.get(), 0, 2, 4));
 }
 
-// ---- layernorm ----------------------------------------------------------------------------------------
-
 TEST_F(OpsGpu, LayerNormMatchesCpu) {
-    check_layernorm(3, 256, 10);  // d = un bloque exacto
-    check_layernorm(2, 100, 11);  // d < bloque: hilos sin columnas
-    check_layernorm(2, 700, 12);  // d > bloque, no múltiplo: varias vueltas por hilo
+    check_layernorm(3, 256, 10);
+    check_layernorm(2, 100, 11);
+    check_layernorm(2, 700, 12);
 }
 
-// Media grande frente a la desviación: el caso que justifica las dos pasadas.
 TEST_F(OpsGpu, LayerNormWithLargeOffset) { check_layernorm(2, 256, 13, 1000.0f); }
 
 TEST_F(OpsGpu, LayerNormInPlace) {
@@ -375,46 +335,39 @@ TEST_F(OpsGpu, LayerNormInPlace) {
     DeviceBuffer<float> dy(x.size());
     gpu::layernorm(dx.get(), dw.get(), db.get(), dy.get(), rows, d, 1e-5f);
     gpu::layernorm(dx.get(), dw.get(), db.get(), dx.get(), rows, d, 1e-5f);
-    EXPECT_EQ(to_host(dx), to_host(dy));  // el mismo kernel con los mismos datos: idéntico
+    EXPECT_EQ(to_host(dx), to_host(dy));
 }
-
-// ---- linear -------------------------------------------------------------------------------------------
 
 TEST_F(OpsGpu, LinearMatchesCpu) {
-    check_linear(5, 64, 70, true, 20);   // salidas que no llenan el último bloque
-    check_linear(1, 96, 300, true, 21);  // decode: una fila
-    check_linear(3, 33, 17, false, 22);  // sin sesgo (los logits)
-    check_linear(2, 5, 9, true, 26);     // in < 32: la mayoría de los carriles del warp no suma nada
+    check_linear(5, 64, 70, true, 20);
+    check_linear(1, 96, 300, true, 21);
+    check_linear(3, 33, 17, false, 22);
+    check_linear(2, 5, 9, true, 26);
 }
 
-// Mosaicos (4.3b): formas que no son múltiplos de ningún mosaico, en las filas, las salidas y k.
 TEST_F(OpsGpu, LinearTilesWithPartialEdges) {
-    check_linear(70, 37, 45, true, 27);   // 70 filas: 2 mosaicos de 64 y 3 de 32; k: 3 trozos de 16, 2 de 32
-    check_linear(65, 80, 130, false, 28); // una fila de más sobre un mosaico de 64; 130 salidas
-    check_linear(gpu::kTiledMinRowsSmallW, 3, 64, true, 29);      // justo en el umbral; in < un trozo de k
-    check_linear(gpu::kTiledMinRowsSmallW - 1, 40, 33, true, 30); // justo debajo: linear usa el warp
+    check_linear(70, 37, 45, true, 27);
+    check_linear(65, 80, 130, false, 28);
+    check_linear(gpu::kTiledMinRowsSmallW, 3, 64, true, 29);
+    check_linear(gpu::kTiledMinRowsSmallW - 1, 40, 33, true, 30);
 }
 
-// La regla de linear (ADR-028): el umbral de filas depende de si W cabe en la caché L2.
 TEST_F(OpsGpu, LinearChoosesTilesByRowsAndWeightSize) {
     const std::size_t half_l2_floats = gpu::l2_cache_bytes() / 2 / sizeof(float);
     const int in = 1024;
-    const int out_fits = static_cast<int>(half_l2_floats / in);  // W = la mitad de la L2: cabe
-    const int out_large = out_fits + 1;                          // una fila de W más: ya no cabe
+    const int out_fits = static_cast<int>(half_l2_floats / in);
+    const int out_large = out_fits + 1;
     EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW - 1, in, out_fits));
     EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsSmallW, in, out_fits));
     EXPECT_FALSE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW - 1, in, out_large));
     EXPECT_TRUE(gpu::linear_uses_tiles(gpu::kTiledMinRowsLargeW, in, out_large));
-    EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));  // el decode nunca usa mosaicos
-    // La proyección de salida de d = 1024 (W de 4 MB, toda la L2 de la T4) no cabe: con 64 filas
-    // usaba el warp y el prefill del 154 M empeoraba de 16,9 a 20,0 ms (EXP-019).
-    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
+    EXPECT_FALSE(gpu::linear_uses_tiles(1, 4096, 4096));
+    if (gpu::l2_cache_bytes() == gpu::kT4L2CacheBytes) {
+        EXPECT_TRUE(gpu::linear_uses_tiles(64, 1024, 1024));
+    }
     EXPECT_GT(gpu::l2_cache_bytes(), 0u);
 }
 
-// Términos que se cancelan: la mitad de cada producto punto anula a la otra salvo un ruido
-// pequeño. El resultado es ~100 veces menor que los términos; una tolerancia relativa al
-// resultado sería 100 veces más estricta que el redondeo real. La cota por magnitud no.
 TEST_F(OpsGpu, LinearWithCancellingTerms) {
     const int in = 128, out = 40, half = in / 2;
     auto x = random_vector(in, 23);
@@ -442,11 +395,9 @@ TEST_F(OpsGpu, LinearWithCancellingTerms) {
     }
 }
 
-// ---- causal_conv1d --------------------------------------------------------------------------------------
-
 TEST_F(OpsGpu, CausalConvMatchesCpuWithAndWithoutHistory) {
     const int d = 300, width = 4, past = width - 1;
-    for (const int rows : {1, 2, 9}) {  // menos filas que el ancho, y más
+    for (const int rows : {1, 2, 9}) {
         for (const bool with_history : {false, true}) {
             const auto x = random_vector(static_cast<std::size_t>(rows) * d, 30 + rows);
             const auto hist = random_vector(static_cast<std::size_t>(past) * d, 40 + rows);
@@ -479,24 +430,21 @@ TEST_F(OpsGpu, CausalConvMatchesCpuWithAndWithoutHistory) {
     }
 }
 
-// ---- attention ---------------------------------------------------------------------------------------------
-
 TEST_F(OpsGpu, AttentionPrefillMatchesCpu) {
-    check_attention(6, 6, 2, 16, 0, false, 60);    // causal completa, q/k/v dentro de qkv
-    check_attention(9, 9, 2, 64, 3, false, 61);    // ventana más corta que el prompt
-    check_attention(5, 5, 1, 8, 50, false, 62);    // ventana más larga que todo: como sin ventana
+    check_attention(6, 6, 2, 16, 0, false, 60);
+    check_attention(9, 9, 2, 64, 3, false, 61);
+    check_attention(5, 5, 1, 8, 50, false, 62);
 }
 
 TEST_F(OpsGpu, AttentionDecodeAndChunkReadFromCache) {
-    check_attention(1, 300, 2, 64, 0, true, 63);   // decode: más claves que hilos del bloque
-    check_attention(1, 300, 2, 64, 128, true, 64); // decode con ventana
-    check_attention(4, 20, 2, 16, 0, true, 65);    // trozo de prompt sobre una caché ya llena
-    check_attention(1, 1, 2, 16, 0, true, 66);     // una sola clave: un trozo
-    check_attention(3, 97, 1, 40, 33, true, 67);   // head_dim que no es múltiplo de 32, trozo final parcial
-    check_attention(9, 70, 2, 128, 0, true, 68);   // head_dim máximo de split; 9 consultas: attention() usa naive
+    check_attention(1, 300, 2, 64, 0, true, 63);
+    check_attention(1, 300, 2, 64, 128, true, 64);
+    check_attention(4, 20, 2, 16, 0, true, 65);
+    check_attention(1, 1, 2, 16, 0, true, 66);
+    check_attention(3, 97, 1, 40, 33, true, 67);
+    check_attention(9, 70, 2, 128, 0, true, 68);
 }
 
-// split-K no guarda las puntuaciones: no tiene el límite de kMaxAttentionKeys (ADR-029).
 TEST_F(OpsGpu, AttentionSplitHasNoKeyLimit) {
     check_attention(1, gpu::kMaxAttentionKeys + 300, 1, 8, 0, true, 69);
 }
@@ -511,10 +459,8 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
     EXPECT_THROW(gpu::causal_conv1d(d.get(), nullptr, d.get(), d.get(), d.get(), 1, 2, 0), std::invalid_argument);
     EXPECT_THROW(gpu::update_conv_history(d.get(), d.get(), 0, 2, 4), std::invalid_argument);
     EXPECT_THROW(gpu::store_kv(d.get(), 1, 2, d.get(), d.get(), -1), std::invalid_argument);
-    // Más consultas que claves, paso menor que el ancho, y más claves de las que caben.
     EXPECT_THROW(gpu::attention_naive(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {3, 2, 0, 2, 4, 0}), std::invalid_argument);
     EXPECT_THROW(gpu::attention_naive(d.get(), 4, d.get(), d.get(), 8, d.get(), 8, {1, 1, 0, 2, 4, 0}), std::invalid_argument);
-    // split sin búfer de trabajo, o con uno corto.
     EXPECT_THROW(gpu::attention_split(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {1, 2, 1, 2, 4, 0}, nullptr, 0),
                  std::invalid_argument);
     EXPECT_THROW(gpu::attention_split(d.get(), 8, d.get(), d.get(), 8, d.get(), 8, {1, 2, 1, 2, 4, 0}, d.get(), 3),
@@ -523,8 +469,6 @@ TEST_F(OpsGpu, RejectsInvalidArguments) {
                                 {1, gpu::kMaxAttentionKeys + 1, gpu::kMaxAttentionKeys, 2, 4, 0}),
                  std::invalid_argument);
 }
-
-// ---- Decode en lote (etapa 6): cada fila es otra secuencia, con su caché y su posición ----------------
 
 TEST_F(OpsGpu, DecodeRowsMatchCpu) {
     const int heads = 2, hd = 16, d = heads * hd, width = 4, cap = 48, V = 20;
@@ -544,7 +488,6 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
     const auto pos_emb = random_vector(static_cast<std::size_t>(cap) * d, 405);
     const std::vector<int> tokens = {3, 0, 19, 7, 7};
 
-    // Copias en la GPU y tablas de punteros (una entrada por fila).
     std::vector<DeviceBuffer<float>> dk, dv, dh;
     std::vector<float*> pk, pv, ph;
     for (int i = 0; i < rows; ++i) {
@@ -570,14 +513,12 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
         chc.push_back(hist[i].data());
     }
 
-    // embed: una suma por elemento, exacta.
     std::vector<float> e_cpu(static_cast<std::size_t>(rows) * d);
     cpu::embed_rows(tokens.data(), pos.data(), rows, tok_emb.data(), V, pos_emb.data(), cap, d, e_cpu.data());
     DeviceBuffer<float> de(e_cpu.size());
     gpu::embed_rows(dtok.get(), dpos.get(), rows, dte.get(), V, dpe.get(), d, de.get());
     EXPECT_EQ(to_host(de), e_cpu);
 
-    // conv: cota de ADR-024 con k = width + 1 términos.
     std::vector<float> y_cpu(static_cast<std::size_t>(rows) * d);
     cpu::causal_conv1d_rows(x.data(), chc.data(), w.data(), b.data(), y_cpu.data(), rows, d, width);
     DeviceBuffer<float> dy(y_cpu.size());
@@ -595,7 +536,6 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
         }
     expect_within("conv_rows", to_host(dy), y_cpu, conv_bounds);
 
-    // attention: con y sin ventana, contra la CPU fila por fila (las mismas cotas que attention).
     for (int window : {0, 8}) {
         std::vector<float> a_cpu(static_cast<std::size_t>(rows) * d);
         cpu::attention_rows(qkv.data(), 3 * d, ck.data(), cv.data(), d, a_cpu.data(), d, pos.data(), rows, heads, hd,
@@ -607,7 +547,6 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
         gpu::attention_rows(dqkv.get(), 3 * d, reinterpret_cast<const float* const*>(tk.get()),
                             reinterpret_cast<const float* const*>(tv.get()), d, da.get(), d, dpos.get(), rows, heads, hd,
                             window, max_pos, dws.get(), ws);
-        // Cota: la de check_attention, con |v| ≤ máx y puntuaciones acotadas por Σ|q·k|.
         std::vector<double> bounds(a_cpu.size());
         for (int i = 0; i < rows; ++i)
             for (int h = 0; h < heads; ++h) {
@@ -629,7 +568,6 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
         expect_within("attention_rows w=" + std::to_string(window), to_host(da), a_cpu, bounds);
     }
 
-    // store_kv y la historia: copias, exactas. Se comparan las cachés y las historias completas.
     for (int i = 0; i < rows; ++i) {
         mk.push_back(k[i].data());
         mv.push_back(v[i].data());
@@ -646,14 +584,11 @@ TEST_F(OpsGpu, DecodeRowsMatchCpu) {
     }
 }
 
-// ---- Tamaños del modelo (solo en la T4) ------------------------------------------------------------------// Entrenado: d = 256, 4 cabezas × 64, contexto 256. Escala más grande: d = 1024, 16 cabezas × 64,
-// d_ff = 4096, contexto 2048 (las formas de reference/model.py exportadas en la 2.3).
-
 TEST_F(OpsGpuRealSizes, LinearModelShapes) {
-    check_linear(256, 256, 768, true, 70);    // qkv, prefill del modelo entrenado
-    check_linear(1, 256, 1024, false, 71);    // logits (decode)
-    check_linear(64, 1024, 4096, true, 72);   // fc1 de la escala
-    check_linear(64, 4096, 1024, true, 73);   // fc2: la reducción más larga, K = 4096
+    check_linear(256, 256, 768, true, 70);
+    check_linear(1, 256, 1024, false, 71);
+    check_linear(64, 1024, 4096, true, 72);
+    check_linear(64, 4096, 1024, true, 73);
 }
 
 TEST_F(OpsGpuRealSizes, LayerNormModelShapes) {
@@ -662,10 +597,10 @@ TEST_F(OpsGpuRealSizes, LayerNormModelShapes) {
 }
 
 TEST_F(OpsGpuRealSizes, AttentionModelShapes) {
-    check_attention(256, 256, 4, 64, 0, false, 76);     // prefill completo del modelo entrenado
-    check_attention(512, 512, 16, 64, 128, false, 77);  // escala con ventana
-    check_attention(1, 2048, 16, 64, 0, true, 78);      // decode al final del contexto más largo
+    check_attention(256, 256, 4, 64, 0, false, 76);
+    check_attention(512, 512, 16, 64, 128, false, 77);
+    check_attention(1, 2048, 16, 64, 0, true, 78);
     check_attention(1, 2048, 16, 64, 512, true, 79);
 }
 
-}  // namespace
+}

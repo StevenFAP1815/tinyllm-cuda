@@ -1,11 +1,3 @@
-// Codifica un texto con un tokenizer guardado y, opcionalmente, escribe los ids en binario.
-//
-//   tinyllm_encode --tokenizer quijote-1024.bpe --input data/corpus/val.txt
-//                  [--output val.bin] [--repeat 1]
-//
-// El binario es una secuencia de uint16 little-endian sin cabecera (ADR-014): en Python se lee
-// con numpy.fromfile(ruta, dtype="<u2"). El programa verifica que decode(encode(x)) == x.
-
 #include "tinyllm/common/stopwatch.h"
 #include "tinyllm/tokenizer/tokenizer.h"
 
@@ -53,7 +45,7 @@ Args parse(int argc, char** argv) {
     return a;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args args = parse(argc, argv);
@@ -90,7 +82,7 @@ int main(int argc, char** argv) {
         if (tok.vocab_size() > 65536) usage("el vocabulario no cabe en uint16");
         std::vector<unsigned char> bytes;
         bytes.reserve(ids.size() * 2);
-        for (TokenId id : ids) {  // little-endian explícito, independiente de la máquina
+        for (TokenId id : ids) {
             bytes.push_back(static_cast<unsigned char>(id & 0xFF));
             bytes.push_back(static_cast<unsigned char>(id >> 8));
         }

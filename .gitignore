@@ -40,3 +40,7 @@ results/raw/*/
 # Guía local de trabajo y configuración del asistente (no se versionan)
 CLAUDE.md
 .claude/
+
+# Informe: en el repositorio solo va el PDF; las fuentes de LaTeX quedan en la máquina local
+report/*
+!report/report.pdf

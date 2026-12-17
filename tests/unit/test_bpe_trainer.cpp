@@ -13,8 +13,6 @@ using namespace tinyllm::tokenizer;
 
 namespace {
 
-// Oráculo independiente: la definición del BPE escrita de la forma más directa posible
-// (std::map para contar, vector nuevo en cada fusión). Lento, pero sin trucos.
 std::vector<BpeMerge> reference_merges(const std::string& text, int vocab_size, std::uint64_t min_freq) {
     std::vector<TokenId> seq(text.size());
     for (std::size_t i = 0; i < text.size(); ++i) seq[i] = static_cast<unsigned char>(text[i]);
@@ -24,7 +22,7 @@ std::vector<BpeMerge> reference_merges(const std::string& text, int vocab_size, 
         for (std::size_t i = 0; i + 1 < seq.size(); ++i) ++counts[{seq[i], seq[i + 1]}];
         std::pair<TokenId, TokenId> best{};
         std::uint64_t best_count = 0;
-        for (const auto& [pair, c] : counts) {  // el map recorre en orden: gana el primero
+        for (const auto& [pair, c] : counts) {
             if (c > best_count) {
                 best_count = c;
                 best = pair;
@@ -63,7 +61,7 @@ std::string random_text(std::mt19937& rng, std::size_t n, const std::string& alp
     return s;
 }
 
-}  // namespace
+}
 
 TEST(BpeTrainer, ConfigValidation) {
     EXPECT_THROW(train_bpe("abc", {255, 2}), std::invalid_argument);
@@ -80,15 +78,12 @@ TEST(BpeTrainer, EmptyAndSingleByteInputLearnNothing) {
     }
 }
 
-// Ejemplo clásico (Gage, 1994): "aaabdaaabac".
 TEST(BpeTrainer, ClassicExample) {
     const auto r = train_bpe("aaabdaaabac", {1024, 2});
     ASSERT_EQ(r.merges.size(), 3u);
-    // aa (4 apariciones) -> 256
     EXPECT_EQ(r.merges[0].left, TokenId('a'));
     EXPECT_EQ(r.merges[0].right, TokenId('a'));
     EXPECT_EQ(r.merges[0].count, 4u);
-    // Empate entre (a, b) y (256, a) con 2: gana el de menor id izquierdo.
     EXPECT_EQ(r.merges[1].left, TokenId('a'));
     EXPECT_EQ(r.merges[1].right, TokenId('b'));
     EXPECT_EQ(r.merges[1].count, 2u);
@@ -101,7 +96,7 @@ TEST(BpeTrainer, ClassicExample) {
 TEST(BpeTrainer, OverlappingPairsCountAllButMergeLeftToRight) {
     const auto r3 = train_bpe("aaa", {257, 1});
     ASSERT_EQ(r3.merges.size(), 1u);
-    EXPECT_EQ(r3.merges[0].count, 2u);  // posiciones 0 y 1
+    EXPECT_EQ(r3.merges[0].count, 2u);
     EXPECT_EQ(r3.tokens, (std::vector<TokenId>{256, 'a'}));
 
     const auto r4 = train_bpe("aaaa", {257, 1});
@@ -109,7 +104,6 @@ TEST(BpeTrainer, OverlappingPairsCountAllButMergeLeftToRight) {
 }
 
 TEST(BpeTrainer, TieBreaksBySmallestLeftThenRight) {
-    // (b,a), (a,c) y (a,b) aparecen una vez cada uno: gana (a, b).
     const auto r = train_bpe("bacab", {257, 1});
     ASSERT_EQ(r.merges.size(), 1u);
     EXPECT_EQ(r.merges[0].left, TokenId('a'));
@@ -131,7 +125,6 @@ TEST(BpeTrainer, StopsAtVocabSize) {
 }
 
 TEST(BpeTrainer, Utf8AccentedLetterIsTheFirstMerge) {
-    // "ñ" = C3 B1 en UTF-8: es el par más frecuente.
     const auto r = train_bpe("año niño baño ñu", {257, 2});
     ASSERT_EQ(r.merges.size(), 1u);
     EXPECT_EQ(r.merges[0].left, 0xC3u);
@@ -155,19 +148,17 @@ TEST(BpeTrainer, CountsAreNonIncreasingAndMatchTheVocab) {
     }
 }
 
-// Propiedad central: tokenizar no pierde información.
 TEST(BpeTrainer, TokensDecodeToTheTrainingText) {
     std::mt19937 rng(42);
     for (int trial = 0; trial < 5; ++trial) {
         std::string text = random_text(rng, 3000, "aábcñ —.\n");
-        text += std::string("\x00\xFF\x80", 3);  // bytes no imprimibles y UTF-8 inválido
+        text += std::string("\x00\xFF\x80", 3);
         const auto r = train_bpe(text, {256 + 100, 2});
         EXPECT_EQ(decode_tokens(r.vocab, r.tokens), text);
         EXPECT_GE(r.compression_ratio(), 1.0);
     }
 }
 
-// La implementación eficiente coincide fusión por fusión con el oráculo directo.
 TEST(BpeTrainer, MatchesReferenceImplementation) {
     std::mt19937 rng(2026);
     const std::vector<std::string> alphabets = {"ab", "aaab", "abc ", "la mancha, don quijote.\n", "ñáé "};
@@ -202,11 +193,9 @@ TEST(BpeTrainer, PrintableToken) {
     EXPECT_EQ(printable_token("de "), "de\xC2\xB7");
     EXPECT_EQ(printable_token("ñ"), "ñ");
     EXPECT_EQ(printable_token("\n"), "\\n");
-    EXPECT_EQ(printable_token(std::string("\xC3", 1)), "\\xC3");  // UTF-8 incompleto
+    EXPECT_EQ(printable_token(std::string("\xC3", 1)), "\\xC3");
     EXPECT_EQ(printable_token("\xE2\x80\x94"), "—");
 }
-
-// ---------------------------------------------------------------- CPU-mt (1.4)
 
 namespace {
 void expect_mt_equals_seq(const std::string& text, int vocab_size, std::uint64_t min_freq, std::size_t threads) {
@@ -218,7 +207,7 @@ void expect_mt_equals_seq(const std::string& text, int vocab_size, std::uint64_t
     EXPECT_EQ(mt.vocab, seq.vocab);
     EXPECT_EQ(mt.input_bytes, seq.input_bytes);
 }
-}  // namespace
+}
 
 TEST(BpeTrainerMt, MatchesSequentialForAnyThreadCount) {
     std::mt19937 rng(77);
@@ -229,7 +218,6 @@ TEST(BpeTrainerMt, MatchesSequentialForAnyThreadCount) {
     }
 }
 
-// Rachas del mismo byte que cruzan los bordes entre hilos: el caso delicado de la fusión.
 TEST(BpeTrainerMt, RunsAcrossChunkBordersMergeLikeSequential) {
     std::mt19937 rng(78);
     for (std::size_t n : {2u, 3u, 5u, 9u, 64u, 1001u}) {
@@ -258,11 +246,6 @@ TEST(BpeTrainerMt, Utf8TextMatchesSequential) {
     expect_mt_equals_seq(text, 512, 2, 4);
 }
 
-// ---------------------------------------------------------------- GPU (1.5)
-// Sin nvcc los kernels corren emulados (un hilo de sistema por hilo CUDA), así que los textos y
-// los vocabularios son chicos: la reducción recorre V x V celdas en cada iteración. Aun así los
-// textos cruzan varios bloques de 256 posiciones, que es donde puede fallar el scan.
-
 namespace {
 void expect_gpu_equals_seq(const std::string& text, int vocab_size, std::uint64_t min_freq) {
     const auto seq = train_bpe(text, {vocab_size, min_freq});
@@ -274,7 +257,7 @@ void expect_gpu_equals_seq(const std::string& text, int vocab_size, std::uint64_
     EXPECT_EQ(gpu.input_bytes, seq.input_bytes);
     EXPECT_EQ(timings.iterations, static_cast<int>(gpu.merges.size()));
 }
-}  // namespace
+}
 
 #define SKIP_WITHOUT_GPU() \
     if (!bpe_gpu_available()) GTEST_SKIP() << "no hay GPU disponible"
@@ -282,7 +265,7 @@ void expect_gpu_equals_seq(const std::string& text, int vocab_size, std::uint64_
 TEST(BpeTrainerGpu, ClassicExampleAndTieBreaks) {
     SKIP_WITHOUT_GPU();
     expect_gpu_equals_seq("aaabdaaabac", 300, 2);
-    expect_gpu_equals_seq("bacab", 257, 1);  // empate: gana el menor id izquierdo y luego derecho
+    expect_gpu_equals_seq("bacab", 257, 1);
     expect_gpu_equals_seq("aaa", 257, 1);
     expect_gpu_equals_seq("aaaa", 257, 1);
 }
@@ -293,10 +276,9 @@ TEST(BpeTrainerGpu, TinyInputs) {
         SCOPED_TRACE("texto='" + text + "'");
         expect_gpu_equals_seq(text, 300, 1);
     }
-    expect_gpu_equals_seq("abc", 256, 1);  // vocab_size = 256: ninguna fusión
+    expect_gpu_equals_seq("abc", 256, 1);
 }
 
-// Rachas del mismo byte que cruzan los bordes entre bloques: la paridad decide la fusión.
 TEST(BpeTrainerGpu, RunsAcrossBlockBordersMergeLikeSequential) {
     SKIP_WITHOUT_GPU();
     std::mt19937 rng(91);

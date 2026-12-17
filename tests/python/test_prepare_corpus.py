@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import prepare_corpus as pc  # noqa: E402
+import prepare_corpus as pc
 
 HEADER = "The Project Gutenberg eBook of Don Quijote\r\nLicencia...\r\n*** START OF THE PROJECT GUTENBERG EBOOK DON QUIJOTE ***\r\n"
 FOOTER = "\r\n*** END OF THE PROJECT GUTENBERG EBOOK DON QUIJOTE ***\r\nMás licencia.\r\n"
@@ -34,7 +34,7 @@ class NormalizeTest(unittest.TestCase):
         out = pc.normalize(nfd)
         self.assertEqual(out, "canción\nañadió\nfin")
         self.assertTrue(unicodedata.is_normalized("NFC", out))
-        self.assertEqual(len("ó".encode("utf-8")), 2)  # un solo código, dos bytes UTF-8
+        self.assertEqual(len("ó".encode("utf-8")), 2)
 
 
 class UnwrapTest(unittest.TestCase):
@@ -48,7 +48,7 @@ class SplitTest(unittest.TestCase):
     def test_contiguous_split_at_paragraph_boundary(self):
         paragraphs = [f"párrafo {i:03d}" for i in range(100)]
         train, val = pc.split_train_val(paragraphs, 0.1)
-        self.assertEqual(train + val, paragraphs)  # nada se pierde ni se reordena
+        self.assertEqual(train + val, paragraphs)
         self.assertEqual(len(val), 10)
         self.assertEqual(val[0], "párrafo 090")
 

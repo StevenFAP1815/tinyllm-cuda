@@ -1,13 +1,3 @@
-// Demo del servidor (etapa 6): varios clientes envían prompts a la vez, un hilo planificador es
-// dueño del motor y los atiende con batching continuo, y otro hilo imprime las métricas en vivo.
-//
-//   tinyllm_server --weights W.bin --tokenizer T.bpe [--device gpu|cpu] [--clients 4] [--requests 3]
-//                  [--max-batch 4] [--tokens 40] [--temperature 0.8] [--top-k 40] [--top-p 0.9]
-//                  [--metrics-ms 200] [--threads N]
-//
-// Al final: una fila por petición (tokens, cola, primer token, total), el lote promedio, los tokens
-// por segundo y la comprobación de que cada petición recibió exactamente una respuesta.
-
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -81,8 +71,6 @@ Args parse(int argc, char** argv) {
     return a;
 }
 
-// Imprime las métricas cada `period` con una espera con tiempo sobre una variable de condición: al
-// cerrar se despierta enseguida (no duerme ni gira).
 class MetricsPrinter {
 public:
     MetricsPrinter(const Server& server, int period_ms)
@@ -120,7 +108,7 @@ private:
 const char* const kPrompts[] = {"En un lugar de la Mancha", "—Dígame, señor caballero", "Sancho Panza", "Dulcinea del Toboso",
                                 "Los molinos de viento", "Rocinante", "Respondió don Quijote", "El cura y el barbero"};
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);

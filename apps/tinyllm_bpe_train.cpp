@@ -1,20 +1,3 @@
-// Entrena el BPE secuencial de CPU sobre un archivo y muestra un informe de las fusiones.
-//
-//   tinyllm_bpe_train --input data/corpus/train.txt [--vocab-size 1024] [--min-frequency 2]
-//                     [--repeat 1] [--top 30] [--merges-tsv merges.tsv] [--save tokenizer.bpe]
-//                     [--threads N | --gpu] [--compare] [--warmup N]
-//
-// --threads 0 (por defecto) usa CPU-seq; N >= 1 usa CPU-mt con N hilos; --gpu usa la GPU (1.5).
-// --compare corre también CPU-seq en la misma sesión, verifica que las fusiones sean idénticas e
-// informa la aceleración.
-//
-// --warmup N entrena N veces sin medir antes de las mediciones (en GPU la primera llamada crea el
-// contexto CUDA). --repeat N entrena N veces y reporta la mediana del tiempo de extremo a extremo
-// (steady_clock, incluye las copias); con --gpu se informa además el desglose por fase medido con
-// eventos CUDA. La medición formal, con CSV, se hace en la etapa 7 con el harness de bench/.
-// --merges-tsv escribe una fusión por línea para analizarla; --save guarda el tokenizer en el
-// formato de ADR-014, el que leen tinyllm_encode y el motor.
-
 #include "tinyllm/common/stopwatch.h"
 #include "tinyllm/tokenizer/bpe_trainer.h"
 #include "tinyllm/tokenizer/tokenizer.h"
@@ -90,22 +73,19 @@ std::string read_file(const std::string& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
-// Rellena con espacios hasta `width` columnas contando caracteres UTF-8, no bytes.
 std::string pad(const std::string& s, std::size_t width) {
     std::size_t cols = 0;
     for (unsigned char c : s) cols += (c & 0xC0) != 0x80;
     return cols >= width ? s : s + std::string(width - cols, ' ');
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args args = parse(argc, argv);
     const std::string text = read_file(args.input);
 
     const BpeTrainConfig config{args.vocab_size, args.min_frequency};
-    // --warmup corridas sin medir y luego la mediana de --repeat corridas de fn; deja el último
-    // resultado en `out`.
     auto measure = [&](auto&& fn, BpeTrainResult& out) {
         for (int w = 0; w < args.warmup; ++w) out = fn();
         std::vector<double> t;
@@ -145,8 +125,6 @@ int main(int argc, char** argv) {
     std::printf("Tiempo %-12s: mediana %.1f ms (mín %.1f, máx %.1f, %d corridas)\n", impl.c_str(), times[0],
                 times[1], times[2], args.repeat);
     if (args.gpu) {
-        // Desglose de la última corrida (eventos CUDA). Lo que falta hasta el total de extremo a
-        // extremo es reservar y liberar memoria y el trabajo del host.
         const auto& g = gpu_timings;
         std::printf("Fases GPU (ms)     : subir %.2f | contar %.2f | mejor par %.2f | fusionar %.2f | bajar %.2f"
                     " | %d iteraciones\n",
@@ -183,7 +161,6 @@ int main(int argc, char** argv) {
                     printable_token(result.vocab[m.id]).c_str());
     }
 
-    // Los tokens más largos delatan si el BPE memorizó frases completas (p. ej. títulos).
     std::vector<TokenId> ids(result.vocab_size() - kNumByteTokens);
     std::iota(ids.begin(), ids.end(), static_cast<TokenId>(kNumByteTokens));
     std::stable_sort(ids.begin(), ids.end(), [&](TokenId a, TokenId b) {

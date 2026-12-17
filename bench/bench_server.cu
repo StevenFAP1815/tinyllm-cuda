@@ -1,22 +1,3 @@
-// Mide el servidor (etapa 6, ADR-032) en tres partes:
-//
-//   1. Decode en lote: B = 1, 4, 16, 64 secuencias avanzan juntas (BatchEngine::decode, muestreo
-//      incluido). Tokens por segundo = B / tiempo de un paso, y la memoria de la caché KV de B lugares.
-//      Cada corrida: prefill de B prompts (sin medir) y `--steps` pasos de decode (medidos).
-//   2. Concurrencia: 1, 4 y 16 clientes contra el servidor (lote máx. 16), cada uno con
-//      `--requests` peticiones seguidas (lazo cerrado: envía la siguiente al recibir la anterior).
-//      Latencia total y hasta el primer token, p50 y p95, y tokens/s del conjunto.
-//   3. Costo de actualizar una métrica: fetch_add en un std::atomic frente a un contador con
-//      std::mutex, con 1, 4 y 16 hilos actualizando a la vez.
-//
-//   bench_server --weights W.bin --out DIR [--device gpu|cpu] [--threads 1] [--warmup 2] [--runs 10]
-//                [--batches 1,4,16,64] [--clients 1,4,16] [--requests 10] [--tokens 32] [--steps 16]
-//                [--prompt 16] [--sections batch,clients,metrics]
-//
-// Todo con steady_clock: cada paso de decode termina bajando los tokens de la GPU (una espera), así
-// que el reloj del host mide el paso completo. Escribe DIR/server-<dispositivo>.csv,
-// DIR/server-<dispositivo>-latency.csv y DIR/server-<dispositivo>.env.json. Sin GPU, --device gpu corre emulado: solo para comprobar que funciona.
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -119,7 +100,7 @@ std::vector<int> random_prompt(int len, int vocab, unsigned seed) {
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
 sampling::SamplingParams demo_sampling() {
-    sampling::SamplingParams p;  // la configuración de la demo: T 0,8, top-k 40, top-p 0,9
+    sampling::SamplingParams p;
     p.temperature = 0.8f;
     p.top_k = 40;
     p.top_p = 0.9f;
@@ -130,8 +111,6 @@ std::unique_ptr<BatchEngine> make_engine(const Args& a, const engine::ModelWeigh
     if (a.device == "gpu") return std::make_unique<GpuBatchEngine>(w, slots, demo_sampling());
     return std::make_unique<CpuBatchEngine>(w, slots, demo_sampling(), pool);
 }
-
-// ---- 1. Decode en lote ----------------------------------------------------------------------------
 
 void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* pool, bench::CsvWriter& csv) {
     const ModelConfig& c = w.config();
@@ -147,8 +126,6 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
         std::vector<float> u(slots.size());
         for (int i = 0; i < B; ++i) slots[i] = i;
         std::vector<double> samples;
-        // Calentamiento: al menos --warmup corridas y 0,5 s, para que la T4 ya tenga el reloj alto (P-013;
-        // en EXP-023 el primer lote medido, sin esto, salía ~1,5x más lento).
         const Clock::time_point warm_until = Clock::now() + std::chrono::milliseconds(500);
         int warm = 0;
         for (int run = 0; static_cast<int>(samples.size()) < a.runs; ++run) {
@@ -163,7 +140,7 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
                 engine->decode(slots, tokens, u, next);
                 tokens = next;
             }
-            if (measured) samples.push_back(ms_since(t0) / a.steps);  // ms por paso
+            if (measured) samples.push_back(ms_since(t0) / a.steps);
         }
         bench::Record r;
         r.benchmark = "server_batch";
@@ -178,8 +155,6 @@ void bench_batches(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
                     engine->kv_bytes_per_slot() * static_cast<double>(B) / 1048576.0);
     }
 }
-
-// ---- 2. Concurrencia --------------------------------------------------------------------------------
 
 void bench_clients(const Args& a, const engine::ModelWeights& w, ThreadPool* pool, const std::string& path) {
     const ModelConfig& c = w.config();
@@ -199,7 +174,6 @@ void bench_clients(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
         long tokens = 0;
         {
             Server server(*engine, nullptr, max_batch);
-            // Calentamiento: una petición por cliente, fuera de la medición.
             std::vector<std::future<Completion>> warm;
             for (int i = 0; i < C; ++i)
                 warm.push_back(server.submit_tokens(random_prompt(a.prompt, c.vocab_size, 7u + i), a.tokens, i));
@@ -236,10 +210,8 @@ void bench_clients(const Args& a, const engine::ModelWeights& w, ThreadPool* poo
     }
 }
 
-// ---- 3. Métricas: atomic frente a mutex ---------------------------------------------------------------
-
 void bench_metrics(const Args& a, bench::CsvWriter& csv) {
-    constexpr long kUpdates = 1'000'000;  // por hilo
+    constexpr long kUpdates = 1'000'000;
     std::printf("\n== costo de actualizar una métrica (%ld actualizaciones por hilo) ==\n", kUpdates);
     std::printf("%6s %16s %16s\n", "hilos", "atomic ns/act.", "mutex ns/act.");
     for (int T : {1, 4, 16}) {
@@ -269,7 +241,6 @@ void bench_metrics(const Args& a, bench::CsvWriter& csv) {
                 const long expected = kUpdates * T;
                 if ((kind == 0 ? atomic_counter.load() : plain_counter) != expected)
                     throw std::logic_error("contador incorrecto: se perdieron actualizaciones");
-                // En ms por actualización, como el resto del CSV (la columna es median_ms).
                 if (run >= a.warmup) samples.push_back(total_ns / static_cast<double>(expected) / 1e6);
             }
             bench::Record r;
@@ -279,13 +250,13 @@ void bench_metrics(const Args& a, bench::CsvWriter& csv) {
             r.size = T;
             r.stats = bench::summarize(samples);
             csv.write(r);
-            ns[kind] = r.stats.median * 1e6;  // ms -> ns
+            ns[kind] = r.stats.median * 1e6;
         }
         std::printf("%6d %16.2f %16.2f\n", T, ns[0], ns[1]);
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);

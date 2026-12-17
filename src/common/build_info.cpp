@@ -15,7 +15,7 @@ std::string compiler_string() {
 #endif
 }
 
-}  // namespace
+}
 
 BuildInfo build_info() {
     BuildInfo info;
@@ -30,4 +30,4 @@ BuildInfo build_info() {
     return info;
 }
 
-}  // namespace tinyllm
+}

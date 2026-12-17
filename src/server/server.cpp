@@ -1,5 +1,3 @@
-// Servidor concurrente con batching continuo (etapa 6, ADR-032). Ver server.h.
-
 #include "tinyllm/server/server.h"
 
 #include <algorithm>
@@ -20,12 +18,12 @@ namespace {
 double ms_between(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double, std::milli>(to - from).count();
 }
-}  // namespace
+}
 
 struct Server::Request {
     int id = 0;
-    std::string text;          // prompt en texto (si hay tokenizer)...
-    std::vector<int> tokens;   // ...o ya en ids
+    std::string text;
+    std::vector<int> tokens;
     bool has_text = false;
     int max_new_tokens = 0;
     std::uint64_t seed = 0;
@@ -33,7 +31,6 @@ struct Server::Request {
     std::promise<Completion> done;
 };
 
-// Una petición dentro del lote: su lugar en el motor y lo generado hasta ahora.
 struct Server::Sequence {
     std::unique_ptr<Request> request;
     int slot = 0;
@@ -47,7 +44,7 @@ Server::Server(BatchEngine& engine, const tokenizer::Tokenizer* tokenizer, int m
     if (max_batch < 1 || max_batch > engine.slots()) {
         throw std::invalid_argument("Server: max_batch debe estar en 1.." + std::to_string(engine.slots()));
     }
-    scheduler_ = std::thread([this] { scheduler_loop(); });  // al final: todo lo demás ya existe
+    scheduler_ = std::thread([this] { scheduler_loop(); });
 }
 
 Server::~Server() { shutdown(); }
@@ -80,7 +77,7 @@ std::future<Completion> Server::push(std::unique_ptr<Request> request) {
         if (closed_) throw std::runtime_error("submit: el servidor está cerrado");
         queue_.push_back(std::move(request));
     }
-    ready_.notify_one();  // fuera del lock: el planificador no despierta para chocar con él
+    ready_.notify_one();
     return result;
 }
 
@@ -133,12 +130,10 @@ void Server::admit(std::unique_ptr<Request> request, std::vector<Sequence>& acti
         }
         s.slot = free_slots.back();
         const int first = engine_.prefill(s.slot, s.prompt, sampling::uniform(request->seed, 0));
-        free_slots.pop_back();  // solo si el prefill no lanzó
+        free_slots.pop_back();
         s.generated.push_back(first);
         s.first_token = Clock::now();
     } catch (...) {
-        // Una petición mala no detiene al servidor: el cliente recibe la excepción en future.get().
-        // Las métricas, antes de cumplir la promesa (ver finish).
         metrics_.requests_done.fetch_add(1);
         request->done.set_exception(std::current_exception());
         return;
@@ -149,7 +144,6 @@ void Server::admit(std::unique_ptr<Request> request, std::vector<Sequence>& acti
     active.push_back(std::move(s));
 }
 
-// Completa las secuencias terminadas, libera sus lugares y las saca del lote.
 void Server::finish(std::vector<Sequence>& active, std::vector<int>& free_slots) {
     const auto done = [&](const Sequence& s) {
         return static_cast<int>(s.generated.size()) >= s.request->max_new_tokens || engine_.full(s.slot);
@@ -169,10 +163,6 @@ void Server::finish(std::vector<Sequence>& active, std::vector<int>& free_slots)
         c.first_token_ms = ms_between(it->request->submitted, it->first_token);
         c.total_ms = ms_between(it->request->submitted, now);
         free_slots.push_back(it->slot);
-        // Primero las métricas y después la promesa. set_value despierta al cliente, y todo lo que
-        // este hilo escribió antes de set_value es visible para quien vuelve de future.get(). En el
-        // orden inverso, un cliente podía recibir su respuesta y leer requests_done sin contarla
-        // todavía (EXP-022: falló 1 de 20 repeticiones bajo ThreadSanitizer, que agranda esa ventana).
         metrics_.in_flight.fetch_sub(1);
         metrics_.requests_done.fetch_add(1);
         it->request->done.set_value(std::move(c));
@@ -187,9 +177,8 @@ void Server::scheduler_loop() {
     std::vector<int> slots, tokens, next;
     std::vector<float> u;
     for (;;) {
-        // Esperar solo si no hay nada que hacer; si hay lote, tomar lo que haya sin esperar.
         for (auto& r : take(free_slots.size(), active.empty())) admit(std::move(r), active, free_slots);
-        finish(active, free_slots);  // las de 1 token, o las que llenaron la caché en el prefill
+        finish(active, free_slots);
         if (active.empty()) {
             if (closed_and_empty()) return;
             continue;
@@ -205,10 +194,9 @@ void Server::scheduler_loop() {
         try {
             engine_.decode(slots, tokens, u, next);
         } catch (...) {
-            // Un error del motor (por ejemplo, de CUDA) termina las peticiones del lote, no el proceso.
             for (Sequence& s : active) {
                 free_slots.push_back(s.slot);
-                metrics_.in_flight.fetch_sub(1);  // las métricas, antes de cumplir la promesa (ver finish)
+                metrics_.in_flight.fetch_sub(1);
                 metrics_.requests_done.fetch_add(1);
                 s.request->done.set_exception(std::current_exception());
             }
@@ -223,4 +211,4 @@ void Server::scheduler_loop() {
     }
 }
 
-}  // namespace tinyllm::server
+}

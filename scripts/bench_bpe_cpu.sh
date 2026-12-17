@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Mide el BPE CPU-seq contra CPU-mt en una máquina con núcleos físicos reales (la laptop),
-# porque la CPU de Colab tiene un solo núcleo físico (EXP-005). La GPU se mide en Colab.
-# Medición opcional, solo si alcanza el tiempo: las tablas del informe se miden en Colab (ADR-016).
-#
-# Uso: scripts/bench_bpe_cpu.sh [train.txt] [hilos...]      (por defecto: 1 2 4 8)
-# Compila con g++ directamente (no necesita CMake) y guarda todo en results/raw/<sello>/bpe_cpu_laptop/.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,7 +27,7 @@ g++ -std=c++17 -O3 -DNDEBUG -pthread -I"${ROOT}/include" \
 { lscpu 2>/dev/null || true; echo "nproc: $(nproc)"; g++ --version | head -n 1; } > "${OUT}/cpu.txt"
 grep -E "Model name|Thread\(s\)|Core\(s\)|Hypervisor|nproc" "${OUT}/cpu.txt" || true
 
-run() {  # $1 = etiqueta, $2 = hilos (0 = CPU-seq)
+run() {
     "${BIN}" --input "${CORPUS}" --vocab-size 1024 --repeat "${RUNS}" --top 0 \
         --threads "$2" --save "${OUT}/$1.bpe" > "${OUT}/$1.txt"
     grep -o 'mediana [0-9.]* ms' "${OUT}/$1.txt" | awk '{print $2}'

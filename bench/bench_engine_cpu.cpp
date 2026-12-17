@@ -1,18 +1,3 @@
-// Mide el motor en CPU: la lineal aislada y el prefill y el decode de punta a punta (ADR-009).
-//
-//   bench_engine_cpu --out DIR [--threads 1,2] [--warmup 3] [--runs 10] [--skip-linear 1]
-//                    [--weights W.bin --name NOMBRE [--prefill 256[,...]] [--decode-from 128[,...]] [--decode 32]] ...
-//
-// 1. Lineal (pesos aleatorios, formas reales del modelo entrenado y del de 154 M, con 1 fila como
-//    en el decode y 256 como en un prefill): linear_reference ("CPU-ref"), linear con tiling en un
-//    hilo ("CPU-seq") y con N hilos ("CPU-mt"). Separa el efecto del tiling del de los hilos.
-// 2. Por cada --weights: prefill de cada largo de --prefill y decode de --decode tokens tras un
-//    prompt de cada largo de --decode-from, con CPU-seq y CPU-mt. Las opciones --warmup/--runs/--prefill que siguen
-//    a un --weights valen solo para ese modelo (para reducir las corridas del modelo grande).
-//
-// Escribe DIR/engine_cpu.csv (formato de bench/results.h) y DIR/engine_cpu.env.json, e imprime
-// una tabla. GFLOP/s cuenta solo las multiplicaciones de las lineales (2 FLOP por peso y fila).
-
 #include "tinyllm/bench/measure.h"
 #include "tinyllm/bench/results.h"
 #include "tinyllm/common/thread_pool.h"
@@ -117,8 +102,6 @@ void report(bench::CsvWriter& csv, const bench::Record& r) {
     std::fflush(stdout);
 }
 
-// ---- 1. La lineal aislada --------------------------------------------------------------------
-
 void bench_linear(const Args& a, bench::CsvWriter& csv) {
     struct Shape { const char* what; int in, out; };
     const Shape shapes[] = {{"qkv d256", 256, 768},   {"fc1 d256", 256, 1024},   {"fc2 d256", 1024, 256},
@@ -154,10 +137,7 @@ void bench_linear(const Args& a, bench::CsvWriter& csv) {
     }
 }
 
-// ---- 2. Prefill y decode de punta a punta ----------------------------------------------------
-
 double linear_flops_per_token(const ModelConfig& c) {
-    // Pesos de las lineales de cada capa (qkv, proj, fc1, fc2) × 2 FLOP; los logits van aparte.
     const double d = c.d_model;
     return 2.0 * c.n_layers * (3 * d * d + d * d + 2 * 4 * d * d);
 }
@@ -195,8 +175,6 @@ void bench_model(const Args& a, const ModelRun& m, bench::CsvWriter& csv) {
             report(csv, r);
         }
 
-        // Decode: el prefill de decode_from tokens queda fuera del tiempo; se mide el bloque de
-        // `decode` pasos y se informa por token.
         for (int requested : m.decode_from) {
             const int decode_from = std::min(requested, c.max_seq_len - m.decode);
             std::vector<double> samples;
@@ -221,12 +199,12 @@ void bench_model(const Args& a, const ModelRun& m, bench::CsvWriter& csv) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
     try {
-        bench::CsvWriter csv(a.out + "/engine_cpu.csv");  // crea DIR si no existe
+        bench::CsvWriter csv(a.out + "/engine_cpu.csv");
         bench::write_environment(a.out + "/engine_cpu.env.json");
         if (!a.skip_linear) bench_linear(a, csv);
         for (const ModelRun& m : a.models) bench_model(a, m, csv);

@@ -1,8 +1,3 @@
-// Pruebas de cuda_compat.h. El mismo archivo se compila:
-//   - con g++ (USE_CUDA=OFF): valida la emulación en CPU;
-//   - con nvcc (USE_CUDA=ON): corre en la T4 y confirma que la emulación se comporta igual.
-// Cada prueba ejercita una pieza del modelo de ejecución que usarán los kernels del proyecto.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -14,7 +9,6 @@
 
 namespace {
 
-// --- Utilidades de la prueba ----------------------------------------------------------------
 template <typename T>
 T* to_device(const std::vector<T>& host) {
     T* dev = nullptr;
@@ -38,15 +32,11 @@ T* zeros_on_device(std::size_t n) {
     return dev;
 }
 
-// --- Kernels ------------------------------------------------------------------------------------
-
-// Índice global 1D con guarda: el último bloque está incompleto.
 __global__ void vector_add(const float* a, const float* b, float* c, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) c[i] = a[i] + b[i];
 }
 
-// Reducción en árbol con memoria compartida estática y __syncthreads.
 constexpr int kReduceBlock = 256;
 __global__ void block_sum(const float* in, float* out, int n) {
     __shared__ float tile[kReduceBlock];
@@ -61,8 +51,6 @@ __global__ void block_sum(const float* in, float* out, int n) {
     if (tid == 0) out[blockIdx.x] = tile[0];
 }
 
-// Reducción dentro de un warp con __shfl_down_sync (resultado en el carril 0)
-// y con __shfl_xor_sync (resultado en todos los carriles).
 __global__ void warp_sums(const int* in, int* down_out, int* xor_out) {
     const int tid = threadIdx.x;
     const int lane = tid % warpSize;
@@ -77,7 +65,6 @@ __global__ void warp_sums(const int* in, int* down_out, int* xor_out) {
     xor_out[tid] = w;
 }
 
-// Suma prefija inclusiva dentro de un warp con __shfl_up_sync (base de la compactación del BPE).
 __global__ void warp_inclusive_scan(const int* in, int* out) {
     const int lane = threadIdx.x % warpSize;
     int v = in[threadIdx.x];
@@ -88,7 +75,6 @@ __global__ void warp_inclusive_scan(const int* in, int* out) {
     out[threadIdx.x] = v;
 }
 
-// Memoria compartida dinámica: invierte cada bloque.
 __global__ void reverse_block(const int* in, int* out) {
     TINYLLM_DYNAMIC_SHARED(int, buffer);
     const int tid = threadIdx.x;
@@ -98,7 +84,6 @@ __global__ void reverse_block(const int* in, int* out) {
     out[base + tid] = buffer[blockDim.x - 1 - tid];
 }
 
-// Atómicas: histograma entero y suma en punto flotante (conteo de pares en el BPE).
 __global__ void histogram(const int* values, int n, int* bins, float* total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -107,16 +92,12 @@ __global__ void histogram(const int* values, int n, int* bins, float* total) {
     }
 }
 
-// Rejilla y bloques 2D: transpuesta de una matriz rows x cols (no múltiplos del bloque).
 __global__ void transpose(const float* in, float* out, int rows, int cols) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y * blockDim.y + threadIdx.y;
     if (r < rows && c < cols) out[c * rows + r] = in[r * cols + c];
 }
 
-// Solo trabajan los primeros `active` hilos, pero todos llegan a cada __syncthreads: se usa una
-// guarda y no un `return` temprano (regla 4 de cuda_compat.h; con la emulación provista, un
-// `return` antes de la barrera bloquea al resto del bloque).
 __global__ void guarded_then_sync(int* out, int active) {
     __shared__ int counter;
     const int tid = threadIdx.x;
@@ -127,7 +108,6 @@ __global__ void guarded_then_sync(int* out, int active) {
     if (tid == 0) out[0] = counter;
 }
 
-// atomicMax de 64 bits: la base del argmax del BPE (conteo arriba, índice invertido abajo).
 __global__ void max_key(unsigned long long* best, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -136,17 +116,12 @@ __global__ void max_key(unsigned long long* best, int n) {
     }
 }
 
-}  // namespace
+}
 
-// --- Pruebas -----------------------------------------------------------------------------------
-
-// La emulación es la de la cabecera provista (ec2/common/cuda_compat.h): solo ella define
-// CUDA_BACKEND. No necesita GPU, así que no usa el fixture.
 TEST(CudaCompatHeader, UsesProvidedEmulationHeader) {
     EXPECT_STREQ(CUDA_BACKEND, TINYLLM_CUDA_EMULATED ? "CPU emulation (threads)" : "GPU (nvcc)");
 }
 
-// Con nvcc en una máquina sin GPU (por ejemplo, compilando fuera de Colab) se omiten.
 class CudaCompat : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -198,7 +173,7 @@ TEST_F(CudaCompat, SharedMemoryTreeReduction) {
 }
 
 TEST_F(CudaCompat, WarpShuffleReductions) {
-    const int threads = 64;  // dos warps
+    const int threads = 64;
     std::vector<int> in(threads);
     std::iota(in.begin(), in.end(), 1);
     int* din = to_device(in);
@@ -208,8 +183,8 @@ TEST_F(CudaCompat, WarpShuffleReductions) {
     TINYLLM_LAUNCH(warp_sums, dim3(1), dim3(threads), 0, nullptr, din, ddown, dxor);
     TINYLLM_CUDA_CHECK_LAUNCH();
 
-    const int warp0 = 32 * 33 / 2;              // 1 + ... + 32
-    const int warp1 = 64 * 65 / 2 - warp0;      // 33 + ... + 64
+    const int warp0 = 32 * 33 / 2;
+    const int warp1 = 64 * 65 / 2 - warp0;
     const auto down = to_host(ddown, 2);
     EXPECT_EQ(down[0], warp0);
     EXPECT_EQ(down[1], warp1);
@@ -270,7 +245,7 @@ TEST_F(CudaCompat, AtomicHistogram) {
     TINYLLM_CUDA_CHECK_LAUNCH();
 
     EXPECT_EQ(to_host(dbins, nbins), expected);
-    EXPECT_FLOAT_EQ(to_host(dtotal, 1)[0], 0.5f * n);  // exacto: 0.5 * 5000 cabe en FP32
+    EXPECT_FLOAT_EQ(to_host(dtotal, 1)[0], 0.5f * n);
     cudaFree(dvalues);
     cudaFree(dbins);
     cudaFree(dtotal);
@@ -305,7 +280,7 @@ TEST_F(CudaCompat, AtomicMaxOn64BitKeys) {
     unsigned long long* dbest = zeros_on_device<unsigned long long>(1);
     TINYLLM_LAUNCH(max_key, dim3((n + 255) / 256), dim3(256), 0, nullptr, dbest, n);
     TINYLLM_CUDA_CHECK_LAUNCH();
-    EXPECT_EQ(to_host(dbest, 1)[0], expected);  // el mayor conteo y, entre empatados, el menor índice
+    EXPECT_EQ(to_host(dbest, 1)[0], expected);
     cudaFree(dbest);
 }
 
@@ -319,14 +294,12 @@ TEST_F(CudaCompat, GuardedThreadsReachSyncthreads) {
 
 TEST_F(CudaCompat, InvalidLaunchConfigurationIsReported) {
     int* dout = zeros_on_device<int>(1);
-    TINYLLM_LAUNCH(guarded_then_sync, dim3(1), dim3(2048), 0, nullptr, dout, 1);  // > 1024 hilos
-    // En la T4 con CUDA 12 el código observado es cudaErrorInvalidValue (1), no
-    // cudaErrorInvalidConfiguration (9): lo que importa es que el lanzamiento se rechace.
+    TINYLLM_LAUNCH(guarded_then_sync, dim3(1), dim3(2048), 0, nullptr, dout, 1);
     const cudaError_t err = cudaGetLastError();
     EXPECT_NE(err, cudaSuccess);
     EXPECT_EQ(err, cudaErrorInvalidValue) << tinyllm::cuda_compat::error_string(err);
     EXPECT_STREQ(tinyllm::cuda_compat::error_string(err), "invalid argument");
-    EXPECT_EQ(cudaGetLastError(), cudaSuccess);  // el error se limpia al leerlo
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     cudaFree(dout);
 }
 
@@ -349,8 +322,6 @@ TEST_F(CudaCompat, EventsMeasureElapsedTime) {
     cudaFree(dout);
 }
 
-// --- DeviceBuffer (common/device_buffer.h) ------------------------------------------------------
-
 TEST_F(CudaCompat, DeviceBufferRoundTripThroughKernel) {
     const int n = 300;
     std::vector<float> a(n), b(n), c(n, -1.0f);
@@ -368,8 +339,6 @@ TEST_F(CudaCompat, DeviceBufferRoundTripThroughKernel) {
     for (int i = 0; i < n; ++i) ASSERT_EQ(c[i], a[i] + b[i]) << "i=" << i;
 }
 
-// Mover transfiere la memoria: el origen queda vacío y no la libera (si la liberara, el destino
-// tendría un puntero colgante y el destructor haría un cudaFree doble).
 TEST_F(CudaCompat, DeviceBufferMoveTransfersOwnership) {
     tinyllm::DeviceBuffer<int> src(8);
     int* raw = src.get();
@@ -378,7 +347,7 @@ TEST_F(CudaCompat, DeviceBufferMoveTransfersOwnership) {
     tinyllm::DeviceBuffer<int> dst(std::move(src));
     EXPECT_EQ(dst.get(), raw);
     EXPECT_EQ(dst.size(), 8u);
-    EXPECT_EQ(src.get(), nullptr);  // NOLINT(bugprone-use-after-move): se comprueba a propósito
+    EXPECT_EQ(src.get(), nullptr);
     EXPECT_EQ(src.size(), 0u);
 
     tinyllm::DeviceBuffer<int> other(4);

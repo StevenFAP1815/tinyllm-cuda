@@ -72,11 +72,9 @@ class GenerateCli(unittest.TestCase):
         for e in entries:
             self.assertEqual(len(e["logits"]), V)
             self.assertTrue(all(math.isfinite(x) for x in e["logits"]))
-            # Como reference/model.py: como máximo contexto − N + 1 tokens.
             self.assertEqual(len(e["greedy"]), min(50, CTX - e["n"] + 1))
             self.assertTrue(all(0 <= t < V for t in e["greedy"]))
             self.assertEqual(len(e["time"]), 2)
-            # El primer token greedy es el argmax (primer índice ante un empate) de los logits.
             self.assertEqual(e["greedy"][0], e["logits"].index(max(e["logits"])))
 
     def test_is_deterministic_and_respects_tokens(self):
@@ -92,7 +90,7 @@ class GenerateCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("truncado", proc.stderr)
 
-        self.prompts.write_text(f"1 2 {V}\n")  # token fuera del vocabulario
+        self.prompts.write_text(f"1 2 {V}\n")
         proc = self.run_app("--weights", self.weights, "--prompts", self.prompts, "--out", self.tmp / "o.txt")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("vocabulario", proc.stderr)
@@ -101,12 +99,10 @@ class GenerateCli(unittest.TestCase):
         self.assertEqual(self.run_app("--weights", self.weights, "--text", "hola").returncode, 2)
 
     def test_gpu_device_matches_cpu(self):
-        # El motor GPU (emulado si no hay GPU) con el mismo formato; logits dentro de 1e-3 de la CPU.
         cpu, gpu = self.validate(), self.validate("--device", "gpu")
         self.assertEqual([e["n"] for e in gpu], [e["n"] for e in cpu])
         for c, g in zip(cpu, gpu):
             self.assertLessEqual(max(abs(a - b) for a, b in zip(c["logits"], g["logits"])), 1e-3)
-            # Modelo diminuto y aleatorio, sin casi empates: el greedy debe coincidir.
             self.assertEqual(g["greedy"], c["greedy"])
         self.assertEqual(self.run_app("--weights", self.weights, "--prompts", self.prompts, "--out",
                                       self.tmp / "o.txt", "--device", "tpu").returncode, 2)
@@ -114,7 +110,7 @@ class GenerateCli(unittest.TestCase):
                                       self.tmp / "o.txt", "--device", "gpu", "--threads", "2").returncode, 2)
 
     def test_demo_mode(self):
-        tok = self.tmp / "t.bpe"  # 4 fusiones: vocabulario 256 + 4 = V
+        tok = self.tmp / "t.bpe"
         tok.write_text("tinyllm-bpe 1\nmerges 4\n97 98\n256 99\n32 97\n100 101\n")
         proc = self.run_app("--weights", self.weights, "--tokenizer", tok, "--text", "abc de", "--tokens", 5)
         self.assertEqual(proc.returncode, 0, proc.stderr)

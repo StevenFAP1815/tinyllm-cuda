@@ -1,12 +1,3 @@
-// bench_memory: techos de ancho de banda de la máquina, en GB/s.
-//
-//   memcpy    CPU-seq y CPU-mt   memoria del host (techo de los kernels CPU)
-//   h2d/d2h   pageable y pinned  PCIe (costo de mover pesos, prompts y logits)
-//   d2d_copy  GPU-kernel         memoria global de la GPU (techo de memoria del roofline)
-//
-// Uso: bench_memory [--out-dir DIR] [--runs N] [--warmup N] [--max-mb MB]
-// Escribe DIR/bench_memory.csv y DIR/bench_memory.env.json.
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +17,7 @@ namespace {
 struct Options {
     std::string out_dir = "results/raw";
     MeasureConfig cfg;
-    double max_mb = -1;  // -1: 256 MB con GPU real, 1 MB emulado
+    double max_mb = -1;
 };
 
 Options parse(int argc, char** argv) {
@@ -59,17 +50,16 @@ void record_cpu(CsvWriter& csv, const char* impl, std::size_t bytes, const Stats
     r.config = "bytes=" + std::to_string(bytes) + ";threads=" + std::to_string(threads);
     r.size = static_cast<double>(bytes);
     r.stats = s;
-    r.gbps = gb_per_s(2.0 * static_cast<double>(bytes), s.median);  // lectura + escritura
+    r.gbps = gb_per_s(2.0 * static_cast<double>(bytes), s.median);
     csv.write(r);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Options opt = parse(argc, argv);
     if (opt.max_mb < 0) opt.max_mb = gpu_is_emulated() ? 1.0 : 256.0;
 
-    // Tamaños de 4 KiB a max_mb, multiplicando por 4: cubren caché L1/L2/L3 y memoria principal.
     std::vector<std::size_t> sizes;
     for (std::size_t b = 4096; static_cast<double>(b) <= opt.max_mb * 1024 * 1024; b *= 4) sizes.push_back(b);
 
@@ -87,7 +77,7 @@ int main(int argc, char** argv) {
         record_cpu(csv, "CPU-mt", bytes, measure_cpu([&] {
                        pool.parallel_for(0, bytes, [&](std::size_t lo, std::size_t hi) {
                            std::memcpy(dst.data() + lo, src.data() + lo, hi - lo);
-                       }, /*min_chunk=*/64 * 1024);
+                       }, 64 * 1024);
                    }, opt.cfg), hw);
     }
 

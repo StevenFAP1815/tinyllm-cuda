@@ -18,13 +18,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mutants import TARGETS  # noqa: E402
+from mutants import TARGETS
 
 REPO = Path(__file__).resolve().parents[2]
 
 
 def write(path: Path, data: bytes) -> None:
-    # En Windows, un antivirus o el indexador pueden bloquear el archivo un instante.
     for _ in range(50):
         try:
             path.write_bytes(data)
@@ -65,7 +64,6 @@ def run_target(name: str, target: dict, build: Path) -> int:
                 continue
             t = subprocess.run([str(find_test(build, target["test"])), "--gtest_brief=1"],
                                capture_output=True, text=True, timeout=600)
-            # Línea de GoogleTest: "[  FAILED  ] Suite.Prueba (3 ms)".
             failed = sorted({line[len("[  FAILED  ]"):].split()[0] for line in t.stdout.splitlines()
                              if line.startswith("[  FAILED  ] ") and "." in line[len("[  FAILED  ]"):].split()[0]})
             if t.returncode != 0:

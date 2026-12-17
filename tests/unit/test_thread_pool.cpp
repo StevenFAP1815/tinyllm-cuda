@@ -10,7 +10,6 @@
 
 using tinyllm::ThreadPool;
 
-// Cada índice se procesa exactamente una vez, para distintos hilos y tamaños.
 class ThreadPoolCoverage : public ::testing::TestWithParam<std::size_t> {};
 
 TEST_P(ThreadPoolCoverage, EveryIndexVisitedOnce) {
@@ -18,7 +17,7 @@ TEST_P(ThreadPoolCoverage, EveryIndexVisitedOnce) {
     for (std::size_t n : {0u, 1u, 2u, 7u, 100u, 1001u}) {
         std::vector<int> visits(n, 0);
         pool.parallel_for(0, n, [&](std::size_t lo, std::size_t hi) {
-            for (std::size_t i = lo; i < hi; ++i) ++visits[i];  // bloques disjuntos: sin carreras
+            for (std::size_t i = lo; i < hi; ++i) ++visits[i];
         });
         for (std::size_t i = 0; i < n; ++i) ASSERT_EQ(visits[i], 1) << "n=" << n << " i=" << i;
     }
@@ -32,7 +31,7 @@ TEST(ThreadPool, ParallelSumMatchesSequential) {
     std::iota(values.begin(), values.end(), 1);
     std::atomic<long long> total{0};
     pool.parallel_for(0, values.size(), [&](std::size_t lo, std::size_t hi) {
-        long long local = 0;  // suma local y una sola escritura atómica por bloque
+        long long local = 0;
         for (std::size_t i = lo; i < hi; ++i) local += values[i];
         total += local;
     });
@@ -55,8 +54,8 @@ TEST(ThreadPool, RespectsOffsetRange) {
 TEST(ThreadPool, MinChunkLimitsSplitting) {
     ThreadPool pool(4);
     std::atomic<int> chunks{0};
-    pool.parallel_for(0, 10, [&](std::size_t, std::size_t) { ++chunks; }, /*min_chunk=*/8);
-    EXPECT_EQ(chunks.load(), 2);  // ceil(10 / 8) bloques, no 4
+    pool.parallel_for(0, 10, [&](std::size_t, std::size_t) { ++chunks; }, 8);
+    EXPECT_EQ(chunks.load(), 2);
 }
 
 TEST(ThreadPool, ExceptionPropagatesToCaller) {
@@ -66,14 +65,12 @@ TEST(ThreadPool, ExceptionPropagatesToCaller) {
                                        if (lo > 0) throw std::runtime_error("fallo en un trabajador");
                                    }),
                  std::runtime_error);
-    // El pool sigue utilizable después de una excepción.
     std::atomic<int> count{0};
     pool.parallel_for(0, 4, [&](std::size_t lo, std::size_t hi) { count += static_cast<int>(hi - lo); });
     EXPECT_EQ(count.load(), 4);
 }
 
 TEST(ThreadPool, ManyConsecutiveCalls) {
-    // Simula el uso del motor: miles de parallel_for cortos seguidos (uno por operación).
     ThreadPool pool(4);
     std::atomic<long> total{0};
     for (int iter = 0; iter < 2000; ++iter) {

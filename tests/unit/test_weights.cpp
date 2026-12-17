@@ -1,7 +1,3 @@
-// Pruebas del cargador de pesos (3.1). Cada prueba escribe su propio weights.bin con un modelo
-// diminuto en el que cada peso vale su índice global: así cualquier desplazamiento equivocado se
-// ve como un valor equivocado.
-
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -36,7 +32,6 @@ ModelConfig tiny_config() {
     return c;
 }
 
-// Contenido de un weights.bin: cabecera + floats. Las pruebas de errores lo alteran antes de escribir.
 struct WeightsFile {
     std::string magic = "TLLM";
     std::uint32_t version = 1;
@@ -51,7 +46,6 @@ struct WeightsFile {
         for (std::size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i);
     }
 
-    // Little-endian explícito, como export.py ("<I", "<7i", "<f4").
     void write(const fs::path& path) const {
         std::ofstream out(path, std::ios::binary);
         auto put_u32 = [&](std::uint32_t v) {
@@ -72,9 +66,6 @@ struct WeightsFile {
 
 class Weights : public ::testing::Test {
 protected:
-    // Una carpeta por prueba: CTest corre cada prueba en su propio proceso y, con -j, en paralelo.
-    // Con una carpeta común, el TearDown de una prueba borraba el archivo que otra estaba leyendo
-    // (P-012).
     void SetUp() override {
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         dir_ = fs::temp_directory_path() /
@@ -84,7 +75,6 @@ protected:
     }
     void TearDown() override { fs::remove_all(dir_); }
 
-    // Comprueba que cargar falla y que el mensaje dice por qué.
     void expect_load_error(const WeightsFile& file, const std::string& expected) {
         file.write(path_);
         try {
@@ -99,12 +89,9 @@ protected:
     std::string path_;
 };
 
-}  // namespace
-
-// --- Disposición ------------------------------------------------------------------------------
+}
 
 TEST(WeightsLayout, MatchesExportedConfigurations) {
-    // Las 5 exportaciones de EXP-009: 100 tensores con 6 capas, 196 con 12 (2 + 16 por capa + 2).
     const struct {
         ModelConfig config;
         std::size_t tensors;
@@ -119,8 +106,8 @@ TEST(WeightsLayout, MatchesExportedConfigurations) {
         EXPECT_EQ(static_cast<std::int64_t>(layout.total_floats()), c.config.num_parameters());
         std::size_t next = 0;
         for (const auto& t : layout.tensors()) {
-            EXPECT_EQ(t.offset, next) << t.name;  // contiguos, sin huecos
-            EXPECT_EQ(t.offset % 16, 0u) << t.name;  // cada tensor empieza alineado a 64 bytes
+            EXPECT_EQ(t.offset, next) << t.name;
+            EXPECT_EQ(t.offset % 16, 0u) << t.name;
             next += t.numel;
         }
     }
@@ -141,15 +128,13 @@ TEST(WeightsLayout, FollowsTheExportOrderAndShapes) {
     EXPECT_EQ(t.back().name, "ln_f.b");
 
     using Shape = std::vector<std::size_t>;
-    EXPECT_EQ(t[0].shape, (Shape{8, 16}));    // tok_emb [V, d]
-    EXPECT_EQ(t[1].shape, (Shape{4, 16}));    // pos_emb [N_max, d]
-    EXPECT_EQ(t[4].shape, (Shape{16, 4}));    // conv.w [d, ancho]
-    EXPECT_EQ(t[8].shape, (Shape{48, 16}));   // qkv.w [3d, d]
-    EXPECT_EQ(t[14].shape, (Shape{64, 16}));  // fc1.w [4d, d]
-    EXPECT_EQ(t[16].shape, (Shape{16, 64}));  // fc2.w [d, 4d]
+    EXPECT_EQ(t[0].shape, (Shape{8, 16}));
+    EXPECT_EQ(t[1].shape, (Shape{4, 16}));
+    EXPECT_EQ(t[4].shape, (Shape{16, 4}));
+    EXPECT_EQ(t[8].shape, (Shape{48, 16}));
+    EXPECT_EQ(t[14].shape, (Shape{64, 16}));
+    EXPECT_EQ(t[16].shape, (Shape{16, 64}));
 }
-
-// --- Carga --------------------------------------------------------------------------------------
 
 TEST_F(Weights, LoadsConfigAndPlacesEveryTensorAtItsOffset) {
     const ModelConfig c = tiny_config();
@@ -160,17 +145,15 @@ TEST_F(Weights, LoadsConfigAndPlacesEveryTensorAtItsOffset) {
     EXPECT_EQ(w.config().d_model, 16);
     EXPECT_EQ(w.config().n_layers, 2);
     EXPECT_EQ(w.config().n_heads, 2);
-    EXPECT_EQ(w.config().head_dim, 8);  // derivado: d_model / n_heads
+    EXPECT_EQ(w.config().head_dim, 8);
     EXPECT_EQ(w.config().max_seq_len, 4);
     EXPECT_EQ(w.num_floats(), static_cast<std::size_t>(c.num_parameters()));
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(w.data()) % 64, 0u);
 
-    // Cada peso vale su índice global: el primero y el último de cada tensor lo delatan.
     for (const auto& t : w.layout().tensors()) {
         EXPECT_EQ(w.data()[t.offset], static_cast<float>(t.offset)) << t.name;
         EXPECT_EQ(w.data()[t.offset + t.numel - 1], static_cast<float>(t.offset + t.numel - 1)) << t.name;
     }
-    // Los accesos con nombre apuntan al mismo lugar que la disposición.
     const auto& o = w.layout().layer(1);
     EXPECT_EQ(w.layer(1).qkv_w[0], static_cast<float>(o.qkv_w));
     EXPECT_EQ(w.layer(1).fc2_b[15], static_cast<float>(o.fc2_b + 15));
@@ -211,13 +194,13 @@ TEST_F(Weights, RejectsExtraBytes) {
 
 TEST_F(Weights, RejectsHeadsThatDoNotDivideDModel) {
     WeightsFile f(tiny_config());
-    f.header[3] = 3;  // 16 / 3 no es exacto
+    f.header[3] = 3;
     expect_load_error(f, "no es divisible");
 }
 
 TEST_F(Weights, RejectsOutOfRangeDimensions) {
     WeightsFile f(tiny_config());
-    f.header[2] = 0;  // cero capas
+    f.header[2] = 0;
     expect_load_error(f, "capas = 0");
 }
 
@@ -237,8 +220,6 @@ TEST_F(Weights, RejectsFileShorterThanHeader) {
 TEST_F(Weights, RejectsMissingFile) {
     EXPECT_THROW(ModelWeights::load((dir_ / "no_existe.bin").string()), std::runtime_error);
 }
-
-// ---- from_data: pesos en memoria con las mismas validaciones ---------------------------------
 
 TEST(WeightsFromData, PlacesEveryValueAtItsIndex) {
     const ModelConfig c = tiny_config();

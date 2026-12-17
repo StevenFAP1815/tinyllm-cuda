@@ -36,4 +36,4 @@ Stats summarize(std::vector<double> samples) {
     return s;
 }
 
-}  // namespace tinyllm::bench
+}

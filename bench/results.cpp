@@ -47,7 +47,7 @@ std::string version_string(int v) {
     return std::to_string(v / 1000) + "." + std::to_string((v % 1000) / 10);
 }
 
-}  // namespace
+}
 
 std::string csv_escape(const std::string& field) {
     if (field.find_first_of(",\"\n") == std::string::npos) return field;
@@ -74,7 +74,7 @@ void CsvWriter::write(const Record& r) {
          << std::setprecision(10) << r.size << ',' << s.runs << ',' << std::setprecision(6)
          << s.median << ',' << s.p25 << ',' << s.p75 << ',' << s.mean << ',' << s.stddev << ','
          << s.min << ',' << s.max << ',' << r.gbps << ',' << r.gflops << '\n';
-    out_.flush();  // si Colab muere a mitad de una corrida larga, lo medido ya está en disco
+    out_.flush();
 }
 
 std::string environment_json() {
@@ -109,4 +109,4 @@ void write_environment(const std::string& path) {
     out << environment_json();
 }
 
-}  // namespace tinyllm::bench
+}

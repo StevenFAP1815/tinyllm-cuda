@@ -11,7 +11,6 @@ namespace tinyllm::bench {
 
 namespace {
 
-// Copia vectorizada con float4 (16 bytes por hilo y acceso) y bucle grid-stride.
 __global__ void copy_kernel(const float4* __restrict__ src, float4* __restrict__ dst, std::size_t n) {
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
@@ -32,7 +31,7 @@ void record(CsvWriter& csv, const char* benchmark, const char* impl, std::size_t
     csv.write(r);
 }
 
-}  // namespace
+}
 
 bool gpu_is_emulated() { return TINYLLM_CUDA_EMULATED != 0; }
 
@@ -52,7 +51,6 @@ void run_gpu_memory_benchmarks(const std::vector<std::size_t>& sizes, MeasureCon
         TINYLLM_CUDA_CHECK(cudaMalloc(&dev_b, bytes));
         std::memset(pinned, 1, bytes);
 
-        // PCIe: un sentido, se cuentan los bytes transferidos una vez.
         record(csv, "h2d", "pageable", bytes, measure_gpu([&] {
                    TINYLLM_CUDA_CHECK(cudaMemcpy(dev_a, pageable.data(), bytes, cudaMemcpyHostToDevice));
                }, cfg), static_cast<double>(bytes));
@@ -63,7 +61,6 @@ void run_gpu_memory_benchmarks(const std::vector<std::size_t>& sizes, MeasureCon
                    TINYLLM_CUDA_CHECK(cudaMemcpy(pinned, dev_a, bytes, cudaMemcpyDeviceToHost));
                }, cfg), static_cast<double>(bytes));
 
-        // Memoria global de la GPU: lectura + escritura = 2 x bytes de tráfico.
         const std::size_t n4 = bytes / sizeof(float4);
         if (n4 > 0) {
             const int block = 256;
@@ -81,4 +78,4 @@ void run_gpu_memory_benchmarks(const std::vector<std::size_t>& sizes, MeasureCon
     }
 }
 
-}  // namespace tinyllm::bench
+}

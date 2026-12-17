@@ -1,22 +1,3 @@
-// Mide cada operación del motor por separado (etapa 7, medición 1 y escenario S4), con las formas
-// del modelo de escala más grande (d = 1024, 16 cabezas de 64, convolución de ancho 4), para un
-// barrido de filas (1 = un paso de decode; 2048 = un prefill de todo el contexto):
-//
-//   bench_ops --out DIR [--rows 1,16,64,256,512,1024,2048] [--threads 2] [--warmup 3] [--runs 10]
-//
-// Operaciones: layernorm, gelu (sobre 4d), conv1d, linear qkv (1024 -> 3072), linear fc2
-// (4096 -> 1024), atención causal y atención con ventana de 128 (consultas = claves = filas).
-// Implementaciones:
-//   CPU-seq    la función de ops.h con un hilo (steady_clock).
-//   CPU-mt     con --threads hilos (solo la lineal y la atención tienen versión multihilo).
-//   GPU        solo el kernel, con los datos ya en la GPU (eventos CUDA): lo que cuesta dentro del motor.
-//   GPU+copia  subir las activaciones de entrada, el kernel y bajar la salida (los pesos quedan en
-//              la GPU, como en el motor): lo que costaría si los datos vivieran en el host.
-// Cada fila del CSV trae los GFLOP/s y el ancho de banda con los bytes mínimos (leer las entradas y
-// los pesos una vez, escribir la salida una vez), para el roofline. Además compara la salida de la
-// GPU con la de CPU-seq (error máximo relativo al mayor valor). Con 1024 filas o más, la CPU hace
-// 3 corridas tras 1 de calentamiento (queda en el CSV). Escribe DIR/ops.csv y DIR/ops.env.json.
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -107,7 +88,6 @@ DeviceBuffer<float> to_device(const std::vector<float>& v) {
     return d;
 }
 
-// Error máximo de la GPU frente a la CPU, relativo al mayor valor absoluto de la CPU.
 double relative_error(const std::vector<float>& cpu, const DeviceBuffer<float>& gpu) {
     std::vector<float> g(cpu.size());
     gpu.download(g.data(), g.size());
@@ -119,7 +99,6 @@ double relative_error(const std::vector<float>& cpu, const DeviceBuffer<float>& 
     return max_err / max_val;
 }
 
-// Una operación con un tamaño: qué correr en cada implementación y cuánto trabajo es.
 struct Case {
     Case(std::string op_, int rows_, double flops_, double bytes_)
         : op(std::move(op_)), rows(rows_), flops(flops_), bytes(bytes_) {}
@@ -127,7 +106,7 @@ struct Case {
     int rows = 0;
     double flops = 0, bytes = 0;
     std::function<void()> cpu_seq, cpu_mt, gpu, upload, download;
-    std::function<double()> error;  // tras una corrida de CPU-seq y una de GPU
+    std::function<double()> error;
 };
 
 class Runner {
@@ -179,14 +158,13 @@ private:
     bench::CsvWriter& csv_;
 };
 
-// Pares (consulta, clave) visibles: con ventana, cada consulta ve como mucho `window` claves.
 double visible_pairs(int n, int window) {
     double pairs = 0;
     for (int p = 0; p < n; ++p) pairs += window > 0 ? std::min(p + 1, window) : p + 1;
     return pairs;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const Args a = parse(argc, argv);
@@ -200,7 +178,6 @@ int main(int argc, char** argv) {
         std::printf("d = %d, %d cabezas de %d, CPU-mt con %d hilos; tiempos en ms (mediana)\n", kD, kHeads, kHeadDim,
                     a.threads);
 
-        // Pesos (quedan en la GPU durante toda la medición).
         const auto ln_w = random_vector(kD, 1, 0.1f), ln_b = random_vector(kD, 2, 0.1f);
         const auto conv_w = random_vector(static_cast<std::size_t>(kD) * kWidth, 3, 0.5f), conv_b = random_vector(kD, 4, 0.1f);
         const auto qkv_W = random_vector(static_cast<std::size_t>(3 * kD) * kD, 5, 0.03f), qkv_b = random_vector(3 * kD, 6, 0.1f);
@@ -217,7 +194,7 @@ int main(int argc, char** argv) {
             auto dx = to_device(x), dx4 = to_device(x4), dqkv = to_device(qkv);
             DeviceBuffer<float> dy(R * kD), dy3(R * 3 * kD), dg(R * 4 * kD);
 
-            {  // LayerNorm: lee x, escribe y; ~8 operaciones por elemento.
+            {
                 Case c{"layernorm", rows, 8.0 * R * kD, 8.0 * R * kD + 8.0 * kD};
                 c.cpu_seq = [&] { cpu::layernorm(x.data(), ln_w.data(), ln_b.data(), y.data(), rows, kD, kEps); };
                 c.gpu = [&] { gpu::layernorm(dx.get(), d_ln_w.get(), d_ln_b.get(), dy.get(), rows, kD, kEps); };
@@ -229,9 +206,9 @@ int main(int argc, char** argv) {
                 };
                 runner.run(c);
             }
-            {  // GELU en el sitio sobre [rows, 4d]: se restaura la entrada antes de comparar.
+            {
                 Case c{"gelu", rows, 20.0 * R * 4 * kD, 8.0 * R * 4 * kD};
-                g = x4;  // la CPU aplica GELU una y otra vez sobre g: el tiempo no depende de los valores
+                g = x4;
                 c.cpu_seq = [&] { cpu::gelu(g.data(), g.size()); };
                 c.gpu = [&] { gpu::gelu(dg.get(), R * 4 * kD); };
                 c.upload = [&] { dg.upload(x4.data(), x4.size()); };
@@ -245,7 +222,7 @@ int main(int argc, char** argv) {
                 };
                 runner.run(c);
             }
-            {  // Convolución causal depthwise de ancho 4.
+            {
                 Case c{"conv1d", rows, 2.0 * kWidth * R * kD, 8.0 * R * kD + 4.0 * kD * (kWidth + 1)};
                 c.cpu_seq = [&] { cpu::causal_conv1d(x.data(), nullptr, conv_w.data(), conv_b.data(), y.data(), rows, kD, kWidth); };
                 c.gpu = [&] { gpu::causal_conv1d(dx.get(), nullptr, d_conv_w.get(), d_conv_b.get(), dy.get(), rows, kD, kWidth); };
@@ -254,7 +231,7 @@ int main(int argc, char** argv) {
                 c.error = [&] { return relative_error(y, dy); };
                 runner.run(c);
             }
-            {  // Lineal qkv: [rows, 1024] -> [rows, 3072]; gpu::linear elige la versión (ADR-028).
+            {
                 Case c{"linear_qkv", rows, 2.0 * R * kD * 3 * kD, 4.0 * (3.0 * kD * kD + R * kD + R * 3 * kD)};
                 c.cpu_seq = [&] { cpu::linear(x.data(), qkv_W.data(), qkv_b.data(), y3.data(), rows, kD, 3 * kD); };
                 c.cpu_mt = [&] { cpu::linear(x.data(), qkv_W.data(), qkv_b.data(), y3.data(), rows, kD, 3 * kD, &pool); };
@@ -264,7 +241,7 @@ int main(int argc, char** argv) {
                 c.error = [&] { return relative_error(y3, dy3); };
                 runner.run(c);
             }
-            {  // Lineal fc2: [rows, 4096] -> [rows, 1024].
+            {
                 Case c{"linear_fc2", rows, 2.0 * R * 4 * kD * kD, 4.0 * (4.0 * kD * kD + R * 4 * kD + R * kD)};
                 c.cpu_seq = [&] { cpu::linear(x4.data(), fc2_W.data(), fc2_b.data(), y.data(), rows, 4 * kD, kD); };
                 c.cpu_mt = [&] { cpu::linear(x4.data(), fc2_W.data(), fc2_b.data(), y.data(), rows, 4 * kD, kD, &pool); };
@@ -274,7 +251,7 @@ int main(int argc, char** argv) {
                 c.error = [&] { return relative_error(y, dy); };
                 runner.run(c);
             }
-            for (int window : {0, kWindow}) {  // Atención: q, k, v desde la salida de qkv (paso 3d).
+            for (int window : {0, kWindow}) {
                 const cpu::AttentionShape shape{rows, rows, 0, kHeads, kHeadDim, window};
                 const std::size_t ws_floats =
                     std::max<std::size_t>(1, gpu::attention_split_workspace_floats(rows, kHeads, kHeadDim, rows));

@@ -24,14 +24,15 @@ namespace {
 
 struct Args {
     std::string weights, tokenizer, device = "gpu";
-    int clients = 4, requests = 3, max_batch = 4, tokens = 40, metrics_ms = 200, threads = 1;
+    int clients = 4, requests = 3, max_batch = 4, tokens = 40, tokens_min = 0, metrics_ms = 200, threads = 1;
     sampling::SamplingParams sampling;
 };
 
 [[noreturn]] void usage(const std::string& why) {
     std::fprintf(stderr,
                  "error: %s\nuso: tinyllm_server --weights W.bin --tokenizer T.bpe [--device gpu|cpu] [--clients 4]\n"
-                 "       [--requests 3] [--max-batch 4] [--tokens 40] [--temperature 0.8] [--top-k 40] [--top-p 0.9]\n"
+                 "       [--requests 3] [--max-batch 4] [--tokens 40] [--tokens-min N] [--temperature 0.8] [--top-k 40]\n"
+                 "       [--top-p 0.9]\n"
                  "       [--metrics-ms 200] [--threads N]\n",
                  why.c_str());
     std::exit(2);
@@ -54,6 +55,7 @@ Args parse(int argc, char** argv) {
             else if (k == "--requests") a.requests = std::stoi(v);
             else if (k == "--max-batch") a.max_batch = std::stoi(v);
             else if (k == "--tokens") a.tokens = std::stoi(v);
+            else if (k == "--tokens-min") a.tokens_min = std::stoi(v);
             else if (k == "--metrics-ms") a.metrics_ms = std::stoi(v);
             else if (k == "--threads") a.threads = std::stoi(v);
             else if (k == "--temperature") a.sampling.temperature = std::stof(v);
@@ -68,6 +70,8 @@ Args parse(int argc, char** argv) {
     if (a.device != "gpu" && a.device != "cpu") usage("--device debe ser gpu o cpu");
     if (a.clients < 1 || a.requests < 1 || a.max_batch < 1 || a.tokens < 1 || a.metrics_ms < 1 || a.threads < 1)
         usage("los números deben ser >= 1");
+    if (a.tokens_min == 0) a.tokens_min = a.tokens;
+    if (a.tokens_min < 1 || a.tokens_min > a.tokens) usage("--tokens-min debe estar entre 1 y --tokens");
     return a;
 }
 
@@ -105,6 +109,11 @@ private:
     std::thread thread_;
 };
 
+int tokens_for(const Args& a, int k) {
+    const int span = a.tokens - a.tokens_min + 1;
+    return a.tokens_min + (k * 97) % span;
+}
+
 const char* const kPrompts[] = {"En un lugar de la Mancha", "—Dígame, señor caballero", "Sancho Panza", "Dulcinea del Toboso",
                                 "Los molinos de viento", "Rocinante", "Respondió don Quijote", "El cura y el barbero"};
 
@@ -119,9 +128,11 @@ int main(int argc, char** argv) {
         std::unique_ptr<BatchEngine> engine;
         if (a.device == "gpu") engine = std::make_unique<GpuBatchEngine>(weights, a.max_batch, a.sampling);
         else engine = std::make_unique<CpuBatchEngine>(weights, a.max_batch, a.sampling, a.threads > 1 ? &pool : nullptr);
-        std::printf("motor %s · %s · lote máx. %d · %d clientes × %d peticiones · %d tokens · caché KV %.1f MB por lugar\n\n",
-                    engine->name(), weights.config().to_string().c_str(), a.max_batch, a.clients, a.requests, a.tokens,
-                    engine->kv_bytes_per_slot() / 1048576.0);
+        const std::string lengths = a.tokens_min == a.tokens ? std::to_string(a.tokens)
+                                                             : std::to_string(a.tokens_min) + "–" + std::to_string(a.tokens);
+        std::printf("motor %s · %s · lote máx. %d · %d clientes × %d peticiones · %s tokens · caché KV %.1f MB por lugar\n\n",
+                    engine->name(), weights.config().to_string().c_str(), a.max_batch, a.clients, a.requests,
+                    lengths.c_str(), engine->kv_bytes_per_slot() / 1048576.0);
 
         std::vector<Completion> results;
         std::mutex print_mutex;
@@ -135,8 +146,9 @@ int main(int argc, char** argv) {
                 clients.emplace_back([&, c] {
                     std::vector<std::future<Completion>> pending;
                     for (int r = 0; r < a.requests; ++r) {
-                        const int k = (c * a.requests + r) % static_cast<int>(std::size(kPrompts));
-                        pending.push_back(server.submit(kPrompts[k], a.tokens, static_cast<std::uint64_t>(c * 1000 + r)));
+                        const int k = c * a.requests + r;
+                        pending.push_back(server.submit(kPrompts[k % static_cast<int>(std::size(kPrompts))], tokens_for(a, k),
+                                                        static_cast<std::uint64_t>(c * 1000 + r)));
                     }
                     for (auto& f : pending) {
                         Completion done = f.get();

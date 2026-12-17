@@ -25,15 +25,15 @@ servidor concurrente con batching continuo, medido contra CPU y PyTorch en una T
 | Pesos entrenados y tokenizer | se reproducen con los notebooks `01`, `03`, `06` y `07` (sección [Colab](#colab)); el corpus, el tokenizer y los pesos quedan en `MyDrive/tinyllm/` |
 | Registro completo de experimentos, problemas y decisiones | `docs/experiments.md`, `docs/journal.md`, `docs/design-decisions.md` |
 
-| Marcador en la T4 (EXP-023) | Nuestro | PyTorch GPU (eager) | Torch / nuestro |
+| Marcador en la T4 (EXP-024) | Nuestro | PyTorch GPU (eager) | Torch / nuestro |
 | --- | --- | --- | --- |
-| S1 decode del entrenado, contexto 256 | 0,50 ms | 6,65 ms | 13× |
-| S2 decode del 154 M, lote 16, contexto 2048 | 33,9 ms | 47,5 ms | 1,4× |
-| S3 prefill del 154 M, 2048 tokens | 1 938 ms | 305 ms | 0,16× |
-| S4 atención causal, N = 2048 | 119 ms | 2,98 ms | 0,025× |
-| S5 top-p 0,9, lote 64 | 0,065 ms | 0,58 ms | 8,9× |
-| S6 entrenar 768 fusiones (frente a Hugging Face en CPU) | 147 ms | 1 036 ms | 7,1× |
-| S7 servidor, 16 clientes (tokens/s) | 10 140 | 2 716 | 3,7× |
+| S1 decode del entrenado, contexto 256 | 0,54 ms | 4,81 ms | 8,9× |
+| S2 decode del 154 M, lote 16, contexto 2048 | 28,4 ms | 44,5 ms | 1,6× |
+| S3 prefill del 154 M, 2048 tokens | 1 805 ms | 269 ms | 0,15× |
+| S4 atención causal, N = 2048 | 111 ms | 3,22 ms | 0,029× |
+| S5 top-p 0,9, lote 64 | 0,066 ms | 0,40 ms | 6,0× |
+| S6 entrenar 768 fusiones (frente a Hugging Face en CPU) | 146 ms | 1 449 ms | 9,9× |
+| S7 servidor, 16 clientes (tokens/s) | 10 410 | 2 391 | 4,4× |
 
 ## Requisitos
 
